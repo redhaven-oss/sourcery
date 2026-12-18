@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Tests the mutants in the lines that differ from main, and fails on a mutant that no test caught.
+# A run skips each mutant that an earlier run caught. The arguments go to cargo-mutants.
+# `MUTANTS_BASE` names a commit to differ from instead of main.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+out="${RUNNER_TEMP:-target}/mutants"
+base=${MUTANTS_BASE:-$(git merge-base "origin/${GITHUB_BASE_REF:-main}" HEAD)}
+diff=$(git diff "$base" -- src crates)
+if [ ! -f "$out/changed.diff" ] || [ "$diff" != "$(cat "$out/changed.diff")" ]; then
+  rm -rf "$out"
+  mkdir -p "$out"
+  if [ -n "$diff" ]; then printf '%s\n' "$diff" >"$out/changed.diff"; else : >"$out/changed.diff"; fi
+fi
+
+# In CI, the tree is a throwaway copy. Elsewhere, cargo-mutants copies it first.
+in_place=()
+if [ -n "${CI:-}" ]; then
+  in_place=(--in-place)
+else
+  # Cargo can't tell the copy's builds from the checkout's. So the copy builds in a folder of its
+  # own. Else a later test of the checkout runs the last mutant.
+  export CARGO_TARGET_DIR="$PWD/target/mutants-build"
+fi
+
+# The tests of a whole run take seconds. A mutant that runs them for a minute made them hang.
+mutants=(cargo mutants --in-diff "$out/changed.diff" --iterate --output "$out" "${in_place[@]}"
+  --baseline skip --timeout 60 "$@")
+
+# First, the tests of the mutant's own crate. A crate of `crates/` builds and tests in a second,
+# where the whole workspace relinks each test binary of `redhaven-sourcery`.
+missed() { cat "$out/mutants.out/missed.txt" 2>/dev/null || true; }
+status=0
+"${mutants[@]}" --workspace --test-workspace false || status=$?
+case "$status" in
+  # 2: a mutant was missed. 3: a mutant made the tests hang, so they caught it.
+  0 | 2 | 3) ;;
+  *) exit "$status" ;;
+esac
+missed_in_src=$(missed | grep -v '^crates/' || true)
+
+# Then the mutants of `crates/` that their own tests missed, with the tests of `redhaven-sourcery`.
+status=0
+"${mutants[@]}" --workspace --test-workspace true --file 'crates/**' || status=$?
+case "$status" in
+  0 | 2 | 3) ;;
+  *) exit "$status" ;;
+esac
+
+missed=$(printf '%s\n%s\n' "$missed_in_src" "$(missed | grep '^crates/' || true)" | sed '/^$/d')
+if [ -z "$missed" ]; then exit 0; fi
+echo
+echo "No test fails when these lines change as shown:"
+printf '%s\n' "$missed"
+echo "Add a test that fails for each line."
+exit 2

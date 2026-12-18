@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Runs scripts/check before the agent stops, when the code changed since the last pass. On a
+# failure, the agent gets the output and goes on.
+set -uo pipefail
+
+input=$(cat)
+if [ "$(jq -r '.stop_hook_active // false' <<<"$input")" = true ]; then
+  exit 0
+fi
+cd "${CLAUDE_PROJECT_DIR:-.}" || exit 0
+# A target folder that other checkouts share holds their test binaries. Cargo can run another
+# checkout's binary.
+export CARGO_TARGET_DIR="$PWD/target"
+if grep -rqsF 'changed by cargo-mutants' src crates; then
+  # cargo-mutants is testing a mutant in place, and puts the code back after it.
+  exit 0
+fi
+
+paths=(src crates tests Cargo.toml clippy.toml scripts)
+changed=$(git status --porcelain -- "${paths[@]}")
+state=$({ git rev-parse HEAD; git diff HEAD -- "${paths[@]}"; git status --porcelain -- "${paths[@]}"; } | sha256sum)
+stamp="$(git rev-parse --git-dir)/sourcery-checked"
+last=$(cat "$stamp" 2>/dev/null || true)
+
+if [ "$state" = "$last" ]; then
+  exit 0
+fi
+if [ -z "$changed" ] && [ -z "$last" ]; then
+  # A clean tree that this hook hasn't seen: CI checked it.
+  echo "$state" >"$stamp"
+  exit 0
+fi
+
+if output=$(scripts/check 2>&1); then
+  echo "$state" >"$stamp"
+  exit 0
+fi
+jq -n --arg tail "$(tail -n 80 <<<"$output")" '{
+  decision: "block",
+  reason: ("scripts/check failed. Fix the cause that each message names, then finish.\n\n" + $tail)
+}'

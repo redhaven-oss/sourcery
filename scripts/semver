@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Compares the public API of each crate of the workspace with its last version on crates.io. A
+# break needs a new minor version in `Cargo.toml` while the crates are 0.x. A crate that crates.io
+# doesn't have yet has no version to compare with.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+for crate in $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name' | sort); do
+  if ! info=$(cargo info "$crate" --registry crates-io 2>&1); then
+    if grep -q "could not find \`$crate\`" <<<"$info"; then
+      echo "$crate isn't on crates.io yet, so it has no version to compare with."
+      continue
+    fi
+    printf '%s\n' "$info" >&2
+    exit 1
+  fi
+  cargo semver-checks -p "$crate" --only-explicit-features
+done

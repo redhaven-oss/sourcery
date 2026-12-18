@@ -1,0 +1,22 @@
+# The files that hold the rules of the crate, and the checks that run them. The `rules` job of CI
+# names each one that a pull request changes, so a rule doesn't loosen in the change that breaks it.
+# Where GitHub has code owners, the pull request asks the owner for a review too.
+
+# Lints, bans, and the lint list of the library, which each crate of crates/ repeats.
+/clippy.toml                  @therecluse26
+/Cargo.toml                   @therecluse26
+/src/lib.rs                   @therecluse26
+
+# The rules of the module graph, the crates, and comments.
+/tests/architecture.rs        @therecluse26
+
+# The checks, CI, and how mutants run.
+/scripts/                     @therecluse26
+/.github/                     @therecluse26
+/.config/nextest.toml         @therecluse26
+/.cargo/mutants.toml          @therecluse26
+
+# What an agent reads, and the hook that runs the checks.
+/AGENTS.md                    @therecluse26
+/CLAUDE.md                    @therecluse26
+/.claude/                     @therecluse26

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Lists each file of the diff from main that `.github/CODEOWNERS` owns: the files that hold the
+# rules of the crate. In CI, each one is a warning on the pull request, so a change to a rule is
+# seen before the merge. It never fails.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+base=$(git merge-base "origin/${GITHUB_BASE_REF:-main}" HEAD)
+patterns=$(grep -oE '^/[^ ]+' .github/CODEOWNERS | sed 's|^/||')
+
+owned() {
+  local file=$1 pattern
+  while IFS= read -r pattern; do
+    case "$pattern" in
+      */) [[ "$file" == "$pattern"* ]] && return 0 ;;
+      *) [[ "$file" == "$pattern" ]] && return 0 ;;
+    esac
+  done <<<"$patterns"
+  return 1
+}
+
+while IFS= read -r file; do
+  owned "$file" || continue
+  if [ -n "${GITHUB_ACTIONS:-}" ]; then
+    echo "::warning file=$file::This pull request changes $file, which holds rules of the crate. Check that the change doesn't loosen a rule so that the code passes."
+    echo "- \`$file\`" >>"$GITHUB_STEP_SUMMARY"
+  else
+    echo "$file"
+  fi
+done < <(git diff --name-only "$base" HEAD)

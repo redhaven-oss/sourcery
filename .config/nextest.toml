@@ -1,0 +1,4 @@
+# Only cargo-mutants runs the tests with nextest. A flaky test that fails once would count a mutant
+# as caught. A test that fails and then passes counts as flaky.
+[profile.default]
+retries = 2

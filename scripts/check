@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# The checks that CI runs. Run it before you finish a change.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+# The library alone, without the dev-dependencies, as `cargo publish` builds it.
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+cargo test

@@ -1,0 +1,29 @@
+name: Mutants
+
+# Every mutant of the crate. A pull request tests only the mutants in its own lines, in tests.yml.
+on:
+  schedule:
+    # Mondays at 5:00 AM EST, which is 6:00 AM EDT.
+    - cron: "0 10 * * 1"
+  workflow_dispatch:
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      # Git's empty tree. The diff from it holds each line of the crate.
+      MUTANTS_BASE: 4b825dc642cb6eb9a060e54bf8d69288fbee4904
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants,cargo-nextest
+      - run: scripts/mutants-in-diff
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: mutants
+          path: ${{ runner.temp }}/mutants/mutants.out

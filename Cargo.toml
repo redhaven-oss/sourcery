@@ -1,0 +1,53 @@
+# Each crate of `crates/` is a member. There is none yet.
+[workspace]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+repository = "https://github.com/redhaven-oss/sourcery"
+
+# Line numbers, without the rest of the debug info. Each mutant relinks every test binary, and
+# this cuts that time.
+[profile.dev]
+debug = "line-tables-only"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+allow_attributes_without_reason = "warn"
+
+[package]
+name = "redhaven-sourcery"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Event sourcing for Laravel for Rust."
+license.workspace = true
+repository.workspace = true
+keywords = ["laravel", "event-sourcing", "events", "cqrs"]
+categories = ["web-programming", "database"]
+# The tools of this repository. A user of the crate needs none of them.
+exclude = [
+  ".cargo/",
+  ".claude/",
+  ".config/",
+  ".github/",
+  "scripts/",
+  "AGENTS.md",
+  "CLAUDE.md",
+  "CONTRIBUTING.md",
+  "clippy.toml",
+]
+
+[dev-dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full", "visit"] }
+
+# Each target: the library and the tests. The rules for the library alone are at the top of
+# `src/lib.rs`. `clippy.toml` holds what a test may do, and the banned functions and types.
+[lints]
+workspace = true

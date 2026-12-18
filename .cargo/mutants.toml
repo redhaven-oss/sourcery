@@ -1,0 +1,4 @@
+test_tool = "nextest"
+# nextest fails when a crate has no tests, and that failure would count each of its mutants as
+# caught.
+additional_cargo_test_args = ["--no-tests=pass"]

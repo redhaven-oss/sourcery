@@ -1,0 +1,50 @@
+name: Release
+
+# Publishes each crate of the workspace to crates.io when a tag such as `v0.2.0` is pushed. The tag
+# names a commit of main, and the version in `Cargo.toml`. The job reads the secret
+# `CARGO_REGISTRY_TOKEN` of the environment `release`: a crates.io token that may publish each
+# crate. Let only a `v*` tag use that environment, so that a workflow on a branch can't read the
+# token. Let only an admin push a `v*` tag, with a ruleset such as "Release tags" of the
+# repository redhaven-oss/tenantry.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks
+      - name: The tag names a commit of main, and the version in Cargo.toml
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "The tag $GITHUB_REF_NAME names a commit that main doesn't have. Tag a commit of main." >&2
+            exit 1
+          fi
+          version=$(cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "redhaven-sourcery") | .version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "The tag $GITHUB_REF_NAME isn't v$version, the version in Cargo.toml." >&2
+            exit 1
+          fi
+      - name: Checks and tests
+        run: scripts/check
+      - name: The public API against crates.io
+        run: scripts/semver
+      - name: Publish
+        run: cargo publish --workspace
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
