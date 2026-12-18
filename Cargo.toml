@@ -1,5 +1,7 @@
-# Each crate of `crates/` is a member. There is none yet.
+# Each crate of `crates/` is a member, and a default member, so that `cargo test` runs its tests.
 [workspace]
+members = ["crates/macros"]
+default-members = [".", "crates/macros"]
 
 [workspace.package]
 version = "0.1.0"
@@ -43,8 +45,15 @@ exclude = [
   "clippy.toml",
 ]
 
+[dependencies]
+redhaven-sourcery-macros = { version = "0.1.0", path = "crates/macros" }
+serde = "1"
+
 [dev-dependencies]
 proc-macro2 = { version = "1", features = ["span-locations"] }
+# The tests and the examples derive the events' `Serialize` and `Deserialize`, as an application
+# does.
+serde = { version = "1", features = ["derive"] }
 syn = { version = "2", features = ["full", "visit"] }
 
 # Each target: the library and the tests. The rules for the library alone are at the top of

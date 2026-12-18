@@ -1,0 +1,23 @@
+[package]
+name = "redhaven-sourcery-macros"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Internal to redhaven-sourcery, and not for direct use: the derives of events, `Event`, and of the events of an aggregate, `EventSet`."
+license.workspace = true
+repository.workspace = true
+keywords = ["laravel", "event-sourcing", "events", "macro"]
+categories = ["web-programming", "database"]
+
+[lib]
+proc-macro = true
+
+# Only Rust syntax. The compiler keeps events and the framework out of this crate. The code that
+# its derives write names `redhaven_sourcery`, and compiles in the application.
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = "2"
+
+[lints]
+workspace = true
