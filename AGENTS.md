@@ -8,7 +8,7 @@ Each rule of this crate is a check, and each failure names its fix:
 
 - `Cargo.toml`: the lints for each target. `clippy.toml`: what a test may do that the library may not. A banned function or type goes there, with its fix as the `reason`.
 - The top of `src/lib.rs`: the lints for the library alone.
-- `crates/`: code that needs nothing of the framework, so the compiler keeps the framework out. One module of `src/` is the way in to each crate. There is no crate yet.
+- `crates/`: code that needs nothing of the framework, so the compiler keeps the framework out. One module of `src/` is the way in to each crate. `crates/macros` holds the derives `Event` and `EventSet`, and `src/event.rs` is the way in to it.
 - `tests/architecture.rs`: which module uses which, in `LAYERS`, and which modules use each framework surface and each crate of `crates/`, in `SURFACES`. The library crates have no `//` comments, and no doc lines on items that aren't `pub`. Each crate of `crates/` says in its README, its description, and its docs that it is internal.
 - `scripts/semver`: CI compares the public API of each crate with its version on crates.io. A break needs a new minor version in `Cargo.toml`. A tag such as `v0.2.0` on main publishes each crate, from `.github/workflows/release.yml`.
 - `scripts/mutants-in-diff`: CI runs it on each pull request. A missed mutant is a changed line that no test checks. cargo-mutants makes no mutant in a function named `new` or in an `impl Default`, so `tests/architecture.rs` fails when one holds logic. Run `scripts/mutants-in-diff` before you push.

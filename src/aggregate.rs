@@ -1,0 +1,76 @@
+use crate::event::EventSet;
+
+/// State that Sourcery builds from one stream, plus the commands that decide new events.
+///
+/// An aggregate is a plain implementation of this trait. [`apply`](Aggregate::apply) changes the
+/// state by one event, and [`fold`] builds the state from the events of a stream.
+///
+/// A command is a method of the aggregate's own type. It takes `&self`, and returns the new events
+/// or the aggregate's own error, as in
+/// `fn ship(&self) -> Result<Vec<OrderEvent>, OrderError>`. It writes nothing.
+///
+/// `apply` matches on the aggregate's events. So an `apply` that misses an event doesn't compile:
+///
+/// ```compile_fail,E0004
+/// use redhaven_sourcery::{Aggregate, Event, EventSet};
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Event, Serialize, Deserialize)]
+/// #[event(name = "order.placed")]
+/// struct OrderPlaced;
+///
+/// #[derive(Event, Serialize, Deserialize)]
+/// #[event(name = "order.shipped")]
+/// struct OrderShipped;
+///
+/// #[derive(EventSet)]
+/// enum OrderEvent {
+///     Placed(OrderPlaced),
+///     Shipped(OrderShipped),
+/// }
+///
+/// #[derive(Default)]
+/// struct Order {
+///     placed: bool,
+/// }
+///
+/// impl Aggregate for Order {
+///     const NAME: &'static str = "order";
+///     type Event = OrderEvent;
+///
+///     fn apply(&mut self, event: &OrderEvent) {
+///         match event {
+///             OrderEvent::Placed(_) => self.placed = true,
+///         }
+///     }
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't an aggregate",
+    label = "expected an aggregate",
+    note = "implement `redhaven_sourcery::Aggregate` for `{Self}`"
+)]
+pub trait Aggregate: Default + Send + Sync + 'static {
+    /// The stored name of the aggregate, such as `"order"`.
+    const NAME: &'static str;
+
+    /// The events of the aggregate: an enum that derives [`EventSet`].
+    type Event: EventSet;
+
+    /// Changes the state by one event of its stream. It can't fail: the event is a fact that
+    /// happened.
+    fn apply(&mut self, event: &Self::Event);
+}
+
+/// Builds the state of an aggregate from the events of its stream. It starts from `Default`, and
+/// applies each event in order.
+///
+/// The [crate docs](crate) show it in a whole aggregate.
+#[must_use]
+pub fn fold<'a, A: Aggregate>(events: impl IntoIterator<Item = &'a A::Event>) -> A {
+    let mut state = A::default();
+    for event in events {
+        state.apply(event);
+    }
+    state
+}

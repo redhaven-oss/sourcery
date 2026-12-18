@@ -1,0 +1,188 @@
+pub use redhaven_sourcery_macros::{Event, EventSet};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+/// A fact that happened, such as an order that a customer placed.
+///
+/// An event is a struct with a stable stored name. Derive `Event` on the struct, and give the
+/// stored name in `#[event(name = "...")]`. An event is serde's `Serialize` and `Deserialize`, so
+/// derive those too.
+///
+/// ```
+/// use redhaven_sourcery::Event;
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Event, Serialize, Deserialize)]
+/// #[event(name = "order.placed")]
+/// struct OrderPlaced {
+///     total: u64,
+/// }
+///
+/// assert_eq!(OrderPlaced::NAME, "order.placed");
+/// ```
+///
+/// The stored name never comes from the name of the struct or from its path. So a rename of the
+/// struct, or a move to another module, keeps its stored name. An event without a stored name
+/// doesn't compile:
+///
+/// ```compile_fail
+/// use redhaven_sourcery::Event;
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Event, Serialize, Deserialize)]
+/// struct OrderPlaced {
+///     total: u64,
+/// }
+/// ```
+///
+/// Nor does an event with an empty name:
+///
+/// ```compile_fail
+/// use redhaven_sourcery::Event;
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Event, Serialize, Deserialize)]
+/// #[event(name = "")]
+/// struct OrderPlaced {
+///     total: u64,
+/// }
+/// ```
+///
+/// One stored name names one type. So an event has no generic parameters, and a generic struct
+/// doesn't compile. Make a struct for each concrete event:
+///
+/// ```compile_fail
+/// use redhaven_sourcery::Event;
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Event, Serialize, Deserialize)]
+/// #[event(name = "order.noted")]
+/// struct OrderNoted<const LINES: usize> {
+///     note: String,
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't an event",
+    label = "expected an event",
+    note = "derive it on the struct of the event: `#[derive(Event, Serialize, Deserialize)]`, \
+            with `#[event(name = \"...\")]`"
+)]
+pub trait Event: Serialize + DeserializeOwned + Send + Sync + 'static {
+    /// The stored name of the event, such as `"order.placed"`.
+    const NAME: &'static str;
+}
+
+/// The events of one aggregate: an enum with one variant for each event struct.
+///
+/// Derive `EventSet` on the enum. Each variant holds one event struct, as in
+/// `Placed(OrderPlaced)`. For each variant, the derive implements `From<E>` for the enum, where
+/// `E` is the event struct of the variant. So `OrderPlaced { .. }.into()` is an event of the set.
+///
+/// ```
+/// use redhaven_sourcery::{Event, EventSet};
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Event, Serialize, Deserialize)]
+/// #[event(name = "order.placed")]
+/// struct OrderPlaced {
+///     total: u64,
+/// }
+///
+/// #[derive(Event, Serialize, Deserialize)]
+/// #[event(name = "order.shipped")]
+/// struct OrderShipped;
+///
+/// #[derive(EventSet)]
+/// enum OrderEvent {
+///     Placed(OrderPlaced),
+///     Shipped(OrderShipped),
+/// }
+///
+/// let event: OrderEvent = OrderShipped.into();
+/// assert_eq!(event.name(), "order.shipped");
+/// assert_eq!(OrderEvent::NAMES, ["order.placed", "order.shipped"]);
+/// ```
+///
+/// Each event of a set has a stored name of its own. Two events with the same name don't compile:
+///
+/// ```compile_fail,E0080
+/// use redhaven_sourcery::{Event, EventSet};
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Event, Serialize, Deserialize)]
+/// #[event(name = "order.placed")]
+/// struct OrderPlaced {
+///     total: u64,
+/// }
+///
+/// #[derive(Event, Serialize, Deserialize)]
+/// #[event(name = "order.placed")]
+/// struct OrderShipped;
+///
+/// #[derive(EventSet)]
+/// enum OrderEvent {
+///     Placed(OrderPlaced),
+///     Shipped(OrderShipped),
+/// }
+/// ```
+///
+/// Nor does a variant that doesn't hold one event struct:
+///
+/// ```compile_fail
+/// use redhaven_sourcery::{Event, EventSet};
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Event, Serialize, Deserialize)]
+/// #[event(name = "order.placed")]
+/// struct OrderPlaced {
+///     total: u64,
+/// }
+///
+/// #[derive(EventSet)]
+/// enum OrderEvent {
+///     Placed(OrderPlaced),
+///     Shipped,
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't an event set",
+    label = "expected an event set",
+    note = "derive `EventSet` on an enum with one variant for each event, as in \
+            `enum OrderEvent {{ Placed(OrderPlaced) }}`"
+)]
+pub trait EventSet: Send + Sync + 'static {
+    /// The stored names of the events of the set, in the order of the variants.
+    const NAMES: &'static [&'static str];
+
+    /// The stored name of the event that the value holds.
+    fn name(&self) -> &'static str;
+}
+
+/// Whether two stored names are the same. It runs at compile time, in the check of `EventSet`.
+#[must_use]
+pub const fn same_name(a: &str, b: &str) -> bool {
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    while let ([first_a, rest_a @ ..], [first_b, rest_b @ ..]) = (a, b) {
+        if *first_a != *first_b {
+            return false;
+        }
+        (a, b) = (rest_a, rest_b);
+    }
+    a.is_empty() && b.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_name;
+
+    #[test]
+    fn same_name_compares_each_byte() {
+        assert!(same_name("order.placed", "order.placed"));
+        assert!(same_name("", ""));
+        assert!(!same_name("order.placed", "order.shipped"));
+        assert!(!same_name("order.placed", "Order.placed"));
+        assert!(!same_name("order", "order.placed"));
+        assert!(!same_name("order.placed", "order"));
+        assert!(!same_name("", "order"));
+    }
+}

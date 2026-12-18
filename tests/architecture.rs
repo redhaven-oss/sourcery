@@ -9,11 +9,16 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 0] = [];
+const LAYERS: [&str; 3] = ["event", "aggregate", "testing"];
 
 /// The framework's surfaces and the crates of `crates/`, with the only modules that use each one,
 /// and what the others do instead.
-const SURFACES: [(&str, &[&str], &str); 0] = [];
+const SURFACES: [(&str, &[&str], &str); 1] = [(
+    "redhaven_sourcery_macros",
+    &["event"],
+    "`src/event.rs` is the one way in to the derives of `redhaven-sourcery-macros`. Re-export what \
+     you need there, and use it from `crate::event`.",
+)];
 
 #[test]
 fn each_module_uses_only_the_modules_below_it() {
