@@ -168,8 +168,8 @@
 //! # Projectors
 //!
 //! A projector keeps tables of the application up to date with each tenant's order, such as a
-//! table of the sales of each day. Its handler is an `async fn` with [`projector`], and gets each
-//! event of its tenant once, in the order of the positions:
+//! table of the sales of each day. Its handler is an `async fn` with [`projector`], and runs on
+//! the events of its tenant in the order of the positions:
 //!
 //! ```no_run
 //! # use redhaven_sourcery::Event;
@@ -216,14 +216,27 @@
 //! }
 //! ```
 //!
+//! The table `daily_sales` has the primary key `(tenant_id, day)`. So the insert of a second row
+//! of one day fails, and the day's sales never split across two rows.
+//!
 //! That is the whole projector. `#[projector]` adds it to the program, so it needs nothing else:
 //!
+//! - The writes of the handler for an event commit once, with the checkpoint past the event. The
+//!   handler can run on an event more than once: a round that fails or ends as busy rolls back,
+//!   and the next one runs the handler again on its events. So the handler writes only through
+//!   `laravel::db`, whose writes roll back with the round. Anything else that it changes, such as
+//!   a counter in memory, changes once for each time the handler runs.
+//! - The handler reaches a service of the application with `laravel::resolve`, as
+//!   `laravel::resolve::<Prices>().await?`. It keeps no state of its own between events: the
+//!   state of a projector is in its tables.
 //! - The stored name, in `#[projector(name = "...")]`, has 1 to 128 characters. It names the
 //!   projector's checkpoints. A projector with a new name starts again from the first event.
 //! - The handler takes an [`EventSet`] of the events that it handles, of any aggregates, and a
 //!   [`Recorded`]: the tenant, the aggregate, the stream, the version, the position, and the time
 //!   of the event. An event of another stored name passes it, and its payload is never
-//!   deserialized. A payload that doesn't deserialize into its struct is a failure of the handler.
+//!   deserialized. Sourcery can't tell an event that the projector leaves out on purpose from one
+//!   that it forgot, so it says nothing of either. A payload that doesn't deserialize into its
+//!   struct is a failure of the handler.
 //! - The stored name of an event starts with its aggregate's, as [`Event`] says. So an event that
 //!   the handler names comes from one aggregate. An event set with a name of no aggregate, as
 //!   `created`, doesn't compile:
@@ -251,8 +264,14 @@
 //! - A projector has no effect outside the database: no mail, no queued job, no request to
 //!   another service, no other connection, no task, and no [`execute`](Stream::execute). A
 //!   later release adds reactors for those.
-//! - The projector is in the program when its crate is. Two projectors of one stored name stop
-//!   each run with [`Error::SameProjectorName`], before any SQL.
+//! - The projector is in the program when the program links its crate. Rust links a dependency
+//!   only when the program's code names it, so a crate of projectors and nothing else is left out,
+//!   with its projectors, and no error. Cargo warns of it as an unused dependency. Name the crate
+//!   in the program, as `use sales as _;`. Nothing of a crate left out is in the program, so
+//!   Sourcery can't see it.
+//! - The handler is an `async fn` outside each `impl`.
+//! - Two projectors of one stored name stop each run with [`Error::SameProjectorName`], before
+//!   any SQL.
 //! - An event that a projector adds to its event set later never reaches it for the positions
 //!   that its checkpoints passed. A later release replays a projector from the first event.
 //!
@@ -264,8 +283,10 @@
 //! none, then runs rounds. Each round is a transaction of its own. Its first statement locks the
 //! checkpoint. It skips the lock that another transaction holds: then the run ends at once. Then
 //! the round reads the next events of the order, runs the handler on each, moves the checkpoint
-//! to the last, and commits. A round locks no row of the order. So no append and no step waits
-//! for a run, and a run waits for none of them.
+//! to the last, and commits. A round locks no row of the order. So on PostgreSQL, MySQL, and
+//! MariaDB, no append and no step waits for a run, and a run waits for none of them. On SQLite,
+//! one writer at a time writes the database's file, and each transaction starts as a writer. So a
+//! round waits for an append or a step, and each of them waits for a round.
 //!
 //! When the handler fails at an event:
 //!

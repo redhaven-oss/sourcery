@@ -308,6 +308,8 @@ pub async fn run(projector: &str, limits: Limits) -> laravel::Result<Ran> {
 /// tenant, so that its next run tries the event after its checkpoint again. A tenant without a
 /// checkpoint keeps none.
 ///
+/// It updates the checkpoint, so it waits for a round that holds the checkpoint to end.
+///
 /// It works for the tenant of the scope that it runs in: the tenant's ID in a tenant's scope, and
 /// no tenant in central. Outside both, it is no tenant without a tenancy package, and
 /// [`Error::Outside`] with one.
@@ -324,6 +326,8 @@ pub async fn restart(projector: &str) -> laravel::Result<()> {
 /// position 0, and clears its failure and its stop, so that its next run handles each event of
 /// the tenant from the first. It changes no table of the projector. A later release replays
 /// projectors with it. A tenant without a checkpoint keeps none.
+///
+/// It updates the checkpoint, so it waits for a round that holds the checkpoint to end.
 ///
 /// It works for the tenant of the scope that it runs in: the tenant's ID in a tenant's scope, and
 /// no tenant in central. Outside both, it is no tenant without a tenancy package, and
