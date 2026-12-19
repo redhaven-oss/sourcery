@@ -277,8 +277,9 @@ pub enum Error {
     },
     /// A projector stopped for a tenant. Sourcery reports it once, through `laravel::report`.
     ///
-    /// It stops after its handler fails at one event 10 times, or when the tenant's order has a
-    /// gap. It stays stopped until it is restarted.
+    /// It stops after its handler fails at one event 10 times, or at once when the tenant's order
+    /// has a gap or an [`EventOfNoAggregate`](Self::EventOfNoAggregate). It stays stopped until it
+    /// is restarted.
     #[error(
         "the projector `{projector}` stopped for the tenant `{tenant}` at the event after position \
          {position}, after {attempts} attempts: {error}; fix the handler or the event, then \
@@ -320,7 +321,9 @@ pub enum Error {
     },
     /// The order holds an event whose stored name doesn't start with the stored name of its
     /// aggregate and a dot. Sourcery never appends one: a writer other than Sourcery did. So the
-    /// projector that names the event can't tell which aggregate's event it is.
+    /// projector that names the event can't tell which aggregate's event it is. The projector
+    /// stops for the tenant at once, and Sourcery reports
+    /// [`ProjectorStopped`](Self::ProjectorStopped).
     #[error(
         "the projector `{projector}` reads the event `{event}` of the aggregate `{aggregate}` at \
          position {position}, and the stored name of an event of `{aggregate}` starts with \

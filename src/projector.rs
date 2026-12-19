@@ -402,8 +402,8 @@ async fn round(projector: &'static Projector, tenant: &str, events: u64) -> lara
                 position,
             }) => {
                 moved += handled;
-                if let Some(failure) = failure {
-                    let end = record(projector, tenant, position, failure, false).await?;
+                if let Some((failure, stop)) = failure {
+                    let end = record(projector, tenant, position, failure, stop).await?;
                     return Ok(Round::Ended { events: moved, end });
                 }
                 if one_by_one && handled == 1 && moved < events {
@@ -425,21 +425,24 @@ async fn round(projector: &'static Projector, tenant: &str, events: u64) -> lara
         let Some(start) = seen.start.filter(|_| !of_the_environment(&error, driver)) else {
             return Err(error);
         };
-        let gap = matches!(error.downcast_ref::<Error>(), Some(Error::Gap { .. }));
+        let stop = matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::Gap { .. } | Error::EventOfNoAggregate { .. })
+        );
         match seen.failed {
             Some(before) if before > 0 => {
                 limit = before;
                 expected = Some(start);
-                failure = Some(error.to_string());
+                failure = Some((error.to_string(), stop));
             }
-            None if !gap && limit > 1 => {
+            None if !stop && limit > 1 => {
                 limit = 1;
                 expected = Some(start);
                 failure = None;
                 one_by_one = true;
             }
             _ => {
-                let end = record(projector, tenant, start, error.to_string(), gap).await?;
+                let end = record(projector, tenant, start, error.to_string(), stop).await?;
                 return Ok(ended(end));
             }
         }

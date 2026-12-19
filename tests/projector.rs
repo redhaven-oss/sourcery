@@ -1787,7 +1787,7 @@ async fn a_deadlock_at_the_insert_of_a_checkpoint_ends_the_run_as_busy() {
 }
 
 #[laravel::test]
-async fn an_event_that_another_writer_gave_to_another_aggregate_stops_the_projector_at_it() {
+async fn an_event_that_another_writer_gave_to_another_aggregate_stops_the_projector_at_once() {
     deployed("projector_foreign", async || {
         append::<Order>("foreign", "1", 3, false).await?;
         drain("foreign").await?;
@@ -1802,20 +1802,32 @@ async fn an_event_that_another_writer_gave_to_another_aggregate_stops_the_projec
             .update(values! { aggregate: "customer" })
             .await?;
 
-        stops_after_10_attempts(
-            "sales",
-            "foreign",
-            1,
-            "a writer other than Sourcery wrote it",
-        )
-        .await?;
-        assert_eq!(positions("foreign", "sales").await?, [1]);
-        let report = &reported("foreign")[0];
+        assert_eq!(
+            run("sales", "foreign", LIMITS).await?,
+            ran(1, Ended::Stopped)
+        );
+        let stopped = checkpoint_of("foreign", "sales").await?;
+        assert_eq!(
+            (stopped.position, stopped.attempts, stopped.stopped),
+            (1, 1, true)
+        );
+        let last_error = stopped.last_error.unwrap_or_default();
         assert!(
-            report.contains(
+            last_error.contains("a writer other than Sourcery wrote it"),
+            "{last_error}"
+        );
+        assert_eq!(positions("foreign", "sales").await?, [1]);
+        assert_eq!(
+            run("sales", "foreign", LIMITS).await?,
+            ran(0, Ended::Stopped)
+        );
+        let reports = reported("foreign");
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(
+            reports[0].contains(
                 "reads the event `order.placed` of the aggregate `customer` at position 2"
             ),
-            "{report}"
+            "{reports:?}"
         );
         Ok(())
     })

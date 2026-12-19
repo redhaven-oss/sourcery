@@ -296,15 +296,17 @@
 //! - After 10 attempts, about 8 minutes after the first, the projector stops for the tenant.
 //!   Sourcery reports [`Error::ProjectorStopped`] through `laravel::report`, once. The other
 //!   projectors, and the other tenants, run on. The projector stays stopped until it is restarted.
-//! - A gap in the order stops the projector at once.
+//! - A gap in the order stops the projector at once. So does an event whose stored name doesn't
+//!   start with its aggregate's, which only a writer other than Sourcery writes. Only a change of
+//!   the data fixes either, so a later attempt would fail the same way.
 //! - Each failure of a round is an attempt at an event, whatever its kind, except the failures of
 //!   the environment. A deadlock, a serialization failure, and MariaDB's error 1020 count no
 //!   attempt: the run ends as busy, and the next one tries again. A lost connection, a connection
 //!   that the run can't get, a full disk, and a server out of memory count none either: the run
 //!   returns the error. A lost connection is one that `laravel::db` calls lost, as PostgreSQL's
-//!   class 08, and MariaDB's error 1927 of a killed connection. A full disk and a server out of memory are PostgreSQL's
-//!   classes 53 and 58, MySQL's and MariaDB's errors 1021, 1041 and 1114, and SQLite's
-//!   `SQLITE_FULL`, `SQLITE_IOERR` and `SQLITE_NOMEM`.
+//!   class 08, and MariaDB's error 1927 of a killed connection. A full disk and a server out of
+//!   memory are PostgreSQL's classes 53 and 58, MySQL's and MariaDB's errors 1021, 1041 and 1114,
+//!   and SQLite's `SQLITE_FULL`, `SQLITE_IOERR` and `SQLITE_NOMEM`.
 //! - A failure after the handler ran on each event of the round, as at its commit, belongs to no
 //!   event yet. The run runs the events again, one round for each, to find the event.
 //! - A panic of the handler is a failure of its event, with the panic's message. The round rolls
