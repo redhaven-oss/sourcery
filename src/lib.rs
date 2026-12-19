@@ -224,6 +224,28 @@
 //!   [`Recorded`]: the tenant, the aggregate, the stream, the version, the position, and the time
 //!   of the event. An event of another stored name passes it, and its payload is never
 //!   deserialized. A payload that doesn't deserialize into its struct is a failure of the handler.
+//! - The stored name of an event starts with its aggregate's, as [`Event`] says. So an event that
+//!   the handler names comes from one aggregate. An event set with a name of no aggregate, as
+//!   `created`, doesn't compile:
+//!
+//! ```compile_fail,E0080
+//! # use redhaven_sourcery::{Event, EventSet, Recorded, projector};
+//! # use serde::{Deserialize, Serialize};
+//! #[derive(Event, Serialize, Deserialize)]
+//! #[event(name = "created")]
+//! struct CustomerCreated;
+//!
+//! #[derive(EventSet)]
+//! enum Customers {
+//!     Created(CustomerCreated),
+//! }
+//!
+//! #[projector(name = "customers")]
+//! async fn customers(_: Customers, _: &Recorded) -> laravel::Result<()> {
+//!     Ok(())
+//! }
+//! ```
+//!
 //! - The handler writes through `laravel::db`, on the default connection. Its writes commit with
 //!   the checkpoint, or not at all.
 //! - A projector has no effect outside the database: no mail, no queued job, no request to

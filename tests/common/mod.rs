@@ -128,19 +128,46 @@ pub struct Plan {
 impl Aggregate for Plan {
     const NAME: &'static str = "plan";
     const CENTRAL: bool = true;
-    type Event = OrderEvent;
+    type Event = PlanEvent;
 
-    fn apply(&mut self, event: &OrderEvent) {
+    fn apply(&mut self, PlanEvent::Placed(placed): &PlanEvent) {
         self.events += 1;
-        if let OrderEvent::Placed(placed) = event {
-            self.total += placed.total;
-        }
+        self.total += placed.total;
     }
 }
 
-/// A command of any aggregate with the events of `Order`: it places `total`.
-pub fn placed<A>(total: u64) -> impl Fn(&A) -> Result<Vec<OrderEvent>, OrderError> {
-    move |_| Ok(vec![OrderPlaced { total }.into()])
+#[derive(Event, Serialize, Deserialize, Debug, PartialEq)]
+#[event(name = "plan.placed")]
+pub struct PlanPlaced {
+    pub total: u64,
+}
+
+#[derive(EventSet, Debug, PartialEq)]
+pub enum PlanEvent {
+    Placed(PlanPlaced),
+}
+
+/// An aggregate with an event that places a total.
+pub trait Places: Aggregate {
+    /// The event that places `total`.
+    fn placed(total: u64) -> Self::Event;
+}
+
+impl Places for Order {
+    fn placed(total: u64) -> OrderEvent {
+        OrderPlaced { total }.into()
+    }
+}
+
+impl Places for Plan {
+    fn placed(total: u64) -> PlanEvent {
+        PlanPlaced { total }.into()
+    }
+}
+
+/// A command of either aggregate: it places `total`.
+pub fn placed<A: Places>(total: u64) -> impl Fn(&A) -> Result<Vec<A::Event>, OrderError> {
+    move |_| Ok(vec![A::placed(total)])
 }
 
 /// Each table of `create_tables!`, by name.

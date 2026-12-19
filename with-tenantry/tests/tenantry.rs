@@ -16,7 +16,7 @@ use redhaven_tenantry::{TenantId, central, in_tenant, run, tenants};
 use tokio::sync::Notify;
 
 /// Appends an event of `total` to the stream `7` of `A`.
-async fn execute<A: Aggregate<Event = OrderEvent>>(total: u64) -> laravel::Result<Executed> {
+async fn execute<A: Places>(total: u64) -> laravel::Result<Executed> {
     stream::<A>("7").execute(placed(total)).await
 }
 

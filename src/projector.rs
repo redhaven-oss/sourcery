@@ -11,6 +11,7 @@ use laravel::str::Uuid;
 use laravel::time::Timestamp;
 
 use crate::error::{Error, Work};
+use crate::event::{self, EventSet};
 use crate::order::{self, Limits, Ordered};
 use crate::tenant::{CHECKPOINTS, COLUMN, Tenant};
 
@@ -77,8 +78,17 @@ pub fn handled<'a, E, F>(
     handler: impl FnOnce(E) -> F,
 ) -> Handled<'a>
 where
+    E: EventSet,
     F: Future<Output = laravel::Result<()>> + Send + 'a,
 {
+    const {
+        assert!(
+            event::of_some_aggregate(E::NAMES),
+            "a projector names only events of aggregates, and the stored name of an event of an \
+             aggregate starts with the aggregate's stored name and a dot, as `order.placed`; give \
+             each event in the projector's event set the stored name of an aggregate's event"
+        );
+    }
     Some(read?.map(|event| -> Handling<'a> { Box::pin(handler(event)) }))
 }
 
@@ -473,7 +483,17 @@ async fn handled_by(projector: &Projector, tenant: &str, ordered: Ordered) -> la
         position: ordered.position,
         appended_at: ordered.appended_at,
     };
-    match (projector.handle)(&ordered.event, ordered.payload, &recorded) {
+    let handled = (projector.handle)(&ordered.event, ordered.payload, &recorded);
+    if handled.is_some() && !event::of_the_aggregate(&recorded.aggregate, &ordered.event) {
+        return Err(Error::EventOfNoAggregate {
+            projector: projector.name,
+            aggregate: recorded.aggregate.clone(),
+            event: ordered.event,
+            position: ordered.position,
+        }
+        .into());
+    }
+    match handled {
         None => Ok(()),
         Some(Ok(handling)) => handling.await,
         Some(Err(source)) => Err(Error::ProjectorPayload {

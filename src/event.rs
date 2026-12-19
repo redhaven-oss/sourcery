@@ -21,6 +21,40 @@ use serde::de::DeserializeOwned;
 /// assert_eq!(OrderPlaced::NAME, "order.placed");
 /// ```
 ///
+/// The stored name of an event of an aggregate is the aggregate's stored name, a dot, and more,
+/// as `order.placed` for the aggregate `order`. So no two aggregates share the stored name of an
+/// event, and a projector that names an event gets the events of one aggregate. An aggregate's
+/// stored name has no dot, so that `order` and `order.line` can't both own `order.line.added`.
+/// An aggregate with events has a stored name of 126 characters at most, since an event's has 128.
+/// [`stream`](crate::stream) checks the names when the program compiles. An event of one aggregate
+/// in the event set of another doesn't compile:
+///
+/// ```compile_fail,E0080
+/// use redhaven_sourcery::{Aggregate, Event, EventSet};
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Event, Serialize, Deserialize)]
+/// #[event(name = "created")]
+/// struct CustomerCreated;
+///
+/// #[derive(EventSet)]
+/// enum CustomerEvent {
+///     Created(CustomerCreated),
+/// }
+///
+/// #[derive(Default)]
+/// struct Customer;
+///
+/// impl Aggregate for Customer {
+///     const NAME: &'static str = "customer";
+///     type Event = CustomerEvent;
+///
+///     fn apply(&mut self, _: &CustomerEvent) {}
+/// }
+///
+/// let _ = redhaven_sourcery::stream::<Customer>("7");
+/// ```
+///
 /// The stored name never comes from the name of the struct or from its path. So a rename of the
 /// struct, or a move to another module, keeps its stored name. An event without a stored name
 /// doesn't compile:
@@ -244,9 +278,88 @@ pub const fn same_name(a: &str, b: &str) -> bool {
     a.is_empty() && b.is_empty()
 }
 
+pub(crate) const fn named_for(aggregate: &str, names: &[&str]) -> bool {
+    let mut bytes = aggregate.as_bytes();
+    while let [first, rest @ ..] = bytes {
+        if *first == b'.' {
+            return false;
+        }
+        bytes = rest;
+    }
+    let mut names = names;
+    while let [first, rest @ ..] = names {
+        if !of_the_aggregate(aggregate, first) {
+            return false;
+        }
+        names = rest;
+    }
+    true
+}
+
+pub(crate) const fn of_some_aggregate(mut names: &[&str]) -> bool {
+    while let [first, rest @ ..] = names {
+        let mut after = first.as_bytes();
+        while let [byte, rest @ ..] = after {
+            after = rest;
+            if *byte == b'.' {
+                break;
+            }
+        }
+        if after.is_empty() || after.len() + 1 == first.len() {
+            return false;
+        }
+        names = rest;
+    }
+    true
+}
+
+pub(crate) const fn of_the_aggregate(aggregate: &str, event: &str) -> bool {
+    let (mut aggregate, mut event) = (aggregate.as_bytes(), event.as_bytes());
+    while let ([first_a, rest_a @ ..], [first_e, rest_e @ ..]) = (aggregate, event) {
+        if *first_a != *first_e {
+            return false;
+        }
+        (aggregate, event) = (rest_a, rest_e);
+    }
+    aggregate.is_empty() && matches!(event, [b'.', _, ..])
+}
+
 #[cfg(test)]
 mod tests {
-    use super::same_name;
+    use super::{named_for, of_some_aggregate, of_the_aggregate, same_name};
+
+    #[test]
+    fn an_event_of_an_aggregate_has_the_aggregate_s_name_a_dot_and_more() {
+        assert!(of_the_aggregate("order", "order.placed"));
+        assert!(of_the_aggregate("order", "order.line.added"));
+        for event in [
+            "order",
+            "order.",
+            "orderly.placed",
+            "placed",
+            "",
+            "orde.placed",
+        ] {
+            assert!(!of_the_aggregate("order", event), "{event}");
+        }
+        assert!(named_for("order", &["order.placed", "order.shipped"]));
+        assert!(named_for("order", &[]));
+        assert!(!named_for("order", &["order.placed", "customer.created"]));
+        assert!(!named_for("order.line", &["order.line.added"]));
+        assert!(
+            named_for("", &[]),
+            "the store refuses an empty name when it runs"
+        );
+        assert!(of_some_aggregate(&[
+            "order.placed",
+            "customer.created",
+            "a.b.c"
+        ]));
+        assert!(of_some_aggregate(&[]));
+        for name in ["created", ".created", "order.", ""] {
+            assert!(!of_some_aggregate(&["order.placed", name]), "{name}");
+        }
+    }
 
     #[test]
     fn same_name_compares_each_byte() {

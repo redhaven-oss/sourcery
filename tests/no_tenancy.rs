@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use laravel::db;
 use laravel::testing::prelude::*;
-use redhaven_sourcery::{Aggregate, stream};
+use redhaven_sourcery::stream;
 use redhaven_tenant::{Current, Id};
 
 fn tenant(id: &str) -> Current {
@@ -24,7 +24,7 @@ fn the_program_has_no_tenancy_package_and_still_names_each_table_of_sourcery() {
 
 /// Appends two events to the stream `7` of `A`: in a tenant, in central, and outside both. Then
 /// reads the state there.
-async fn in_each_scope<A: Aggregate<Event = OrderEvent>>() -> laravel::Result<Vec<A>> {
+async fn in_each_scope<A: Places>() -> laravel::Result<Vec<A>> {
     let mut states = Vec::new();
     for (scope, total) in [
         (tenant("acme"), 100),

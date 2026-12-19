@@ -29,22 +29,34 @@ struct Cart;
 
 impl Aggregate for Cart {
     const NAME: &'static str = "cart";
-    type Event = OrderEvent;
+    type Event = CartEvent;
 
-    fn apply(&mut self, _: &OrderEvent) {}
+    fn apply(&mut self, _: &CartEvent) {}
+}
+
+#[derive(Event, Serialize, Deserialize, Debug)]
+#[event(name = "cart.placed")]
+struct CartPlaced {
+    total: u64,
+}
+
+#[derive(EventSet, Debug)]
+enum CartEvent {
+    Placed(CartPlaced),
 }
 
 #[derive(EventSet, Debug)]
 enum Sales {
     Placed(OrderPlaced),
     Shipped(OrderShipped),
+    CartPlaced(CartPlaced),
 }
 
 /// Writes a row of `projected` for each event of `order` and of `cart`.
 #[projector(name = "sales")]
 async fn sales(event: Sales, recorded: &Recorded) -> laravel::Result<()> {
     let total = match event {
-        Sales::Placed(placed) => placed.total,
+        Sales::Placed(OrderPlaced { total }) | Sales::CartPlaced(CartPlaced { total }) => total,
         Sales::Shipped(OrderShipped) => 0,
     };
     project("sales", recorded, total).await
@@ -100,7 +112,7 @@ async fn counts(event: Sales, recorded: &Recorded) -> laravel::Result<()> {
 #[projector(name = "saved")]
 async fn saved(event: Sales, recorded: &Recorded) -> laravel::Result<()> {
     let total = match event {
-        Sales::Placed(placed) => placed.total,
+        Sales::Placed(OrderPlaced { total }) | Sales::CartPlaced(CartPlaced { total }) => total,
         Sales::Shipped(OrderShipped) => 0,
     };
     db::transaction(async |_| project("saved", recorded, total).await).await
@@ -426,7 +438,8 @@ async fn at_once<T>(work: impl Future<Output = laravel::Result<T>>) -> laravel::
 async fn each_event_reaches_its_projector_once_in_order_with_where_it_was_recorded() {
     deployed("projector_order", async || {
         append::<Order>("order", "1", 2, true).await?;
-        append::<Cart>("order", "9", 1, false).await?;
+        let placed = |_: &Cart| Ok::<_, OrderError>(vec![CartPlaced { total: 1 }.into()]);
+        redhaven_tenant::enter(scope("order"), stream::<Cart>("9").execute(placed)).await?;
         append::<Order>("order", "2", 1, false).await?;
         append::<Order>("order_2", "1", 1, false).await?;
         drain("order").await?;
@@ -1630,6 +1643,42 @@ async fn a_deadlock_at_the_insert_of_a_checkpoint_ends_the_run_as_busy() {
             ran(2, Ended::Done)
         );
         assert_eq!(positions("created_busy", "sales").await?, from_1(2));
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn an_event_that_another_writer_gave_to_another_aggregate_stops_the_projector_at_it() {
+    deployed("projector_foreign", async || {
+        append::<Order>("foreign", "1", 3, false).await?;
+        drain("foreign").await?;
+        let (event,): (laravel::str::Uuid,) = db::table("sourcery_positions")
+            .select(["event_id"])
+            .filter(col("tenant_id").eq("foreign") & col("position").eq(2_i64))
+            .first()
+            .await?
+            .expect("the event at position 2");
+        db::table("sourcery_events")
+            .filter(col("id").eq(event))
+            .update(values! { aggregate: "customer" })
+            .await?;
+
+        stops_after_10_attempts(
+            "sales",
+            "foreign",
+            1,
+            "a writer other than Sourcery wrote it",
+        )
+        .await?;
+        assert_eq!(positions("foreign", "sales").await?, [1]);
+        let report = &reported("foreign")[0];
+        assert!(
+            report.contains(
+                "reads the event `order.placed` of the aggregate `customer` at position 2"
+            ),
+            "{report}"
+        );
         Ok(())
     })
     .await;

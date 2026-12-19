@@ -318,6 +318,25 @@ pub enum Error {
         /// The position of the checkpoint.
         position: i64,
     },
+    /// The order holds an event whose stored name doesn't start with the stored name of its
+    /// aggregate and a dot. Sourcery never appends one: a writer other than Sourcery did. So the
+    /// projector that names the event can't tell which aggregate's event it is.
+    #[error(
+        "the projector `{projector}` reads the event `{event}` of the aggregate `{aggregate}` at \
+         position {position}, and the stored name of an event of `{aggregate}` starts with \
+         `{aggregate}.`; a writer other than Sourcery wrote it, so give the row of \
+         `sourcery_events` the stored name that Sourcery gives the event"
+    )]
+    EventOfNoAggregate {
+        /// The stored name of the projector.
+        projector: &'static str,
+        /// The stored name of the event's aggregate.
+        aggregate: String,
+        /// The stored name of the event.
+        event: String,
+        /// The position of the event.
+        position: i64,
+    },
     /// The handler of a projector panicked at an event. The run counts it as a failure of the
     /// event, and rolls the round back.
     #[error(

@@ -220,6 +220,15 @@ macro_rules! create_tables {
 /// # }
 /// ```
 pub fn stream<A: Aggregate>(id: impl Display) -> Stream<A> {
+    const {
+        assert!(
+            crate::event::named_for(A::NAME, <A::Event as EventSet>::NAMES),
+            "the stored name of each event of an aggregate starts with the aggregate's stored name \
+             and a dot, as `order.placed` for the aggregate `order`, and the aggregate's stored name \
+             has no dot; rename them in `#[event(name = \"...\")]` and in `const NAME`, so that no \
+             two aggregates share the stored name of an event"
+        );
+    }
     Stream {
         id: id.to_string(),
         aggregate: PhantomData,
