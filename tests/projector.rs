@@ -1302,6 +1302,43 @@ async fn a_run_that_fails_at_any_statement_of_sourcery_changes_nothing_it_did_no
     .await;
 }
 
+#[laravel::test]
+async fn a_run_that_looks_for_its_failing_event_one_at_a_time_stops_at_its_limits() {
+    deployed("projector_one_at_a_time", async || {
+        append::<Order>("one_at_a_time", "1", 4, false).await?;
+        drain("one_at_a_time").await?;
+        let fails = Arc::new(Mutex::new(true));
+        db::manager().before_executing({
+            let fails = Arc::clone(&fails);
+            move |query| {
+                let sql = query.sql.to_ascii_lowercase().replace(['`', '"'], "");
+                if !sql.starts_with("update sourcery_checkpoints")
+                    || !std::mem::take(&mut *fails.lock().unwrap())
+                {
+                    return Ok(());
+                }
+                Err(laravel::Error::msg(
+                    "the test fails the move of the checkpoint",
+                ))
+            }
+        });
+
+        assert_eq!(
+            run("sales", "one_at_a_time", limits(2, 1)).await?,
+            ran(2, Ended::Limits),
+            "the failure belonged to no event, and the rounds of one event stop at the limit"
+        );
+        assert!(!*fails.lock().unwrap());
+        assert_eq!(
+            checkpoint_of("one_at_a_time", "sales").await?,
+            Checkpoint::at(2)
+        );
+        assert_eq!(positions("one_at_a_time", "sales").await?, from_1(2));
+        Ok(())
+    })
+    .await;
+}
+
 /// Fails the start of the transaction after `next` more starts, once.
 fn fail_begin_after(next: &Arc<Mutex<Option<usize>>>) {
     let next = Arc::clone(next);
