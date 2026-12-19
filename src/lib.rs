@@ -299,13 +299,19 @@
 //! - A gap in the order stops the projector at once.
 //! - Each failure of a round is an attempt at an event, whatever its kind, except the failures of
 //!   the environment. A deadlock, a serialization failure, and MariaDB's error 1020 count no
-//!   attempt: the run ends as busy, and the next one tries again. A lost connection, and a
-//!   connection that the run can't get, count none either: the run returns the error.
+//!   attempt: the run ends as busy, and the next one tries again. A lost connection, a connection
+//!   that the run can't get, a full disk, and a server out of memory count none either: the run
+//!   returns the error. A lost connection is one that `laravel::db` calls lost, as PostgreSQL's
+//!   class 08, and MariaDB's error 1927 of a killed connection. A full disk and a server out of memory are PostgreSQL's
+//!   classes 53 and 58, MySQL's and MariaDB's errors 1021, 1041 and 1114, and SQLite's
+//!   `SQLITE_FULL`, `SQLITE_IOERR` and `SQLITE_NOMEM`.
 //! - A failure after the handler ran on each event of the round, as at its commit, belongs to no
 //!   event yet. The run runs the events again, one round for each, to find the event.
 //! - A panic of the handler is a failure of its event, with the panic's message. The round rolls
 //!   back.
-//! - A lock wait timeout in the handler is a failure, and counts.
+//! - A lock wait timeout in the handler is a failure, and counts. So is a statement that a timeout
+//!   or another session cancels, as PostgreSQL's 57014, MySQL's 1317 and 3024, and MariaDB's
+//!   1969.
 //!
 //! The time of the next attempt is the database's clock, which the round reads in its first
 //! statement. So no two machines compare their clocks. A jump of the database's clock makes one

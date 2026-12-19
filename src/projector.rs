@@ -20,6 +20,11 @@ const FIRST_WAIT_MILLISECONDS: i64 = 1_000;
 const LONGEST_WAIT_MILLISECONDS: i64 = 300_000;
 const LONGEST_ERROR: usize = 1_000;
 const MARIADB_SNAPSHOT_CONFLICT: u16 = 1020;
+const POSTGRES_CLASSES_OF_RESOURCES_AND_THE_SYSTEM: [&str; 2] = ["53", "58"];
+const MYSQL_DISK_FULL_OUT_OF_MEMORY_TABLE_FULL: [u16; 3] = [1021, 1041, 1114];
+const MARIADB_CONNECTION_KILLED: u16 = 1927;
+const SQLITE_NOMEM_IOERR_FULL: [i32; 3] = [7, 10, 13];
+const SQLITE_PRIMARY_CODE: i32 = 0xff;
 
 /// Where and when an event was recorded: what a read table needs beside the event itself. A
 /// projector's handler gets it with each event.
@@ -383,6 +388,7 @@ async fn round(projector: &'static Projector, tenant: &str, events: u64) -> lara
     let mut failure = None;
     let mut one_by_one = false;
     let mut moved = 0;
+    let driver = db::default_connection()?.driver();
     loop {
         let mut seen = Seen::default();
         let done = db::transaction(async |_| {
@@ -416,7 +422,7 @@ async fn round(projector: &'static Projector, tenant: &str, events: u64) -> lara
             Ok(Batch::Ended(end)) => return Ok(ended(end)),
             Err(error) => error,
         };
-        let Some(start) = seen.start.filter(|_| !of_the_environment(&error)) else {
+        let Some(start) = seen.start.filter(|_| !of_the_environment(&error, driver)) else {
             return Err(error);
         };
         let gap = matches!(error.downcast_ref::<Error>(), Some(Error::Gap { .. }));
@@ -701,18 +707,46 @@ fn wait(attempts: u32) -> i64 {
         .min(LONGEST_WAIT_MILLISECONDS)
 }
 
-fn of_the_environment(error: &laravel::Error) -> bool {
-    error.downcast_ref::<DatabaseError>().is_some_and(|error| {
-        error.is_lost_connection()
-            || matches!(
-                error,
-                DatabaseError::Io(_)
-                    | DatabaseError::Tls(_)
-                    | DatabaseError::PoolTimedOut
-                    | DatabaseError::PoolClosed
-                    | DatabaseError::Password(_)
-            )
-    })
+fn of_the_environment(error: &laravel::Error, driver: Driver) -> bool {
+    error
+        .downcast_ref::<DatabaseError>()
+        .is_some_and(|error| match error {
+            DatabaseError::Database(server) => of_the_server(
+                driver,
+                server.kind,
+                server.code.as_deref(),
+                server.mysql_errno,
+            ),
+            DatabaseError::Io(_)
+            | DatabaseError::Tls(_)
+            | DatabaseError::PoolTimedOut
+            | DatabaseError::PoolClosed
+            | DatabaseError::Password(_) => true,
+            _ => false,
+        })
+}
+
+fn of_the_server(driver: Driver, kind: ErrorKind, code: Option<&str>, number: Option<u16>) -> bool {
+    if kind == ErrorKind::LostConnection {
+        return true;
+    }
+    match driver {
+        Driver::Postgres => code.is_some_and(|code| {
+            POSTGRES_CLASSES_OF_RESOURCES_AND_THE_SYSTEM
+                .iter()
+                .any(|class| code.starts_with(class))
+        }),
+        Driver::MySql => {
+            number.is_some_and(|number| MYSQL_DISK_FULL_OUT_OF_MEMORY_TABLE_FULL.contains(&number))
+        }
+        Driver::MariaDb => number.is_some_and(|number| {
+            MYSQL_DISK_FULL_OUT_OF_MEMORY_TABLE_FULL.contains(&number)
+                || number == MARIADB_CONNECTION_KILLED
+        }),
+        Driver::Sqlite => code
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(|code| SQLITE_NOMEM_IOERR_FULL.contains(&(code & SQLITE_PRIMARY_CODE))),
+    }
 }
 
 fn ended_the_transaction(error: &laravel::Error) -> bool {
@@ -753,32 +787,114 @@ mod tests {
         assert!(!waits(None, 1_000));
     }
 
+    const DRIVERS: [Driver; 4] = [
+        Driver::Postgres,
+        Driver::MySql,
+        Driver::MariaDb,
+        Driver::Sqlite,
+    ];
+
     #[test]
     fn a_lost_or_unreachable_connection_is_of_the_environment_and_every_other_error_counts() {
         let io = |kind| DatabaseError::Io(std::io::Error::from(kind));
-        for environment in [
-            io(std::io::ErrorKind::ConnectionReset),
-            io(std::io::ErrorKind::ConnectionRefused),
-            DatabaseError::Tls("handshake".to_owned()),
-            DatabaseError::PoolTimedOut,
-            DatabaseError::PoolClosed,
-            DatabaseError::Password(laravel::Error::msg("no password")),
-        ] {
-            let error = laravel::Error::from(environment);
-            assert!(of_the_environment(&error), "{error}");
-        }
-        for counts in [
-            laravel::Error::from(DatabaseError::ColumnNotFound("total".to_owned())),
-            laravel::Error::from(DatabaseError::Encode("a value".to_owned())),
-            laravel::Error::from(DatabaseError::Protocol("a reply".to_owned())),
-            laravel::Error::msg("the handler fails"),
-            Error::Gap {
-                tenant: String::new(),
-                position: 1,
+        for driver in DRIVERS {
+            for environment in [
+                io(std::io::ErrorKind::ConnectionReset),
+                io(std::io::ErrorKind::ConnectionRefused),
+                DatabaseError::Tls("handshake".to_owned()),
+                DatabaseError::PoolTimedOut,
+                DatabaseError::PoolClosed,
+                DatabaseError::Password(laravel::Error::msg("no password")),
+            ] {
+                let error = laravel::Error::from(environment);
+                assert!(of_the_environment(&error, driver), "{driver:?}: {error}");
             }
-            .into(),
+            for counts in [
+                laravel::Error::from(DatabaseError::ColumnNotFound("total".to_owned())),
+                laravel::Error::from(DatabaseError::Encode("a value".to_owned())),
+                laravel::Error::from(DatabaseError::Protocol("a reply".to_owned())),
+                laravel::Error::msg("the handler fails"),
+                laravel::Error::from(DatabaseError::Protocol(
+                    "Connection to the server is closed.".to_owned(),
+                )),
+                Error::Gap {
+                    tenant: String::new(),
+                    position: 1,
+                }
+                .into(),
+            ] {
+                assert!(!of_the_environment(&counts, driver), "{driver:?}: {counts}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_lost_connection_a_full_disk_and_no_memory_on_the_server_are_of_the_environment() {
+        use Driver::{MariaDb, MySql, Postgres, Sqlite};
+        use ErrorKind::{LostConnection, Other};
+        for (driver, kind, code, number) in [
+            (Postgres, LostConnection, Some("57P01"), None),
+            (Postgres, LostConnection, Some("08006"), None),
+            (MySql, LostConnection, Some("08S01"), Some(1053)),
+            (MariaDb, LostConnection, Some("HY000"), Some(4031)),
+            (Sqlite, LostConnection, None, None),
+            (Postgres, Other, Some("53000"), None),
+            (Postgres, Other, Some("53100"), None),
+            (Postgres, Other, Some("53200"), None),
+            (Postgres, Other, Some("53300"), None),
+            (Postgres, Other, Some("58000"), None),
+            (Postgres, Other, Some("58030"), None),
+            (MySql, Other, Some("HY000"), Some(1021)),
+            (MySql, Other, Some("HY001"), Some(1041)),
+            (MySql, Other, Some("HY000"), Some(1114)),
+            (MariaDb, Other, Some("HY000"), Some(1021)),
+            (MariaDb, Other, Some("HY001"), Some(1041)),
+            (MariaDb, Other, Some("HY000"), Some(1114)),
+            (MariaDb, Other, Some("70100"), Some(1927)),
+            (Sqlite, Other, Some("7"), None),
+            (Sqlite, Other, Some("10"), None),
+            (Sqlite, Other, Some("266"), None),
+            (Sqlite, Other, Some("3850"), None),
+            (Sqlite, Other, Some("13"), None),
         ] {
-            assert!(!of_the_environment(&counts), "{counts}");
+            assert!(
+                of_the_server(driver, kind, code, number),
+                "{driver:?} {kind:?} {code:?} {number:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cancelled_statement_a_timeout_a_conflict_and_a_broken_rule_count() {
+        use Driver::{MariaDb, MySql, Postgres, Sqlite};
+        use ErrorKind::{Deadlock, Other, UniqueViolation};
+        for (driver, kind, code, number) in [
+            (Postgres, Other, Some("57014"), None),
+            (Postgres, Other, Some("55P03"), None),
+            (Postgres, Other, Some("40003"), None),
+            (Postgres, UniqueViolation, Some("23505"), None),
+            (Postgres, Other, Some("5"), None),
+            (Postgres, Other, None, Some(1021)),
+            (MySql, Other, Some("70100"), Some(1317)),
+            (MySql, Other, Some("HY000"), Some(3024)),
+            (MySql, Other, Some("HY000"), Some(1205)),
+            (MySql, Deadlock, Some("40001"), Some(1213)),
+            (MySql, Other, Some("53100"), None),
+            (MySql, Other, Some("70100"), Some(1927)),
+            (MariaDb, Other, Some("70100"), Some(1317)),
+            (MariaDb, Other, Some("HY000"), Some(1969)),
+            (MariaDb, UniqueViolation, Some("23000"), Some(1062)),
+            (Sqlite, Other, Some("5"), None),
+            (Sqlite, Other, Some("19"), None),
+            (Sqlite, UniqueViolation, Some("2067"), None),
+            (Sqlite, Other, Some("1"), None),
+            (Sqlite, Other, None, Some(1021)),
+            (Sqlite, Other, Some("53100"), None),
+        ] {
+            assert!(
+                !of_the_server(driver, kind, code, number),
+                "{driver:?} {kind:?} {code:?} {number:?}"
+            );
         }
     }
 

@@ -846,6 +846,138 @@ async fn a_deadlock_a_serialization_failure_and_mariadb_s_1020_end_the_round_as_
     .await;
 }
 
+/// The SQLSTATE, or SQLite's code, and the error number of MySQL and MariaDB, of an error.
+type Failed = (&'static str, Option<u16>);
+
+#[laravel::test]
+async fn a_full_disk_or_no_memory_returns_the_error_and_a_cancelled_statement_counts() {
+    deployed("projector_environment", async || {
+        append::<Order>("environment", "1", 3, false).await?;
+        drain("environment").await?;
+        let base = common::unique_violation().await;
+        let failed = |code: &str, number: Option<u16>| {
+            let mut server = base
+                .downcast_ref::<DatabaseError>()
+                .and_then(DatabaseError::as_server_error)
+                .expect("a database error")
+                .clone();
+            server.kind = ErrorKind::Other;
+            server.code = Some(code.to_owned());
+            server.mysql_errno = number;
+            laravel::Error::from(DatabaseError::Database(server))
+        };
+        let next: Arc<Mutex<Option<laravel::Error>>> = Arc::new(Mutex::new(None));
+        db::manager().before_executing({
+            let next = Arc::clone(&next);
+            move |query| {
+                let sql = query.sql.to_ascii_lowercase().replace(['`', '"'], "");
+                if !sql.starts_with("insert into projected") {
+                    return Ok(());
+                }
+                next.lock().unwrap().take().map_or(Ok(()), Err)
+            }
+        });
+        let (environment, counts): (&[Failed], &[Failed]) = match driver() {
+            Driver::Postgres => (
+                &[("53100", None), ("53200", None), ("58030", None)],
+                &[("57014", None)],
+            ),
+            Driver::MySql => (
+                &[
+                    ("HY000", Some(1021)),
+                    ("HY001", Some(1041)),
+                    ("HY000", Some(1114)),
+                ],
+                &[("70100", Some(1317)), ("HY000", Some(3024))],
+            ),
+            Driver::MariaDb => (
+                &[
+                    ("HY000", Some(1021)),
+                    ("HY001", Some(1041)),
+                    ("HY000", Some(1114)),
+                    ("70100", Some(1927)),
+                ],
+                &[("70100", Some(1317)), ("HY000", Some(1969))],
+            ),
+            Driver::Sqlite => (&[("13", None), ("266", None), ("7", None)], &[("9", None)]),
+        };
+
+        for (code, number) in environment {
+            *next.lock().unwrap() = Some(failed(code, *number));
+            let error = run("sales", "environment", LIMITS).await.unwrap_err();
+            assert!(
+                error.downcast_ref::<DatabaseError>().is_some(),
+                "{code} {number:?}: {error}"
+            );
+            assert_eq!(
+                checkpoint_of("environment", "sales").await?,
+                Checkpoint::at(0),
+                "{code} {number:?}"
+            );
+            assert_eq!(positions("environment", "sales").await?, [] as [i64; 0]);
+        }
+        for (attempts, (code, number)) in (1..).zip(counts) {
+            *next.lock().unwrap() = Some(failed(code, *number));
+            assert_eq!(
+                run("sales", "environment", LIMITS).await?,
+                ran(0, Ended::Waits),
+                "{code} {number:?}"
+            );
+            assert_eq!(
+                checkpoint_of("environment", "sales").await?.attempts,
+                attempts
+            );
+            time_passes("environment", "sales").await?;
+        }
+        assert_eq!(
+            run("sales", "environment", LIMITS).await?,
+            ran(3, Ended::Done)
+        );
+        Ok(())
+    })
+    .await;
+}
+
+/// Whether the next event of `killed` kills its own connection.
+static KILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Kills its own connection at the first event after the test sets `KILL`, and returns the error
+/// of the kill. Each other event writes its row of `projected`.
+#[projector(name = "killed")]
+async fn killed(_: Sales, recorded: &Recorded) -> laravel::Result<()> {
+    if KILL.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        let sql = match driver() {
+            Driver::Postgres => "SELECT pg_terminate_backend(pg_backend_pid())".to_owned(),
+            _ => format!("KILL {}", connection_id().await?),
+        };
+        db::default_connection()?
+            .query(db::AssertSqlSafe(sql))
+            .statement()
+            .await?;
+    }
+    project("killed", recorded, 0).await
+}
+
+#[laravel::test]
+async fn a_handler_that_kills_its_own_connection_returns_the_error_and_counts_no_attempt() {
+    deployed("projector_killed", async || {
+        if driver() == Driver::Sqlite {
+            return Ok(());
+        }
+        append::<Order>("killed", "1", 3, false).await?;
+        drain("killed").await?;
+        KILL.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let error = run("killed", "killed", LIMITS).await.unwrap_err();
+        assert!(error.downcast_ref::<DatabaseError>().is_some(), "{error}");
+        assert_eq!(checkpoint_of("killed", "killed").await?, Checkpoint::at(0));
+        assert_eq!(run("killed", "killed", LIMITS).await?, ran(3, Ended::Done));
+        assert_eq!(positions("killed", "killed").await?, from_1(3));
+        Ok(())
+    })
+    .await;
+}
+
 #[laravel::test]
 async fn on_mariadb_a_handler_that_writes_a_row_changed_after_its_snapshot_is_busy_and_retried() {
     deployed("projector_snapshot", async || {
