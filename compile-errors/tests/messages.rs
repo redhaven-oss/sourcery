@@ -7,7 +7,8 @@ use std::path::Path;
 use std::process::Command;
 
 /// The messages of the compiler when `examples/mistakes.rs` builds with the feature `mistake`.
-/// Empty when it compiles.
+/// Empty when it compiles. The build has no colors. CI sets `CARGO_TERM_COLOR=always`, and a
+/// colored message holds codes between `: ` and `error`, so no line would read as an error.
 fn messages(mistake: &str) -> String {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("compile-errors");
@@ -20,6 +21,8 @@ fn messages(mistake: &str) -> String {
             "mistakes",
             "--message-format",
             "short",
+            "--color",
+            "never",
         ])
         .arg("--manifest-path")
         .arg(&manifest)
