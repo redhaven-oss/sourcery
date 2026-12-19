@@ -99,3 +99,71 @@ fn an_event_set_converts_from_each_of_its_events() {
         }),
     );
 }
+
+#[test]
+fn an_event_of_a_set_gives_its_payload_as_json() {
+    let payloads: Vec<_> = [
+        OrderEvent::Placed(OrderPlaced { total: 2500 }),
+        OrderEvent::Shipped(OrderShipped),
+        OrderEvent::Refunded(refunds::OrderRefunded(2500)),
+        OrderEvent::Noted(OrderNoted {
+            note: "Leave it at the door".to_owned(),
+        }),
+    ]
+    .iter()
+    .map(|event| event.payload().unwrap())
+    .collect();
+
+    assert_eq!(
+        payloads,
+        [
+            serde_json::json!({ "total": 2500 }),
+            serde_json::Value::Null,
+            serde_json::json!(2500),
+            serde_json::json!({ "note": "Leave it at the door" }),
+        ],
+    );
+}
+
+#[test]
+fn an_event_set_builds_each_event_from_its_stored_name_and_payload() {
+    let events = [
+        OrderEvent::Placed(OrderPlaced { total: 2500 }),
+        OrderEvent::Shipped(OrderShipped),
+        OrderEvent::Refunded(refunds::OrderRefunded(2500)),
+        OrderEvent::Noted(OrderNoted {
+            note: "Leave it at the door".to_owned(),
+        }),
+    ];
+
+    for event in events {
+        let read = OrderEvent::from_stored(event.name(), event.payload().unwrap());
+        assert_eq!(read.map(Result::unwrap), Some(event));
+    }
+}
+
+#[test]
+fn an_event_set_knows_only_the_stored_names_of_its_events() {
+    let payload = serde_json::json!({ "total": 2500 });
+
+    for unknown in ["order.cancelled", "Order.placed", "order.placed ", ""] {
+        assert!(
+            OrderEvent::from_stored(unknown, payload.clone()).is_none(),
+            "{unknown:?}"
+        );
+    }
+    assert!(NoEvent::from_stored("order.placed", payload).is_none());
+}
+
+#[test]
+fn a_payload_that_does_not_fit_the_struct_of_its_event_is_an_error() {
+    let read = OrderEvent::from_stored("order.placed", serde_json::json!({ "total": "many" }));
+
+    let error = read
+        .expect("a known name")
+        .expect_err("a payload that doesn't fit");
+    assert_eq!(
+        error.to_string(),
+        "invalid type: string \"many\", expected u64"
+    );
+}

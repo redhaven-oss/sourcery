@@ -1,0 +1,264 @@
+#![allow(dead_code, reason = "each test file uses a part of this module")]
+
+use std::collections::BTreeSet;
+
+use laravel::config::database::ConnectionConfig;
+use laravel::db::{self, Connection, Driver, col};
+use laravel::foundation::ApplicationBuilder;
+use laravel::testing::prelude::*;
+use redhaven_sourcery::{Aggregate, Event, EventSet};
+use redhaven_tenantry::TenantId;
+use serde::{Deserialize, Serialize};
+
+laravel::db::migrations!(pub fn app_migrations = "tests/migrations/app");
+redhaven_tenantry::tenant_migrations!(pub fn tenant_migrations = "tests/migrations/tenant");
+
+#[derive(Event, Serialize, Deserialize, Debug, PartialEq)]
+#[event(name = "order.placed")]
+pub struct OrderPlaced {
+    pub total: u64,
+}
+
+#[derive(EventSet, Debug, PartialEq)]
+pub enum OrderEvent {
+    Placed(OrderPlaced),
+}
+
+/// An aggregate of a tenant.
+#[derive(Default, Debug)]
+pub struct Order {
+    pub total: u64,
+}
+
+impl Aggregate for Order {
+    const NAME: &'static str = "order";
+    type Event = OrderEvent;
+
+    fn apply(&mut self, OrderEvent::Placed(placed): &OrderEvent) {
+        self.total += placed.total;
+    }
+}
+
+/// A central aggregate, of the platform and of no tenant.
+#[derive(Default, Debug)]
+pub struct Plan {
+    pub total: u64,
+}
+
+impl Aggregate for Plan {
+    const NAME: &'static str = "plan";
+    const CENTRAL: bool = true;
+    type Event = OrderEvent;
+
+    fn apply(&mut self, OrderEvent::Placed(placed): &OrderEvent) {
+        self.total += placed.total;
+    }
+}
+
+/// A command of either aggregate: it places `total`.
+pub fn placed<A>(total: u64) -> impl Fn(&A) -> laravel::Result<Vec<OrderEvent>> {
+    move |_| Ok(vec![OrderPlaced { total }.into()])
+}
+
+/// The tenant and the version of each event of the stream `7` of `aggregate`, on the default
+/// connection, in the order of the tenants, then of the versions. `""` is no tenant.
+pub async fn rows(aggregate: &str) -> laravel::Result<Vec<(String, i64)>> {
+    db::table("sourcery_events")
+        .select(["tenant_id", "version"])
+        .filter(col("aggregate").eq(aggregate) & col("stream_id").eq("7"))
+        .order_by("tenant_id")
+        .order_by("version")
+        .get()
+        .await
+}
+
+/// A row of `rows`.
+pub fn row(tenant: &str, version: i64) -> (String, i64) {
+    (tenant.to_owned(), version)
+}
+
+/// No rows of `rows`.
+pub const NONE: [(String, i64); 0] = [];
+
+/// The Sourcery error in `error`.
+pub fn sourcery(error: &laravel::Error) -> &redhaven_sourcery::Error {
+    error
+        .downcast_ref::<redhaven_sourcery::Error>()
+        .unwrap_or_else(|| panic!("a Sourcery error, not: {error}"))
+}
+
+pub fn tenant_id(text: &str) -> TenantId {
+    text.parse().unwrap()
+}
+
+/// The two ways that Tenantry keeps a tenant's data.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mode {
+    /// The tenants share the application's database.
+    OneDatabase,
+    /// Each tenant has a database of its own.
+    DatabaseForEachTenant,
+}
+
+pub const MODES: [Mode; 2] = [Mode::OneDatabase, Mode::DatabaseForEachTenant];
+
+/// The databases of one test in one mode: on the server of `SOURCERY_TEST_DATABASE`, or SQLite
+/// files. Each test has its own, so the tests run at the same time. The application is in the
+/// `production` environment: it commits, and a delete drops the tenant's database.
+pub struct Deployment {
+    name: String,
+    pub mode: Mode,
+    pub server: Option<String>,
+}
+
+impl Deployment {
+    pub fn new(name: &str, mode: Mode) -> Self {
+        let suffix = match mode {
+            Mode::OneDatabase => "one",
+            Mode::DatabaseForEachTenant => "each",
+        };
+        let server = std::env::var("SOURCERY_TEST_DATABASE").ok();
+
+        Self {
+            name: format!("{name}_{suffix}"),
+            mode,
+            server,
+        }
+    }
+
+    /// The application's database.
+    pub fn central(&self) -> String {
+        format!("sourcery_wt_{}", self.name)
+    }
+
+    /// A tenant's database is this prefix, then the tenant's ID.
+    pub fn prefix(&self) -> String {
+        format!("{}_", self.central())
+    }
+
+    pub fn directory(&self) -> String {
+        format!(
+            "{}/with_tenantry/{}",
+            env!("CARGO_TARGET_TMPDIR"),
+            self.name
+        )
+    }
+
+    /// The URL of the database `database`.
+    pub fn url(&self, database: &str) -> String {
+        let Some(url) = &self.server else {
+            let directory = self.directory();
+            return format!("sqlite://{directory}/{database}.sqlite?mode=rwc&busy_timeout=60000");
+        };
+
+        format!("{}{database}", &url[..=url.rfind('/').unwrap()])
+    }
+
+    /// The application, with Tenantry in the deployment's mode, as `configure` gives it.
+    pub fn app(
+        &self,
+        configure: impl FnOnce(ApplicationBuilder) -> ApplicationBuilder,
+    ) -> Application {
+        let provider = redhaven_tenantry::TenantryServiceProvider::new()
+            .identify(redhaven_tenantry::by::domain());
+        let provider = match self.mode {
+            Mode::OneDatabase => provider,
+            Mode::DatabaseForEachTenant => provider.tenant_database(tenant_migrations()),
+        };
+        let central = self.url(&self.central());
+        let builder = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_env("APP_ENV", "production")
+            .with_env("CENTRAL_DOMAINS", "app.test")
+            .with_env("TENANT_DATABASE_PREFIX", self.prefix())
+            .with_migrations(app_migrations())
+            .with_config(move |config, _| {
+                config.database.default = "app".into();
+                config
+                    .database
+                    .add_connection("app", ConnectionConfig::new(central.clone()));
+            })
+            .with_providers(|providers| {
+                providers.add(provider);
+            });
+
+        configure(builder).create()
+    }
+
+    /// Runs `test` in `app`, on new databases, after the application's migrations.
+    pub async fn run(&self, app: Application, test: impl AsyncFnOnce() -> laravel::Result<()>) {
+        app.clone()
+            .scope(async || {
+                self.reset().await.unwrap();
+                app.command("migrate --force").await.assert_successful();
+                test().await.unwrap();
+            })
+            .await;
+    }
+
+    /// Removes the databases that an earlier run of the test left.
+    async fn reset(&self) -> laravel::Result<()> {
+        let Some(server) = self.server() else {
+            let _ = std::fs::remove_dir_all(self.directory());
+            std::fs::create_dir_all(self.directory())?;
+            return Ok(());
+        };
+        let left = self.databases(&server).await?;
+        for database in left.iter().chain([&self.central()]) {
+            let force = match server.driver() {
+                Driver::Postgres => " WITH (FORCE)",
+                _ => "",
+            };
+            let drop = format!("DROP DATABASE IF EXISTS {database}{force}");
+            server.query(db::AssertSqlSafe(drop)).statement().await?;
+        }
+        let create = format!("CREATE DATABASE {}", self.central());
+        server.query(db::AssertSqlSafe(create)).statement().await?;
+        server.close().await;
+
+        Ok(())
+    }
+
+    /// A connection to the server, on the database that always exists.
+    fn server(&self) -> Option<Connection> {
+        let mut server = ConnectionConfig::new(self.server.clone()?);
+        server.max_connections = 1;
+
+        Some(db::manager().connect(server).unwrap())
+    }
+
+    /// The tenants' databases that the server has.
+    async fn databases(&self, server: &Connection) -> laravel::Result<BTreeSet<String>> {
+        let names = match server.driver() {
+            Driver::Postgres => "SELECT datname::text FROM pg_database",
+            _ => "SELECT CAST(schema_name AS CHAR) FROM information_schema.schemata",
+        };
+        let names = server.query(names).select_as::<String>().await?;
+        let prefix = self.prefix();
+
+        Ok(names
+            .into_iter()
+            .filter(|name| name.starts_with(&prefix))
+            .collect())
+    }
+
+    /// Whether the database of the tenant `id` has `sourcery_events`. On a server, the database
+    /// goes with the tenant's delete. A SQLite file stays, without its tables.
+    pub async fn tenant_has_events(&self, id: &str) -> laravel::Result<bool> {
+        let database = format!("{}{id}", self.prefix());
+        if let Some(server) = self.server() {
+            let databases = self.databases(&server).await?;
+            server.close().await;
+            if !databases.contains(&database) {
+                return Ok(false);
+            }
+        }
+        let mut tenant = ConnectionConfig::new(self.url(&database));
+        tenant.max_connections = 1;
+        let tenant = db::manager().connect(tenant)?;
+        let has = tenant.schema().has_table("sourcery_events").await?;
+        tenant.close().await;
+
+        Ok(has)
+    }
+}

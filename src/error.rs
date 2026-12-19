@@ -1,0 +1,172 @@
+use laravel::errors::Status;
+
+/// Why Sourcery stopped some work.
+///
+/// Each error reaches the caller in a [`laravel::Error`], so `?` returns it from a handler with
+/// its status. `downcast_ref::<redhaven_sourcery::Error>()` reads it back.
+#[derive(Debug, thiserror::Error, Status)]
+pub enum Error {
+    /// Another writer appended to the stream first, so the command didn't decide on the stream's
+    /// last events.
+    ///
+    /// Outside a transaction, [`execute`](crate::Stream::execute) runs the command again on the new
+    /// events, 3 times in all, and then returns this error. Inside a transaction of the caller, it
+    /// returns the error at once. On MySQL and MariaDB, the transaction goes on seeing the stream as
+    /// it was at its first read, so the command would decide on the same old events again. Then
+    /// roll the transaction back, and run it again from its start.
+    ///
+    /// The database's error for it is a unique violation. On MariaDB with
+    /// `innodb_snapshot_isolation`, which is on from 11.6.2, it can be error 1020 instead, and then
+    /// MariaDB has already rolled the caller's whole transaction back. A caller's
+    /// `laravel::db::transaction_with_attempts` runs its transaction again after a bare 1020, but
+    /// not after this error.
+    #[error(
+        "another writer appended to a stream of `{aggregate}` first; run the work again from the \
+         start of its transaction, so that the command decides on the new events"
+    )]
+    #[status(409)]
+    Conflict {
+        /// The stored name of the aggregate.
+        aggregate: &'static str,
+        /// The stream's ID.
+        id: String,
+    },
+    /// A stream's ID is empty, or has more than 255 characters. The message leaves the ID out,
+    /// because it can come from outside the application.
+    ///
+    /// Text that is no ID names no stream, so a request gets a 404.
+    #[error(
+        "the ID of a stream of `{aggregate}` has {length} characters, and a stream's ID has 1 to \
+         255; name the stream with a shorter ID, such as a UUID"
+    )]
+    #[status(404)]
+    InvalidId {
+        /// The stored name of the aggregate.
+        aggregate: &'static str,
+        /// The number of characters of the ID.
+        length: usize,
+    },
+    /// An aggregate's stored name, its `NAME`, is empty, or has more than 128 characters.
+    #[error(
+        "the stored name of the aggregate `{name}` has {} characters, and a stored name has 1 to \
+         128; give the aggregate a `NAME` of 1 to 128 characters, such as `\"order\"`",
+        name.chars().count()
+    )]
+    InvalidName {
+        /// The aggregate's stored name.
+        name: &'static str,
+    },
+    /// The program has a tenancy package, and the work is in no tenant and not in central. So the
+    /// stream has no tenant.
+    ///
+    /// A task from `tokio::spawn` or `laravel::task::spawn` starts outside, and so does a queued job
+    /// on a worker.
+    #[error(
+        "the work on a stream of `{aggregate}` is in no tenant and not in central; run it in its \
+         tenant with the tenancy package: a queued job carries its tenant, and a task keeps it \
+         only when the tenancy package spawns it"
+    )]
+    Outside {
+        /// The stored name of the aggregate.
+        aggregate: &'static str,
+    },
+    /// The program has a tenancy package, the aggregate is central, and the work is in a tenant.
+    #[error(
+        "the aggregate `{aggregate}` is central, and the work on its stream is in a tenant; run \
+         the call in central with the tenancy package, or remove `const CENTRAL: bool = true` \
+         from the aggregate so that each tenant has its own streams"
+    )]
+    CentralInTenant {
+        /// The stored name of the aggregate.
+        aggregate: &'static str,
+    },
+    /// The program has a tenancy package, the aggregate belongs to a tenant, and the work is in
+    /// central.
+    ///
+    /// A tenancy package can run a request that names no tenant in central.
+    #[error(
+        "the aggregate `{aggregate}` belongs to a tenant, and the work on its stream is in \
+         central; run the call in the stream's tenant with the tenancy package, or give the \
+         aggregate `const CENTRAL: bool = true` if it belongs to the platform"
+    )]
+    TenantInCentral {
+        /// The stored name of the aggregate.
+        aggregate: &'static str,
+    },
+    /// The work is in a tenant whose ID is empty, or has more than 63 characters. The message
+    /// leaves the ID out.
+    #[error(
+        "the work on a stream of `{aggregate}` is in a tenant whose ID has {length} characters, \
+         and a tenant's ID has 1 to 63; give each tenant an ID of 1 to 63 characters"
+    )]
+    InvalidTenant {
+        /// The stored name of the aggregate.
+        aggregate: &'static str,
+        /// The number of characters of the tenant's ID.
+        length: usize,
+    },
+    /// The work is in a scope of `redhaven-tenant` that this version of Sourcery doesn't know. A
+    /// later 1.x release of `redhaven-tenant` can add one.
+    #[error(
+        "the work on a stream of `{aggregate}` is in a scope of `redhaven-tenant` that this \
+         version of Sourcery doesn't know; update `redhaven-sourcery`"
+    )]
+    UnknownScope {
+        /// The stored name of the aggregate.
+        aggregate: &'static str,
+    },
+    /// The application has the provider of a Tenantry older than 0.12.1, which doesn't say through
+    /// `redhaven-tenant` which tenant the work is for. So the tenants would share each stream.
+    ///
+    /// Sourcery tells that Tenantry by the config section that its provider sets. The
+    /// [crate docs](crate#tenants) say what it can't see.
+    #[error(
+        "the application has the Tenantry of `{tenantry}`, older than 0.12.1, which doesn't say \
+         which tenant the work on a stream of `{aggregate}` is for, so the tenants would share \
+         each stream; run `cargo update -p redhaven-tenantry`, or move from `laravel-tenantry` to \
+         `redhaven-tenantry` 0.12.1 or later"
+    )]
+    OldTenantry {
+        /// The stored name of the aggregate.
+        aggregate: &'static str,
+        /// The crate of the older Tenantry: `redhaven-tenantry` or `laravel-tenantry`.
+        tenantry: &'static str,
+    },
+    /// A stream holds an event whose stored name no event of the aggregate's event set has.
+    #[error(
+        "a stream of `{aggregate}` holds an event with the stored name `{event}`, which no event \
+         of the aggregate has; add an event with `#[event(name = \"{event}\")]` to its event set"
+    )]
+    UnknownEvent {
+        /// The stored name of the aggregate.
+        aggregate: &'static str,
+        /// The event's stored name.
+        event: String,
+    },
+    /// An event's struct doesn't serialize to JSON, so the event has no payload to append.
+    #[error(
+        "the event `{event}` of `{aggregate}` doesn't serialize to JSON: {source}; give its struct \
+         a `Serialize` that writes JSON, with text as the keys of each map"
+    )]
+    InvalidEvent {
+        /// The stored name of the aggregate.
+        aggregate: &'static str,
+        /// The event's stored name.
+        event: &'static str,
+        /// The error of the serialization.
+        source: serde_json::Error,
+    },
+    /// A stored payload doesn't deserialize into the struct of its event.
+    #[error(
+        "a stream of `{aggregate}` holds an event `{event}` whose payload doesn't deserialize into \
+         its struct: {source}; give the struct a `Deserialize` that reads each payload it stored"
+    )]
+    InvalidPayload {
+        /// The stored name of the aggregate.
+        aggregate: &'static str,
+        /// The event's stored name.
+        event: String,
+        /// The error of the deserialization.
+        source: serde_json::Error,
+    },
+}

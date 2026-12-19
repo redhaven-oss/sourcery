@@ -1,9 +1,27 @@
 #!/usr/bin/env bash
-# Tests the mutants in the lines that differ from main, and fails on a mutant that no test caught.
-# A run skips each mutant that an earlier run caught. The arguments go to cargo-mutants.
-# `MUTANTS_BASE` names a commit to differ from instead of main.
+# Tests the mutants in the lines that differ from main, on the database of
+# `SOURCERY_TEST_DATABASE`. A run skips each mutant that an earlier run caught, on any database.
+# With `--last`, the script fails on a mutant that no run caught. With `--shard 3/8`, each run
+# tests the same eighth of the mutants. The other arguments go to cargo-mutants. `MUTANTS_BASE`
+# names a commit to differ from instead of main.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+last=false
+shard=
+args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --last) last=true ;;
+    --shard)
+      shard=${2:?--shard needs a shard, such as 3/8}
+      shift
+      ;;
+    --shard=*) shard=${1#--shard=} ;;
+    *) args+=("$1") ;;
+  esac
+  shift
+done
 
 out="${RUNNER_TEMP:-target}/mutants"
 base=${MUTANTS_BASE:-$(git merge-base "origin/${GITHUB_BASE_REF:-main}" HEAD)}
@@ -13,6 +31,17 @@ if [ ! -f "$out/changed.diff" ] || [ "$diff" != "$(cat "$out/changed.diff")" ]; 
   mkdir -p "$out"
   if [ -n "$diff" ]; then printf '%s\n' "$diff" >"$out/changed.diff"; else : >"$out/changed.diff"; fi
 fi
+
+# The databases whose runs the iteration holds, such as `SQLite` or `SQLite PostgreSQL`.
+case "${SOURCERY_TEST_DATABASE:-sqlite:}" in
+  postgres*) database=PostgreSQL ;;
+  mysql*) database=MySQL ;;
+  mariadb*) database=MariaDB ;;
+  *) database=SQLite ;;
+esac
+grep -qx "$database" "$out/databases" 2>/dev/null || echo "$database" >>"$out/databases"
+ran=$(paste -sd ' ' "$out/databases")
+not_ran=$(printf '%s\n' SQLite PostgreSQL MySQL MariaDB | grep -vxF -f "$out/databases" | paste -sd ' ' || true)
 
 # In CI, the tree is a throwaway copy. Elsewhere, cargo-mutants copies it first.
 in_place=()
@@ -24,12 +53,43 @@ else
   export CARGO_TARGET_DIR="$PWD/target/mutants-build"
 fi
 
+# Each crate gets mutants. The tests of all of them run on each one: the database tests of
+# `redhaven-sourcery` check the crates of `crates/` too.
+workspace=(--workspace --test-workspace true)
+
+# cargo-mutants drops the caught mutants before it divides the rest into shards. Then each
+# database would get other mutants. So the script names the shard's mutants from the whole list,
+# and keeps to them.
+only=()
+if [ -n "$shard" ]; then
+  list=(cargo mutants --list --colors never --in-diff "$out/changed.diff" "${workspace[@]}" "${args[@]}")
+  names=$("${list[@]}" --shard "$shard" | sort)
+  if [ -z "$names" ]; then
+    echo "Shard $shard has no mutants."
+    exit 0
+  fi
+  only=(--re "^($(printf '%s\n' "$names" | sed -E 's/[][\.*+?(){}^$|]/\\&/g' | paste -sd '|'))\$")
+  # A name that the pattern doesn't match would drop its mutant without a word.
+  picked=$("${list[@]}" "${only[@]}" | sort)
+  if [ "$picked" != "$names" ]; then
+    echo "The pattern of shard $shard doesn't pick the shard's mutants. Fix it in $0." >&2
+    echo "It picks these mutants outside the shard:" >&2
+    comm -13 <(printf '%s\n' "$names") <(printf '%s\n' "$picked") >&2
+    echo "It misses these mutants of the shard:" >&2
+    comm -23 <(printf '%s\n' "$names") <(printf '%s\n' "$picked") >&2
+    echo "cargo-mutants 27 picks a \`delete field\` mutant of a struct with \`..\` whatever \`--re\` says." >&2
+    echo "Then write the struct without \`..\`." >&2
+    exit 1
+  fi
+fi
+
 # The tests of a whole run take seconds. A mutant that runs them for a minute made them hang.
 mutants=(cargo mutants --in-diff "$out/changed.diff" --iterate --output "$out" "${in_place[@]}"
-  --baseline skip --timeout 60 "$@")
+  --baseline skip --timeout 60 "${only[@]}" "${args[@]}")
 
 # First, the tests of the mutant's own crate. A crate of `crates/` builds and tests in a second,
-# where the whole workspace relinks each test binary of `redhaven-sourcery`.
+# where the whole workspace relinks each test binary of `redhaven-sourcery`. A mutant of `src/` gets
+# every test that can reach it here.
 missed() { cat "$out/mutants.out/missed.txt" 2>/dev/null || true; }
 status=0
 "${mutants[@]}" --workspace --test-workspace false || status=$?
@@ -42,16 +102,20 @@ missed_in_src=$(missed | grep -v '^crates/' || true)
 
 # Then the mutants of `crates/` that their own tests missed, with the tests of `redhaven-sourcery`.
 status=0
-"${mutants[@]}" --workspace --test-workspace true --file 'crates/**' || status=$?
+"${mutants[@]}" "${workspace[@]}" --file 'crates/**' || status=$?
 case "$status" in
   0 | 2 | 3) ;;
   *) exit "$status" ;;
 esac
 
 missed=$(printf '%s\n%s\n' "$missed_in_src" "$(missed | grep '^crates/' || true)" | sed '/^$/d')
-if [ -z "$missed" ]; then exit 0; fi
+if [ -z "$missed" ] || [ "$last" = false ]; then exit 0; fi
 echo
-echo "No test fails when these lines change as shown:"
+echo "No test on $ran fails when these lines change as shown:"
 printf '%s\n' "$missed"
-echo "Add a test that fails for each line."
+if [ -n "$not_ran" ]; then
+  echo "$not_ran didn't run. If a line runs only on one of them, run this script on it first, with"
+  echo "SOURCERY_TEST_DATABASE set to its URL, as .github/workflows/tests.yml does. Then run --last again."
+fi
+echo "Add a test that fails for each line that a database runs."
 exit 2

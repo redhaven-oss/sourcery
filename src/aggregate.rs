@@ -54,6 +54,36 @@ pub trait Aggregate: Default + Send + Sync + 'static {
     /// The stored name of the aggregate, such as `"order"`.
     const NAME: &'static str;
 
+    /// Whether the aggregate is central: it belongs to the platform, and to no tenant. It is
+    /// `false` by default, so each tenant has its own streams of the aggregate.
+    ///
+    /// It counts only in a program with a tenancy package. There, a central aggregate works only
+    /// in central, and each other aggregate only in a tenant. The [crate docs](crate#tenants) give
+    /// the whole rule.
+    ///
+    /// Decide it before the aggregate has events. A central aggregate's events have no tenant, and
+    /// the events of each other aggregate have one. So a later change of `CENTRAL` hides the stored
+    /// events. An aggregate of the platform without `CENTRAL`, used only in tenants, has one stream
+    /// in each tenant, with no error.
+    ///
+    /// ```
+    /// # use redhaven_sourcery::{Aggregate, EventSet};
+    /// # #[derive(EventSet)]
+    /// # enum PlanEvent {}
+    /// /// The plans that the platform sells to its tenants.
+    /// #[derive(Default)]
+    /// struct Plan;
+    ///
+    /// impl Aggregate for Plan {
+    ///     const NAME: &'static str = "plan";
+    ///     const CENTRAL: bool = true;
+    ///     type Event = PlanEvent;
+    ///
+    ///     fn apply(&mut self, _: &PlanEvent) {}
+    /// }
+    /// ```
+    const CENTRAL: bool = false;
+
     /// The events of the aggregate: an enum that derives [`EventSet`].
     type Event: EventSet;
 

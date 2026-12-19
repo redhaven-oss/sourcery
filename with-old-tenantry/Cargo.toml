@@ -1,0 +1,36 @@
+# The tests of Sourcery with Tenantry 0.12.0, from crates.io, which says nothing through
+# `redhaven-tenant`. They need a package of their own, outside the workspace, with its own lock
+# file: one lock file holds one 0.12 of `redhaven-tenantry`, and the workspace's `with-tenantry`
+# needs 0.12.1 or later. `scripts/check` and CI run them. Never published.
+[package]
+name = "redhaven-sourcery-with-old-tenantry"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "The tests of Sourcery with Tenantry 0.12.0, older than the Tenantry it reads. Never published."
+license = "MIT"
+repository = "https://github.com/redhaven-oss/sourcery"
+publish = false
+
+# Its library is empty, and needs nothing.
+[dev-dependencies]
+laravel-rust = { version = "0.4", default-features = false, features = [
+    "database-mysql",
+    "database-postgres",
+    "database-sqlite",
+] }
+redhaven-sourcery = { path = ".." }
+redhaven-tenant = "1"
+redhaven-tenantry = "=0.12.0"
+serde = { version = "1", features = ["derive"] }
+
+# The lints of the workspace, which a package outside it doesn't inherit.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+allow_attributes_without_reason = "warn"
+
+[profile.dev]
+debug = "line-tables-only"

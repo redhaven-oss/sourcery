@@ -1,0 +1,19 @@
+name: Canary
+
+# The tests on SQLite, with the framework's next release: the `0.x` branch of
+# laravel/rust-framework. A failure is a break that the next framework release brings. It stops no
+# pull request.
+on:
+  schedule:
+    # Mondays at 4:00 AM EST, which is 5:00 AM EDT.
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+jobs:
+  framework:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/canary

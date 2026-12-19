@@ -40,11 +40,11 @@ jobs:
             echo "The tag $GITHUB_REF_NAME isn't v$version, the version in Cargo.toml." >&2
             exit 1
           fi
-      - name: Checks and tests
+      - name: Checks, and the tests on SQLite
         run: scripts/check
       - name: The public API against crates.io
         run: scripts/semver
       - name: Publish
-        run: cargo publish --workspace
+        run: cargo publish --workspace --features redhaven-sourcery/database-sqlite
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

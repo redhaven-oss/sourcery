@@ -9,16 +9,51 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 3] = ["event", "aggregate", "testing"];
+const LAYERS: [&str; 6] = ["event", "aggregate", "error", "tenant", "store", "testing"];
 
 /// The framework's surfaces and the crates of `crates/`, with the only modules that use each one,
 /// and what the others do instead.
-const SURFACES: [(&str, &[&str], &str); 1] = [(
-    "redhaven_sourcery_macros",
-    &["event"],
-    "`src/event.rs` is the one way in to the derives of `redhaven-sourcery-macros`. Re-export what \
-     you need there, and use it from `crate::event`.",
-)];
+const SURFACES: [(&str, &[&str], &str); 6] = [
+    (
+        "redhaven_sourcery_macros",
+        &["event"],
+        "`src/event.rs` is the one way in to the derives of `redhaven-sourcery-macros`. Re-export \
+         what you need there, and use it from `crate::event`.",
+    ),
+    (
+        "laravel::db",
+        &["store"],
+        "Only `src/store.rs` reaches the database. Add what you need to it, and give the other \
+         modules plain values, such as an aggregate's state.",
+    ),
+    (
+        "redhaven_tenant",
+        &["tenant"],
+        "Only `src/tenant.rs` reads `redhaven-tenant`: where the work is, and whether the program \
+         has a tenancy package. Add what you need to it, and give the other modules its `Tenant`.",
+    ),
+    (
+        "laravel::config",
+        &["tenant"],
+        "Only `src/tenant.rs` reads the application's config: it tells a Tenantry older than \
+         0.12.1 by its config section. Sourcery has no config of its own. Give the other modules \
+         what they need as plain values.",
+    ),
+    (
+        "laravel::context",
+        &["tenant"],
+        "Only `src/tenant.rs` reads the framework's context: it looks for an older Tenantry only \
+         inside an application. Other modules call helpers of the framework, which find the \
+         context themselves.",
+    ),
+    (
+        "laravel_database",
+        &[],
+        "`laravel_database` is the framework's own crate, outside its public API, so a release can \
+         change it. No module of src/ uses it. Build what you need from the public API of \
+         `laravel`.",
+    ),
+];
 
 #[test]
 fn each_module_uses_only_the_modules_below_it() {
@@ -260,6 +295,115 @@ fn each_crate_of_crates_says_that_it_is_internal() {
         broken.is_empty(),
         "\nAn application adds `redhaven-sourcery` alone, so each crate of crates/ says that it is \
          internal, on crates.io and on docs.rs:\n{}\n",
+        broken.join("\n"),
+    );
+}
+
+/// The text of a `Cargo.toml` of the workspace, by its folder: `.` for the root.
+fn manifest(folder: &str) -> String {
+    let path = format!("{}/{folder}/Cargo.toml", env!("CARGO_MANIFEST_DIR"));
+    fs::read_to_string(&path).unwrap_or_else(|_| panic!("{path} is readable"))
+}
+
+#[test]
+fn the_published_crate_never_depends_on_tenantry() {
+    let mut table = String::new();
+    let mut broken = Vec::new();
+    for (index, line) in manifest(".").lines().enumerate() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            line.clone_into(&mut table);
+        }
+        let names_tenantry =
+            line.contains("redhaven-tenantry") || line.contains("redhaven_tenantry");
+        if names_tenantry && !line.starts_with('#') && !table.starts_with("[patch.") {
+            broken.push(format!("Cargo.toml:{} in `{table}`", index + 1));
+        }
+    }
+
+    assert!(
+        broken.is_empty(),
+        "\nThe manifest of `redhaven-sourcery` names Tenantry:\n{}\nSourcery depends on \
+         `redhaven-tenant` alone, in each section, `[dev-dependencies]` too, so an application \
+         chooses its tenancy package. Put a test that needs Tenantry in `with-tenantry/`, which \
+         is never published, and remove the line.\n",
+        broken.join("\n"),
+    );
+}
+
+#[test]
+fn each_member_outside_crates_is_never_published() {
+    let root = manifest(".");
+    let members = root
+        .lines()
+        .find_map(|line| line.strip_prefix("members = "))
+        .expect("Cargo.toml lists the members of the workspace");
+    let mut broken = Vec::new();
+    for member in members
+        .trim_matches(['[', ']'])
+        .split(',')
+        .map(|member| member.trim().trim_matches('"'))
+        .filter(|member| !member.starts_with("crates/"))
+    {
+        if !manifest(member)
+            .lines()
+            .any(|line| line.trim() == "publish = false")
+        {
+            broken.push(format!("{member}/Cargo.toml"));
+        }
+    }
+
+    assert!(
+        broken.is_empty(),
+        "\n{} can be published. A member of the workspace outside crates/ holds tests or tools, \
+         and `cargo publish --workspace` would publish it beside `redhaven-sourcery`. Give its \
+         `[package]` the line `publish = false`, or move a library crate to crates/.\n",
+        broken.join(", "),
+    );
+}
+
+#[test]
+fn each_package_outside_the_workspace_is_never_published_and_scripts_check_tests_it() {
+    let root = manifest(".");
+    let workspace = root
+        .split("\n[")
+        .find_map(|table| table.strip_prefix("workspace]"))
+        .expect("Cargo.toml has a `[workspace]` table");
+    let excluded = workspace
+        .lines()
+        .find_map(|line| line.strip_prefix("exclude = "))
+        .unwrap_or_default();
+    let check = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/check"))
+        .expect("scripts/check is readable");
+    let mut broken = Vec::new();
+    for package in excluded
+        .trim_matches(['[', ']'])
+        .split(',')
+        .map(|package| package.trim().trim_matches('"'))
+        .filter(|package| !package.is_empty())
+    {
+        if !manifest(package)
+            .lines()
+            .any(|line| line.trim() == "publish = false")
+        {
+            broken.push(format!(
+                "{package}/Cargo.toml can be published. It holds tests, so give its `[package]` the \
+                 line `publish = false`."
+            ));
+        }
+        if !check.contains(&format!("--manifest-path {package}/Cargo.toml")) {
+            broken.push(format!(
+                "scripts/check doesn't run the tests of {package}. `cargo test` of the workspace \
+                 doesn't build a package that the workspace excludes. Run its fmt, clippy, and \
+                 tests in scripts/check with `--manifest-path {package}/Cargo.toml`, as for \
+                 with-old-tenantry, and in each database step of .github/workflows/tests.yml."
+            ));
+        }
+    }
+
+    assert!(
+        broken.is_empty(),
+        "\nA package that `exclude` of `[workspace]` in Cargo.toml names:\n{}\n",
         broken.join("\n"),
     );
 }
@@ -617,7 +761,7 @@ fn last(path: &syn::Path) -> String {
 }
 
 /// The line of each doc comment on an item that isn't `pub`. A variant, and an item of a trait or
-/// of a trait's impl, is as public as its enum or its trait.
+/// of a trait's impl, is as public as its enum or its trait. A `#[macro_export]` macro is public.
 #[derive(Default)]
 struct PrivateDocs(Vec<usize>);
 
@@ -649,7 +793,15 @@ impl Visit<'_> for PrivateDocs {
             Item::Static(item) => self.docs(&item.attrs, &item.vis),
             Item::Type(item) => self.docs(&item.attrs, &item.vis),
             Item::Use(item) => self.docs(&item.attrs, &item.vis),
-            Item::Macro(item) => self.docs(&item.attrs, &private),
+            Item::Macro(item) => {
+                let exported = item
+                    .attrs
+                    .iter()
+                    .any(|attribute| attribute.path().is_ident("macro_export"));
+                if !exported {
+                    self.docs(&item.attrs, &private);
+                }
+            }
             Item::Struct(item) => {
                 self.docs(&item.attrs, &item.vis);
                 self.fields(&item.fields, None);
