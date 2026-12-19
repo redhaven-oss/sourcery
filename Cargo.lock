@@ -2930,6 +2930,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redhaven-sourcery-compile-errors"
+version = "0.1.0"
+dependencies = [
+ "laravel-rust",
+ "redhaven-sourcery",
+ "serde",
+]
+
+[[package]]
 name = "redhaven-sourcery-macros"
 version = "0.1.0"
 dependencies = [

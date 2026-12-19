@@ -425,8 +425,8 @@ pub mod __private {
         End, LIMITS, Limits, Ordered, Positioned, Round, position, read, round,
     };
     pub use crate::projector::{
-        Ended, Handle, Handled, Handling, Projector, Ran, handled, inventory, projectors, restart,
-        run, start_over,
+        Ended, Handle, Handled, Handling, Projector, Ran, Returned, Takes, handled, inventory,
+        projectors, recorded, restart, run, start_over,
     };
     pub use serde_json;
 }

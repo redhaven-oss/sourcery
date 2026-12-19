@@ -29,7 +29,9 @@ use proc_macro2::TokenStream as Tokens;
 use quote::{quote, quote_spanned};
 use syn::parse::{ParseStream, Parser};
 use syn::spanned::Spanned;
-use syn::{Data, DeriveInput, Fields, FnArg, Ident, ItemFn, LitStr, Token, Type, Variant};
+use syn::{
+    Data, DeriveInput, Fields, FnArg, Ident, ItemFn, LitStr, ReturnType, Token, Type, Variant,
+};
 
 const TAKES_NAME: &str = "`#[event]` takes the stored name of the event, as in \
                           `#[event(name = \"order.placed\")]`";
@@ -62,6 +64,8 @@ pub fn derive_event_set(input: TokenStream) -> TokenStream {
 /// The projector takes its stored name in `#[projector(name = "sales")]`. The name is required,
 /// and it has 1 to 128 characters. The function takes an event set of the events that the
 /// projector handles, then a `&redhaven_sourcery::Recorded`, and returns `laravel::Result<()>`.
+/// It may have lifetime parameters, and no other generic parameter. It is outside each `impl`:
+/// an `impl` holds no item that adds the projector to the program.
 #[proc_macro_attribute]
 pub fn projector(attribute: TokenStream, item: TokenStream) -> TokenStream {
     expand(projector_of(attribute.into(), item.into()))
@@ -297,12 +301,20 @@ fn projector_of(attribute: Tokens, item: Tokens) -> syn::Result<Tokens> {
         let message = format!("the projector `{ident}` isn't async. Write it as `{SHAPE}`");
         return Err(syn::Error::new(handler.sig.fn_token.span(), message));
     }
-    if !handler.sig.generics.params.is_empty() {
+    let generics = &handler.sig.generics;
+    if generics.type_params().next().is_some() || generics.const_params().next().is_some() {
         let message = format!(
             "the projector `{ident}` has generic parameters, and a projector has none. Name its \
              event set, as in `{SHAPE}`"
         );
-        return Err(syn::Error::new(handler.sig.generics.span(), message));
+        return Err(syn::Error::new(generics.span(), message));
+    }
+    if let Some(FnArg::Receiver(receiver)) = handler.sig.inputs.first() {
+        let message = format!(
+            "the projector `{ident}` takes `self`, and a projector is an `async fn` outside each \
+             `impl`. Write it as `{SHAPE}`"
+        );
+        return Err(syn::Error::new(receiver.span(), message));
     }
     let (Some(FnArg::Typed(event)), 2) = (handler.sig.inputs.first(), handler.sig.inputs.len())
     else {
@@ -316,7 +328,11 @@ fn projector_of(attribute: Tokens, item: Tokens) -> syn::Result<Tokens> {
     let json = quote!(::redhaven_sourcery::__private::serde_json);
     let private = quote!(::redhaven_sourcery::__private);
     let call = quote_spanned! {handler.sig.span()=>
-        move |event| #ident(event, recorded)
+        move |event| #ident(event, #private::recorded(recorded))
+    };
+    let start = match &handler.sig.output {
+        ReturnType::Default => quote_spanned!(handler.sig.span()=> #private::handled),
+        ReturnType::Type(_, returned) => quote_spanned!(returned.span()=> #private::handled),
     };
 
     Ok(quote! {
@@ -328,7 +344,7 @@ fn projector_of(attribute: Tokens, item: Tokens) -> syn::Result<Tokens> {
                 payload: #json::Value,
                 recorded: &'a ::redhaven_sourcery::Recorded,
             ) -> #private::Handled<'a> {
-                #private::handled(
+                #start(
                     <#set as ::redhaven_sourcery::EventSet>::from_stored(name, payload),
                     #call,
                 )
@@ -772,7 +788,7 @@ mod tests {
                 ) -> ::redhaven_sourcery::__private::Handled<'a> {
                     ::redhaven_sourcery::__private::handled(
                         <Sales as ::redhaven_sourcery::EventSet>::from_stored(name, payload),
-                        move |event| sales(event, recorded),
+                        move |event| sales(event, ::redhaven_sourcery::__private::recorded(recorded)),
                     )
                 }
 
@@ -854,10 +870,50 @@ mod tests {
                  event set, as in `{shape}`"
             )
         );
+        let constant = error(projector_of(
+            name.clone(),
+            quote!(
+                async fn sales<const N: usize>(
+                    event: Sales,
+                    recorded: &Recorded,
+                ) -> laravel::Result<()> {
+                }
+            ),
+        ));
+        assert_eq!(constant, generic);
+        assert!(
+            projector_of(
+                name.clone(),
+                quote!(
+                    async fn sales<'a>(
+                        event: Sales,
+                        recorded: &'a Recorded,
+                    ) -> laravel::Result<()> {
+                    }
+                ),
+            )
+            .is_ok(),
+            "a lifetime is no generic parameter of the event set"
+        );
+        for receiver in [quote!(&self), quote!(self), quote!(&mut self)] {
+            let method = error(projector_of(
+                name.clone(),
+                quote!(
+                    async fn sales(#receiver, event: Sales, recorded: &Recorded) -> laravel::Result<()> {}
+                ),
+            ));
+            assert_eq!(
+                method,
+                format!(
+                    "the projector `sales` takes `self`, and a projector is an `async fn` outside \
+                     each `impl`. Write it as `{shape}`"
+                ),
+                "{receiver}"
+            );
+        }
         for inputs in [
             quote!(event: Sales),
             quote!(event: Sales, recorded: &Recorded, more: u8),
-            quote!(&self, recorded: &Recorded),
             quote!(),
         ] {
             let wrong = error(projector_of(

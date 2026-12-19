@@ -72,14 +72,69 @@ impl Projector {
 
 inventory::collect!(Projector);
 
+/// What the handler of a projector returns: `laravel::Result<()>`.
+///
+/// A handler with another one doesn't compile, with a message that names the fix.
+/// `compile-errors/tests/messages.rs` checks the message.
+#[diagnostic::on_unimplemented(
+    message = "a projector returns `laravel::Result<()>`, and this one returns `{Self}`",
+    label = "the handler returns `{Self}`",
+    note = "write the handler as `async fn sales(event: Sales, recorded: &Recorded) -> \
+            laravel::Result<()>`"
+)]
+pub trait Returned {
+    /// The result of the handler.
+    ///
+    /// # Errors
+    ///
+    /// The error of the handler.
+    fn result(self) -> laravel::Result<()>;
+}
+
+impl Returned for laravel::Result<()> {
+    fn result(self) -> Self {
+        self
+    }
+}
+
+/// The second argument of the handler of a projector: `&Recorded`.
+///
+/// A handler with another one doesn't compile, with a message that names the fix.
+/// `compile-errors/tests/messages.rs` checks the message.
+#[diagnostic::on_unimplemented(
+    message = "a projector takes where each event was recorded as `&Recorded`, and this one takes \
+               `{Self}`",
+    label = "the handler takes `{Self}`",
+    note = "write the handler as `async fn sales(event: Sales, recorded: &Recorded) -> \
+            laravel::Result<()>`"
+)]
+pub trait Takes<'a> {
+    /// The argument from where the event was recorded.
+    fn from_recorded(recorded: &'a Recorded) -> Self;
+}
+
+impl<'a> Takes<'a> for &'a Recorded {
+    fn from_recorded(recorded: &'a Recorded) -> Self {
+        recorded
+    }
+}
+
+/// The second argument of the handler, from where the event was recorded, as `#[projector]`
+/// writes it.
+#[must_use]
+pub fn recorded<'a, T: Takes<'a>>(recorded: &'a Recorded) -> T {
+    T::from_recorded(recorded)
+}
+
 /// Starts the handler `handler` on the event that `read` holds, as `#[projector]` writes it.
-pub fn handled<'a, E, F>(
+pub fn handled<'a, E, F, R>(
     read: Option<Result<E, serde_json::Error>>,
     handler: impl FnOnce(E) -> F,
 ) -> Handled<'a>
 where
     E: EventSet,
-    F: Future<Output = laravel::Result<()>> + Send + 'a,
+    F: Future<Output = R> + Send + 'a,
+    R: Returned,
 {
     const {
         assert!(
@@ -89,7 +144,10 @@ where
              each event in the projector's event set the stored name of an aggregate's event"
         );
     }
-    Some(read?.map(|event| -> Handling<'a> { Box::pin(handler(event)) }))
+    Some(read?.map(|event| -> Handling<'a> {
+        let handling = handler(event);
+        Box::pin(async move { handling.await.result() })
+    }))
 }
 
 /// Each projector of the program, in the order of their stored names.
