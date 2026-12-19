@@ -1,5 +1,29 @@
 use laravel::errors::Status;
 
+/// The work that a scope error is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Work {
+    /// The work on a stream of the aggregate with this stored name.
+    Stream(&'static str),
+    /// A run of the projector with this stored name.
+    Projector(&'static str),
+    /// A step of the order of a tenant's events.
+    Order,
+}
+
+impl std::fmt::Display for Work {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stream(aggregate) => write!(formatter, "the work on a stream of `{aggregate}`"),
+            Self::Projector(projector) => {
+                write!(formatter, "the run of the projector `{projector}`")
+            }
+            Self::Order => formatter.write_str("the step of the order"),
+        }
+    }
+}
+
 /// Why Sourcery stopped some work.
 ///
 /// Each error reaches the caller in a [`laravel::Error`], so `?` returns it from a handler with
@@ -57,18 +81,18 @@ pub enum Error {
         name: &'static str,
     },
     /// The program has a tenancy package, and the work is in no tenant and not in central. So the
-    /// stream has no tenant.
+    /// work has no tenant.
     ///
     /// A task from `tokio::spawn` or `laravel::task::spawn` starts outside, and so does a queued job
     /// on a worker.
     #[error(
-        "the work on a stream of `{aggregate}` is in no tenant and not in central; run it in its \
+        "{work} is in no tenant and not in central; run it in its \
          tenant with the tenancy package: a queued job carries its tenant, and a task keeps it \
          only when the tenancy package spawns it"
     )]
     Outside {
-        /// The stored name of the aggregate.
-        aggregate: &'static str,
+        /// The work.
+        work: Work,
     },
     /// The program has a tenancy package, the aggregate is central, and the work is in a tenant.
     #[error(
@@ -96,24 +120,24 @@ pub enum Error {
     /// The work is in a tenant whose ID is empty, or has more than 63 characters. The message
     /// leaves the ID out.
     #[error(
-        "the work on a stream of `{aggregate}` is in a tenant whose ID has {length} characters, \
+        "{work} is in a tenant whose ID has {length} characters, \
          and a tenant's ID has 1 to 63; give each tenant an ID of 1 to 63 characters"
     )]
     InvalidTenant {
-        /// The stored name of the aggregate.
-        aggregate: &'static str,
+        /// The work.
+        work: Work,
         /// The number of characters of the tenant's ID.
         length: usize,
     },
     /// The work is in a scope of `redhaven-tenant` that this version of Sourcery doesn't know. A
     /// later 1.x release of `redhaven-tenant` can add one.
     #[error(
-        "the work on a stream of `{aggregate}` is in a scope of `redhaven-tenant` that this \
+        "{work} is in a scope of `redhaven-tenant` that this \
          version of Sourcery doesn't know; update `redhaven-sourcery`"
     )]
     UnknownScope {
-        /// The stored name of the aggregate.
-        aggregate: &'static str,
+        /// The work.
+        work: Work,
     },
     /// The application has the provider of a Tenantry older than 0.12.1, which doesn't say through
     /// `redhaven-tenant` which tenant the work is for. So the tenants would share each stream.
@@ -122,13 +146,13 @@ pub enum Error {
     /// [crate docs](crate#tenants) say what it can't see.
     #[error(
         "the application has the Tenantry of `{tenantry}`, older than 0.12.1, which doesn't say \
-         which tenant the work on a stream of `{aggregate}` is for, so the tenants would share \
+         which tenant {work} is for, so the tenants would share \
          each stream; run `cargo update -p redhaven-tenantry`, or move from `laravel-tenantry` to \
          `redhaven-tenantry` 0.12.1 or later"
     )]
     OldTenantry {
-        /// The stored name of the aggregate.
-        aggregate: &'static str,
+        /// The work.
+        work: Work,
         /// The crate of the older Tenantry: `redhaven-tenantry` or `laravel-tenantry`.
         tenantry: &'static str,
     },

@@ -204,7 +204,7 @@ async fn a_job_with_in_tenant_appends_to_its_tenant_and_a_job_without_it_is_outs
                 worker.job(job).await.assert_succeeded();
 
                 assert_eq!(outcomes_of(&carried), ["placed"]);
-                assert_eq!(outcomes_of(&lost), ["Outside { aggregate: \"order\" }"]);
+                assert_eq!(outcomes_of(&lost), ["Outside { work: Stream(\"order\") }"]);
                 let (_, in_acme) = everywhere("order", &["acme"]).await?;
                 assert_eq!(in_acme, [vec![row("acme", 1)]]);
                 Ok(())
@@ -233,7 +233,7 @@ async fn tenantrys_spawn_keeps_the_tenant_and_the_framework_s_spawn_loses_it() {
                 .await?;
 
                 assert_eq!(outcome(kept?), "placed");
-                assert_eq!(outcome(lost?), "Outside { aggregate: \"order\" }");
+                assert_eq!(outcome(lost?), "Outside { work: Stream(\"order\") }");
                 let (_, in_acme) = everywhere("order", &["acme"]).await?;
                 assert_eq!(in_acme, [vec![row("acme", 1)]]);
                 Ok(())
@@ -309,8 +309,8 @@ async fn a_step_in_a_tenant_gives_its_events_positions_from_1_and_its_delete_del
                 }
 
                 for tenant in ["acme", "globex"] {
-                    let positioned = run(tenant_id(tenant), || position(tenant, LIMITS)).await?;
-                    let read = run(tenant_id(tenant), || read(tenant, 0, 10)).await?;
+                    let positioned = run(tenant_id(tenant), || position(LIMITS)).await?;
+                    let read = run(tenant_id(tenant), || read(0, 10)).await?;
 
                     assert_eq!(positioned.events, 2, "{mode:?}");
                     let order: Vec<(i64, i64)> = read
@@ -384,7 +384,7 @@ async fn hold_a_round_of_acme() -> (tokio::task::JoinHandle<laravel::Result<Roun
         async move {
             run(tenant_id("acme"), || {
                 db::transaction(async |_| {
-                    let moved = round("acme", LIMITS).await?;
+                    let moved = round(LIMITS).await?;
                     held.notify_one();
                     release.notified().await;
                     Ok(moved)
@@ -410,7 +410,7 @@ async fn the_delete_of_a_tenant_waits_for_a_round_of_its_step_and_then_deletes_i
                 create_acme_and_globex().await?;
                 for tenant in ["acme", "globex"] {
                     run(tenant_id(tenant), || execute::<Order>(1)).await?;
-                    run(tenant_id(tenant), || position(tenant, LIMITS)).await?;
+                    run(tenant_id(tenant), || position(LIMITS)).await?;
                     run(tenant_id(tenant), || execute::<Order>(2)).await?;
                 }
                 let (step, release) = hold_a_round_of_acme().await;
@@ -472,7 +472,7 @@ async fn a_step_during_the_delete_of_its_tenant_ends_at_once_and_the_delete_neve
             for total in [1, 2] {
                 run(tenant_id("acme"), || execute::<Order>(total)).await?;
             }
-            run(tenant_id("acme"), || position("acme", LIMITS)).await?;
+            run(tenant_id("acme"), || position(LIMITS)).await?;
             run(tenant_id("acme"), || execute::<Order>(3)).await?;
             let (holding, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
             let domain = laravel::task::spawn({
@@ -496,7 +496,7 @@ async fn a_step_during_the_delete_of_its_tenant_ends_at_once_and_the_delete_neve
             let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
             until_the_delete_waits(&delete).await?;
             let during = tokio::select! {
-                during = central(|| position("acme", LIMITS)) => during?,
+                during = central(|| position(LIMITS)) => during?,
                 () = laravel::task::sleep(Duration::from_secs(5)) => panic!("the step waits"),
             };
             release.notify_one();

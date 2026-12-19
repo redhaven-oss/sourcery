@@ -130,7 +130,7 @@ async fn with_the_provider_of_tenantry_0_12_0_each_state_and_execute_stops_befor
             matches!(
                 error.downcast_ref::<redhaven_sourcery::Error>(),
                 Some(redhaven_sourcery::Error::OldTenantry {
-                    aggregate: "order",
+                    work: redhaven_sourcery::Work::Stream("order"),
                     tenantry: "redhaven-tenantry",
                 })
             ),

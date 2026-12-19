@@ -4,7 +4,7 @@ use laravel::db::{self, AssertSqlSafe, DatabaseError, Driver, col, values};
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
 
-use crate::error::Error;
+use crate::error::{Error, Work};
 use crate::tenant::{COLUMN, EVENTS, HEADS, POSITIONS, Tenant, UNPOSITIONED};
 
 const MARIADB_SNAPSHOT_CONFLICT: u16 = 1020;
@@ -135,9 +135,12 @@ pub(crate) async fn add(tenant: &Tenant, events: &[Uuid]) -> laravel::Result<u64
     db::table(UNPOSITIONED).insert(rows).await
 }
 
-/// Gives the events of the tenant `tenant` that have no position yet their positions, in the
-/// order of their appends. `tenant` is the ID as `sourcery_events` holds it: empty for the events
-/// of no tenant.
+/// Gives the events of the tenant that have no position yet their positions, in the order of
+/// their appends.
+///
+/// It works for the tenant of the scope that it runs in: the tenant's ID in a tenant's scope, and
+/// no tenant in central. Outside both, it is no tenant without a tenancy package, and
+/// [`Error::Outside`] with one.
 ///
 /// It runs on the default connection, which holds the tenant's tables. It creates the tenant's
 /// head when the tenant has none. It runs rounds, each in a transaction of its own, while each
@@ -148,12 +151,15 @@ pub(crate) async fn add(tenant: &Tenant, events: &[Uuid]) -> laravel::Result<u64
 ///
 /// # Errors
 ///
-/// [`Error::PositionInTransaction`] inside a transaction, or the database's error, as when a round
-/// waits past the lock wait timeout. Each round that fails changes nothing.
-pub async fn position(tenant: &str, limits: Limits) -> laravel::Result<Positioned> {
+/// [`Error::PositionInTransaction`] inside a transaction, an error of the scope, as
+/// [`Error::Outside`], or the database's error, as when a round waits past the lock wait timeout.
+/// Each round that fails changes nothing.
+pub async fn position(limits: Limits) -> laravel::Result<Positioned> {
     if db::in_transaction()? {
         return Err(Error::PositionInTransaction.into());
     }
+    let tenant = Tenant::current(Work::Order)?;
+    let tenant = tenant.as_str();
     let started = Instant::now();
     let mut positioned = Positioned {
         events: 0,
@@ -206,12 +212,15 @@ pub async fn position(tenant: &str, limits: Limits) -> laravel::Result<Positione
 ///
 /// # Errors
 ///
-/// [`Error::RoundOutsideTransaction`] outside a transaction, or the database's error. A deadlock,
-/// and MariaDB's error 1020, end the caller's whole transaction: they are errors here too.
-pub async fn round(tenant: &str, limits: Limits) -> laravel::Result<Round> {
+/// [`Error::RoundOutsideTransaction`] outside a transaction, an error of the scope, or the
+/// database's error. A deadlock, and MariaDB's error 1020, end the caller's whole transaction:
+/// they are errors here too.
+pub async fn round(limits: Limits) -> laravel::Result<Round> {
     if !db::in_transaction()? {
         return Err(Error::RoundOutsideTransaction.into());
     }
+    let tenant = Tenant::current(Work::Order)?;
+    let tenant = tenant.as_str();
     db::transaction(async |_| round_of(tenant, limits.events).await).await
 }
 
@@ -361,15 +370,24 @@ type OrderedRow = (
     Timestamp,
 );
 
-/// The events of the tenant `tenant` after the position `after`, in the order of their
-/// positions, at most `limit` of them. `tenant` is the ID as `sourcery_events` holds it.
+/// The events of the tenant after the position `after`, in the order of their positions, at most
+/// `limit` of them.
 ///
+/// It works for the tenant of the scope that it runs in: the tenant's ID in a tenant's scope, and
+/// no tenant in central. Outside both, it is no tenant without a tenancy package, and
+/// [`Error::Outside`] with one.
 /// It reads from the connection's writer.
 ///
 /// # Errors
 ///
-/// [`Error::Gap`] when a position after `after` has no event, or the database's error.
-pub async fn read(tenant: &str, after: i64, limit: u64) -> laravel::Result<Vec<Ordered>> {
+/// An error of the scope, [`Error::Gap`] when a position after `after` has no event, or the
+/// database's error.
+pub async fn read(after: i64, limit: u64) -> laravel::Result<Vec<Ordered>> {
+    let tenant = Tenant::current(Work::Order)?;
+    read_in(tenant.as_str(), after, limit).await
+}
+
+pub(crate) async fn read_in(tenant: &str, after: i64, limit: u64) -> laravel::Result<Vec<Ordered>> {
     let at = |column: &str| format!("{POSITIONS}.{column}");
     let of = |column: &str| format!("{EVENTS}.{column}");
     let rows: Vec<OrderedRow> = db::table(POSITIONS)

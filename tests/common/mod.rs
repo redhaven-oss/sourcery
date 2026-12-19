@@ -318,3 +318,43 @@ pub fn sourcery(error: &laravel::Error) -> &redhaven_sourcery::Error {
         .downcast_ref::<redhaven_sourcery::Error>()
         .unwrap_or_else(|| panic!("a Sourcery error, not: {error}"))
 }
+
+/// The calls of Sourcery that take their tenant from the scope that they run in, each with the
+/// tenant as its first argument, in the tenant's scope: central for `""`.
+pub mod scoped {
+    use redhaven_sourcery::__private::{self as sourcery, Limits, Ordered, Positioned, Ran, Round};
+    use redhaven_tenant::{Current, Id};
+
+    /// The scope of the work of `tenant`: the tenant, or central for `""`.
+    pub fn scope(tenant: &str) -> Current {
+        if tenant.is_empty() {
+            Current::Central
+        } else {
+            Current::Tenant(Id::from(tenant))
+        }
+    }
+
+    pub async fn position(tenant: &str, limits: Limits) -> laravel::Result<Positioned> {
+        redhaven_tenant::enter(scope(tenant), sourcery::position(limits)).await
+    }
+
+    pub async fn round(tenant: &str, limits: Limits) -> laravel::Result<Round> {
+        redhaven_tenant::enter(scope(tenant), sourcery::round(limits)).await
+    }
+
+    pub async fn read(tenant: &str, after: i64, limit: u64) -> laravel::Result<Vec<Ordered>> {
+        redhaven_tenant::enter(scope(tenant), sourcery::read(after, limit)).await
+    }
+
+    pub async fn run(projector: &str, tenant: &str, limits: Limits) -> laravel::Result<Ran> {
+        redhaven_tenant::enter(scope(tenant), sourcery::run(projector, limits)).await
+    }
+
+    pub async fn restart(projector: &str, tenant: &str) -> laravel::Result<()> {
+        redhaven_tenant::enter(scope(tenant), sourcery::restart(projector)).await
+    }
+
+    pub async fn start_over(projector: &str, tenant: &str) -> laravel::Result<()> {
+        redhaven_tenant::enter(scope(tenant), sourcery::start_over(projector)).await
+    }
+}

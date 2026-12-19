@@ -100,7 +100,7 @@ async fn without_a_tenancy_package_a_tenant_s_id_still_has_1_to_63_characters()
         assert!(
             matches!(
                 sourcery(&error),
-                redhaven_sourcery::Error::InvalidTenant { aggregate: "order", length: found }
+                redhaven_sourcery::Error::InvalidTenant { work: redhaven_sourcery::Work::Stream("order"), length: found }
                     if *found == length
             ),
             "{error}"

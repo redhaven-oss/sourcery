@@ -14,11 +14,12 @@ use std::time::{Duration, Instant};
 use common::deployment::{
     Deployment, driver, innodb_status, lock_waits, signalled, snapshot_isolation, together,
 };
+use common::scoped::{position, read, round};
 use common::{Order, OrderEvent, OrderPlaced, attempts, sourcery};
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, AssertSqlSafe, Driver, col, values};
 use laravel::str::Uuid;
-use redhaven_sourcery::__private::{End, LIMITS, Limits, Positioned, Round, position, read, round};
+use redhaven_sourcery::__private::{End, LIMITS, Limits, Positioned, Round};
 use redhaven_sourcery::{Error, stream};
 use redhaven_tenant::{Current, Id};
 use tokio::sync::Notify;

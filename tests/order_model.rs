@@ -28,9 +28,10 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::deployment::{Deployment, driver};
+use common::scoped::position;
 use common::{Order, attempts};
 use laravel::db::Driver;
-use redhaven_sourcery::__private::{LIMITS, position};
+use redhaven_sourcery::__private::LIMITS;
 use redhaven_sourcery::stream;
 use stateright::{Checker, Expectation, Model, Property};
 
@@ -264,7 +265,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "round_of",
         ],
     ),
-    ("order::read", &["get"]),
+    ("order::read_in", &["get"]),
     ("order::remove", &["statement", "delete"]),
     ("order::round", &["transaction(round_of)", "round_of"]),
     (
@@ -532,7 +533,7 @@ enum At {
     /// The commit of the round. A round that filled its batch is followed by another, up to the
     /// step's rounds.
     Commit,
-    /// The read of the order after the reader's position: `order::read`.
+    /// The read of the order after the reader's position: `order::read_in`.
     Reading,
     /// The delete of the tenant's rows of the table at `Task::tables` of the delete's order.
     Deleting,

@@ -12,12 +12,11 @@ use common::deployment::{
     Deployment, connection_id, driver, lock_waits, signalled, snapshot_isolation, tables_locked_by,
     together,
 };
+use common::scoped::{position, restart, round, run, start_over};
 use common::{Order, OrderError, OrderEvent, OrderPlaced, OrderShipped, server_error, sourcery};
 use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::testing::prelude::*;
-use redhaven_sourcery::__private::{
-    Ended, LIMITS, Limits, Ran, Round, position, restart, round, run, start_over,
-};
+use redhaven_sourcery::__private::{Ended, LIMITS, Limits, Ran, Round};
 use redhaven_sourcery::{Aggregate, Error, Event, EventSet, Recorded, projector, stream};
 use redhaven_tenant::{Current, Id};
 use serde::{Deserialize, Serialize};
@@ -1397,4 +1396,32 @@ async fn a_failure_whose_checkpoint_another_run_moved_since_is_never_recorded() 
             Ok(())
         })
         .await;
+}
+
+#[laravel::test]
+async fn a_run_works_for_the_tenant_of_its_scope_and_for_no_tenant_outside_one() {
+    deployed("projector_scope", async || {
+        append::<Order>("alpha", "1", 2, false).await?;
+        append::<Order>("beta", "1", 1, false).await?;
+        append::<Order>("", "1", 1, false).await?;
+        drain("alpha").await?;
+        drain("beta").await?;
+        drain("").await?;
+
+        let in_beta = redhaven_tenant::enter(
+            Current::Tenant(Id::from("beta")),
+            redhaven_sourcery::__private::run("sales", LIMITS),
+        )
+        .await?;
+        assert_eq!(in_beta, ran(1, Ended::Done));
+        assert_eq!(checkpoint("alpha", "sales").await?, None);
+        assert_eq!(positions("beta", "sales").await?, [1]);
+
+        let outside = redhaven_sourcery::__private::run("sales", LIMITS).await?;
+        assert_eq!(outside, ran(1, Ended::Done));
+        assert_eq!(positions("", "sales").await?, [1]);
+        assert_eq!(checkpoint("alpha", "sales").await?, None);
+        Ok(())
+    })
+    .await;
 }

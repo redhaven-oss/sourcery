@@ -98,7 +98,7 @@ async fn append(tenant: &str, id: &str, events: u64) -> laravel::Result<()> {
         })
         .await?;
     }
-    let positioned = run(tenant_id(tenant), || position(tenant, LIMITS)).await?;
+    let positioned = run(tenant_id(tenant), || position(LIMITS)).await?;
     assert_eq!(positioned.events, events);
     Ok(())
 }
@@ -157,7 +157,7 @@ async fn a_run_in_a_tenant_writes_its_rows_and_the_delete_of_the_tenant_deletes_
                 append("globex", "7", 1).await?;
 
                 for (tenant, events) in [("acme", 2), ("globex", 1)] {
-                    let ran = run(tenant_id(tenant), || project("sales", tenant, LIMITS)).await?;
+                    let ran = run(tenant_id(tenant), || project("sales", LIMITS)).await?;
                     assert_eq!(
                         ran,
                         Ran {
@@ -202,7 +202,7 @@ async fn a_run_in_a_tenant_writes_its_rows_and_the_delete_of_the_tenant_deletes_
 
                 create("acme", mode).await?;
                 append("acme", "8", 1).await?;
-                let ran = run(tenant_id("acme"), || project("sales", "acme", LIMITS)).await?;
+                let ran = run(tenant_id("acme"), || project("sales", LIMITS)).await?;
                 assert_eq!(
                     ran,
                     Ran {
@@ -234,15 +234,15 @@ async fn delete_during_a_round(earlier: u64, at: i64) -> laravel::Result<(Ran, S
     create("acme", Mode::OneDatabase).await?;
     create("globex", Mode::OneDatabase).await?;
     append("globex", "7", 1).await?;
-    run(tenant_id("globex"), || project("sales", "globex", LIMITS)).await?;
+    run(tenant_id("globex"), || project("sales", LIMITS)).await?;
     if earlier > 0 {
         append("acme", "7", earlier).await?;
     }
-    run(tenant_id("acme"), || project("sales", "acme", LIMITS)).await?;
+    run(tenant_id("acme"), || project("sales", LIMITS)).await?;
     append("acme", "7", 2).await?;
 
     let gate = gate_at("acme", at);
-    let round = laravel::task::spawn(run(tenant_id("acme"), || project("sales", "acme", LIMITS)));
+    let round = laravel::task::spawn(run(tenant_id("acme"), || project("sales", LIMITS)));
     gate.entered.notified().await;
     let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
     until_a_transaction_waits(&delete, "sourcery_checkpoints").await?;
@@ -356,7 +356,7 @@ async fn a_first_run_during_the_delete_of_its_tenant_leaves_no_checkpoint_that_s
             }
             create("acme", Mode::OneDatabase).await?;
             append("acme", "8", 4).await?;
-            let again = run(tenant_id("acme"), || project("sales", "acme", LIMITS)).await?;
+            let again = run(tenant_id("acme"), || project("sales", LIMITS)).await?;
             let done = Ran {
                 events: 4,
                 end: Ended::Done,
@@ -392,8 +392,8 @@ async fn a_first_run_during_the_delete_of_its_tenant_leaves_no_checkpoint_that_s
                         .await
                 })
                 .await?;
-                run(tenant_id("acme"), || start_over("sales", "acme")).await?;
-                let fixed = run(tenant_id("acme"), || project("sales", "acme", LIMITS)).await?;
+                run(tenant_id("acme"), || start_over("sales")).await?;
+                let fixed = run(tenant_id("acme"), || project("sales", LIMITS)).await?;
                 assert_eq!(fixed, done);
                 assert_eq!(REPORTED.lock().unwrap().len(), 1);
             }
@@ -433,8 +433,7 @@ async fn first_run_during_the_delete() -> laravel::Result<(Ran, bool)> {
     let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
     until_a_transaction_waits(&delete, "domains").await?;
 
-    let mut during =
-        laravel::task::spawn(run(tenant_id("acme"), || project("sales", "acme", LIMITS)));
+    let mut during = laravel::task::spawn(run(tenant_id("acme"), || project("sales", LIMITS)));
     let ended_during_the_delete = tokio::select! {
         ran = &mut during => Some(ran??),
         () = laravel::task::sleep(Duration::from_millis(500)) => None,
@@ -490,4 +489,77 @@ async fn waits(table: &str) -> laravel::Result<bool> {
             transaction.contains("LOCK WAIT") && transaction.contains(&format!("{ours}`{table}`"))
         })
     }))
+}
+
+#[laravel::test]
+async fn a_run_works_for_the_tenant_of_its_scope_and_nothing_outside_a_scope() {
+    for mode in MODES {
+        let deployment = Deployment::new("projector_scope", mode);
+        deployment
+            .run(deployment.app(|app| app), async || {
+                central(create_projected).await?;
+                for (tenant, events) in [("acme", 3), ("globex", 2)] {
+                    create(tenant, mode).await?;
+                    append(tenant, "1", events).await?;
+                }
+
+                let in_globex = run(tenant_id("globex"), || project("sales", LIMITS)).await?;
+                assert_eq!(
+                    in_globex,
+                    Ran {
+                        events: 2,
+                        end: Ended::Done
+                    },
+                    "{mode:?}"
+                );
+                assert_eq!(
+                    rows_of("acme").await?,
+                    (vec![], vec![]),
+                    "{mode:?}: the run in globex's scope is globex's alone"
+                );
+                assert_eq!(
+                    rows_of("globex").await?,
+                    (projected("globex", [1, 2]), vec![checkpoint("globex", 2)])
+                );
+
+                let in_central = central(|| project("sales", LIMITS)).await?;
+                assert_eq!(
+                    in_central,
+                    Ran {
+                        events: 0,
+                        end: Ended::Done
+                    },
+                    "{mode:?}"
+                );
+                let central_rows = central(|| rows_where(Some(""))).await?;
+                assert_eq!(central_rows, (vec![], vec![checkpoint("", 0)]), "{mode:?}");
+
+                for outside in [
+                    project("sales", LIMITS).await.map(|_| ()),
+                    position(LIMITS).await.map(|_| ()),
+                ] {
+                    let error = outside.expect_err("work outside a scope has no tenant");
+                    let error = error.downcast_ref::<redhaven_sourcery::Error>();
+                    assert!(
+                        matches!(error, Some(redhaven_sourcery::Error::Outside { .. })),
+                        "{mode:?}: {error:?}"
+                    );
+                }
+
+                let in_acme = run(tenant_id("acme"), || project("sales", LIMITS)).await?;
+                assert_eq!(
+                    in_acme,
+                    Ran {
+                        events: 3,
+                        end: Ended::Done
+                    }
+                );
+                assert_eq!(
+                    rows_of("acme").await?,
+                    (projected("acme", [1, 2, 3]), vec![checkpoint("acme", 3)])
+                );
+                Ok(())
+            })
+            .await;
+    }
 }

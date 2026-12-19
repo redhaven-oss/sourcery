@@ -8,9 +8,9 @@ use laravel::db::{self, DatabaseError, Driver, ErrorKind, Raw, col, values};
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
 
-use crate::error::Error;
+use crate::error::{Error, Work};
 use crate::order::{self, Limits, Ordered};
-use crate::tenant::{CHECKPOINTS, COLUMN};
+use crate::tenant::{CHECKPOINTS, COLUMN, Tenant};
 
 const MOST_ATTEMPTS: u32 = 10;
 const FIRST_WAIT_MILLISECONDS: i64 = 1_000;
@@ -168,9 +168,12 @@ struct Checkpoint {
     clock: i64,
 }
 
-/// Runs the projector with the stored name `projector` on the order of the tenant `tenant`, from
-/// its checkpoint. `tenant` is the ID as `sourcery_events` holds it: empty for the events of no
-/// tenant.
+/// Runs the projector with the stored name `projector` on the order of the tenant, from its
+/// checkpoint.
+///
+/// It works for the tenant of the scope that it runs in: the tenant's ID in a tenant's scope, and
+/// no tenant in central. Outside both, it is no tenant without a tenancy package, and
+/// [`Error::Outside`] with one.
 ///
 /// It runs on the default connection, which holds the tenant's tables. It creates the checkpoint
 /// when the tenant has none, at position 0. It runs rounds, each in a transaction of its own,
@@ -187,13 +190,16 @@ struct Checkpoint {
 /// # Errors
 ///
 /// [`Error::ProjectorInTransaction`] inside a transaction, [`Error::UnknownProjector`],
-/// [`Error::SameProjectorName`], or the database's error, as when the insert of the checkpoint
-/// waits past the lock wait timeout. Each round that fails changes nothing.
-pub async fn run(projector: &str, tenant: &str, limits: Limits) -> laravel::Result<Ran> {
+/// [`Error::SameProjectorName`], an error of the scope, or the database's error, as when the
+/// insert of the checkpoint waits past the lock wait timeout. Each round that fails changes
+/// nothing.
+pub async fn run(projector: &str, limits: Limits) -> laravel::Result<Ran> {
     if db::in_transaction()? {
         return Err(Error::ProjectorInTransaction.into());
     }
     let projector = find(projector)?;
+    let tenant = Tenant::current(Work::Projector(projector.name))?;
+    let tenant = tenant.as_str();
     let started = Instant::now();
     let mut ran = Ran {
         events: 0,
@@ -225,35 +231,45 @@ pub async fn run(projector: &str, tenant: &str, limits: Limits) -> laravel::Resu
 }
 
 /// Clears the failure and the stop of the projector with the stored name `projector` for the
-/// tenant `tenant`, so that its next run tries the event after its checkpoint again. A tenant
-/// without a checkpoint keeps none.
+/// tenant, so that its next run tries the event after its checkpoint again. A tenant without a
+/// checkpoint keeps none.
+///
+/// It works for the tenant of the scope that it runs in: the tenant's ID in a tenant's scope, and
+/// no tenant in central. Outside both, it is no tenant without a tenancy package, and
+/// [`Error::Outside`] with one.
 ///
 /// # Errors
 ///
 /// [`Error::ProjectorInTransaction`] inside a transaction, [`Error::UnknownProjector`],
-/// [`Error::SameProjectorName`], or the database's error.
-pub async fn restart(projector: &str, tenant: &str) -> laravel::Result<()> {
-    clear(projector, tenant, false).await
+/// [`Error::SameProjectorName`], an error of the scope, or the database's error.
+pub async fn restart(projector: &str) -> laravel::Result<()> {
+    clear(projector, false).await
 }
 
-/// Moves the checkpoint of the projector with the stored name `projector` for the tenant `tenant`
-/// to position 0, and clears its failure and its stop, so that its next run handles each event of
+/// Moves the checkpoint of the projector with the stored name `projector` for the tenant to
+/// position 0, and clears its failure and its stop, so that its next run handles each event of
 /// the tenant from the first. It changes no table of the projector. A later release replays
 /// projectors with it. A tenant without a checkpoint keeps none.
 ///
+/// It works for the tenant of the scope that it runs in: the tenant's ID in a tenant's scope, and
+/// no tenant in central. Outside both, it is no tenant without a tenancy package, and
+/// [`Error::Outside`] with one.
+///
 /// # Errors
 ///
 /// [`Error::ProjectorInTransaction`] inside a transaction, [`Error::UnknownProjector`],
-/// [`Error::SameProjectorName`], or the database's error.
-pub async fn start_over(projector: &str, tenant: &str) -> laravel::Result<()> {
-    clear(projector, tenant, true).await
+/// [`Error::SameProjectorName`], an error of the scope, or the database's error.
+pub async fn start_over(projector: &str) -> laravel::Result<()> {
+    clear(projector, true).await
 }
 
-async fn clear(projector: &str, tenant: &str, from_0: bool) -> laravel::Result<()> {
+async fn clear(projector: &str, from_0: bool) -> laravel::Result<()> {
     if db::in_transaction()? {
         return Err(Error::ProjectorInTransaction.into());
     }
     let projector = find(projector)?;
+    let tenant = Tenant::current(Work::Projector(projector.name))?;
+    let tenant = tenant.as_str();
     if !exists(tenant, projector.name).await? {
         return Ok(());
     }
@@ -379,7 +395,7 @@ async fn round_of(
         return Ok(Batch::Ended(Ended::Held));
     }
     seen.start = Some(start);
-    let batch = order::read(tenant, start, events).await?;
+    let batch = order::read_in(tenant, start, events).await?;
     let Some(last) = batch.last().map(|ordered| (ordered.position, ordered.id)) else {
         return Ok(Batch::Handled {
             events: 0,

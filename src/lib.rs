@@ -385,7 +385,7 @@ mod tenant;
 pub mod testing;
 
 pub use self::aggregate::{Aggregate, fold};
-pub use self::error::Error;
+pub use self::error::{Error, Work};
 pub use self::event::{Event, EventSet, projector};
 pub use self::projector::Recorded;
 pub use self::store::{Executed, Stream, stream};
