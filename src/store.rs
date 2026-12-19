@@ -1,5 +1,6 @@
 use std::fmt::Display;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use laravel::db::{self, DatabaseError, ErrorKind, col, values};
@@ -7,25 +8,25 @@ use laravel::db::{self, DatabaseError, ErrorKind, col, values};
 use crate::aggregate::{Aggregate, fold};
 use crate::error::Error;
 use crate::event::EventSet;
-use crate::tenant::{COLUMN, TABLE, Tenant};
+use crate::order::{self, still_open};
+use crate::tenant::{COLUMN, EVENTS, Tenant};
 
 const ATTEMPTS: u32 = 3;
 const LONGEST_ID: usize = 255;
 const LONGEST_NAME: usize = 128;
-const MARIADB_SNAPSHOT_CONFLICT: u16 = 1020;
 const PAUSE_MICROSECONDS: u64 = 4_000;
 
-/// Defines a migration's `migrate` function that creates Sourcery's `sourcery_events` table.
+/// Defines a migration's `migrate` function that creates Sourcery's four tables.
 ///
 /// Put the macro alone in a migration file of the application. The application's migrations then
-/// create the table on the database that they run on:
+/// create the tables on the database that they run on:
 ///
 /// ```no_run
-/// // database/migrations/2026_12_18_000000_create_sourcery_events_table.rs
-/// redhaven_sourcery::create_events_table!();
+/// // database/migrations/2026_12_19_000000_create_sourcery_tables.rs
+/// redhaven_sourcery::create_tables!();
 /// ```
 ///
-/// The table holds one row for each event, and Sourcery never changes or deletes a row:
+/// `sourcery_events` holds one row for each event, and Sourcery never changes or deletes a row:
 ///
 /// | Column | Holds |
 /// | --- | --- |
@@ -42,21 +43,51 @@ const PAUSE_MICROSECONDS: u64 = 4_000;
 /// version. So two tenants never conflict. On MySQL and MariaDB, the four text columns compare each
 /// character exactly, as on PostgreSQL and SQLite, so `order-7` and `Order-7` name two streams.
 ///
-/// Sourcery names the table and its column `tenant_id` to the tenancy package, through
-/// `redhaven-tenant`. So the tenancy package deletes the events of a tenant that it deletes. The
+/// The other three tables hold each tenant's order, as the [crate docs](crate#the-order) say.
+/// `sourcery_unpositioned` holds a row for each event that has no position yet:
+///
+/// | Column | Holds |
+/// | --- | --- |
+/// | `id` | The order of the appends: the database gives each row a higher `id` than each row before it |
+/// | `tenant_id` | The ID of the event's tenant |
+/// | `event_id` | The event's ID |
+///
+/// Its primary key is `id`, and a unique index on `tenant_id` and `id` finds a tenant's rows in
+/// order. `sourcery_positions` holds the position of each event that has one, and Sourcery never
+/// changes or deletes a row:
+///
+/// | Column | Holds |
+/// | --- | --- |
+/// | `tenant_id` | The ID of the event's tenant |
+/// | `position` | The event's position: its place in its tenant's order, from 1 |
+/// | `event_id` | The event's ID |
+///
+/// Its primary key is `tenant_id` and `position`, and a unique index on `tenant_id` and
+/// `event_id` gives each event one position. `sourcery_heads` holds the head of each tenant's
+/// order: its last position, in `position`. Its primary key is `tenant_id`.
+///
+/// Each `tenant_id` has 63 characters at most, is empty for no tenant, and compares each character
+/// exactly. Sourcery names each table and its column `tenant_id` to the tenancy package, through
+/// `redhaven-tenant`. So the tenancy package deletes the rows of a tenant that it deletes. The
 /// [crate docs](crate#tenants) say where the migration goes with a tenancy package.
 ///
-/// The table this macro creates never changes. A later release that changes the table adds a
-/// macro of its own, for a new migration file, and leaves this one as it is. So a migration that
-/// ran never changes what it means.
+/// The tables this macro creates never change. A later release that changes a table adds a macro
+/// of its own, for a new migration file, and leaves this one as it is. So a migration that ran
+/// never changes what it means.
 #[macro_export]
-macro_rules! create_events_table {
+macro_rules! create_tables {
     () => {
         pub async fn migrate(tx: &mut ::laravel::db::Transaction<'_>) -> ::laravel::Result<()> {
             let exact = match tx.driver() {
                 ::laravel::db::Driver::MySql => ::core::option::Option::Some("utf8mb4_0900_bin"),
                 ::laravel::db::Driver::MariaDb => ::core::option::Option::Some("utf8mb4_nopad_bin"),
                 _ => ::core::option::Option::None,
+            };
+            let tenant = |table: &mut ::laravel::db::schema::Blueprint| {
+                let column = table.string("tenant_id").length(63);
+                if let ::core::option::Option::Some(collation) = exact {
+                    column.collation(collation);
+                }
             };
             tx.schema()
                 .create("sourcery_events", |table| {
@@ -79,6 +110,36 @@ macro_rules! create_events_table {
                     table.timestamp("appended_at");
 
                     table.unique(["tenant_id", "aggregate", "stream_id", "version"]);
+                })
+                .await?;
+            tx.schema()
+                .create("sourcery_unpositioned", |table| {
+                    table.charset("utf8mb4");
+                    table.big_integer("id").auto_increment();
+                    tenant(table);
+                    table.uuid("event_id");
+
+                    table.unique(["tenant_id", "id"]);
+                })
+                .await?;
+            tx.schema()
+                .create("sourcery_positions", |table| {
+                    table.charset("utf8mb4");
+                    tenant(table);
+                    table.big_integer("position");
+                    table.uuid("event_id");
+
+                    table.primary(["tenant_id", "position"]);
+                    table.unique(["tenant_id", "event_id"]);
+                })
+                .await?;
+            tx.schema()
+                .create("sourcery_heads", |table| {
+                    table.charset("utf8mb4");
+                    tenant(table);
+                    table.big_integer("position");
+
+                    table.primary(["tenant_id"]);
                 })
                 .await
         }
@@ -209,7 +270,11 @@ impl<A: Aggregate> Stream<A> {
         let owned = !db::in_transaction()?;
         let mut attempt = 1;
         loop {
-            match db::transaction(async |_| self.decide(&command, &tenant).await).await {
+            let added = AtomicBool::new(false);
+            match db::transaction(async |_| self.decide(&command, &tenant, &added).await).await {
+                Err(error) if added.load(Ordering::Relaxed) && db::is_unique_violation(&error) => {
+                    return Err(error);
+                }
                 Err(error) if owned && attempt < ATTEMPTS && another_writer_won(&error) => {
                     if still_open(&error) {
                         laravel::task::sleep(pause(attempt, random())).await;
@@ -244,7 +309,7 @@ impl<A: Aggregate> Stream<A> {
     }
 
     async fn load(&self, tenant: &Tenant) -> laravel::Result<Loaded<A>> {
-        let rows: Vec<(i64, String, serde_json::Value)> = db::table(TABLE)
+        let rows: Vec<(i64, String, serde_json::Value)> = db::table(EVENTS)
             .select(["version", "event", "payload"])
             .filter(
                 col(COLUMN).eq(tenant.as_str())
@@ -257,7 +322,15 @@ impl<A: Aggregate> Stream<A> {
             .await?;
         let version = rows.last().map_or(0, |(version, ..)| *version);
         let mut events = Vec::with_capacity(rows.len());
-        for (_, event, payload) in rows {
+        for (expected, (version, event, payload)) in (1..).zip(rows) {
+            if version != expected {
+                return Err(Error::BrokenStream {
+                    aggregate: A::NAME,
+                    id: self.id.clone(),
+                    version: expected,
+                }
+                .into());
+            }
             let read = A::Event::from_stored(&event, payload);
             let Some(read) = read else {
                 return Err(Error::UnknownEvent {
@@ -283,6 +356,7 @@ impl<A: Aggregate> Stream<A> {
         &self,
         command: &impl Fn(&A) -> Result<Vec<A::Event>, E>,
         tenant: &Tenant,
+        added: &AtomicBool,
     ) -> laravel::Result<Executed>
     where
         E: Into<laravel::Error>,
@@ -294,14 +368,17 @@ impl<A: Aggregate> Stream<A> {
         }
         let appended_at = laravel::now().timestamp();
         let mut rows = Vec::with_capacity(events.len());
+        let mut ids = Vec::with_capacity(events.len());
         for (version, event) in (loaded.version + 1..).zip(&events) {
             let payload = event.payload().map_err(|source| Error::InvalidEvent {
                 aggregate: A::NAME,
                 event: event.name(),
                 source,
             })?;
+            let id = laravel::str::uuid7();
+            ids.push(id);
             rows.push(values! {
-                id: laravel::str::uuid7(),
+                id: id,
                 tenant_id: tenant.as_str(),
                 aggregate: A::NAME,
                 stream_id: self.id.as_str(),
@@ -311,7 +388,10 @@ impl<A: Aggregate> Stream<A> {
                 appended_at: appended_at,
             });
         }
-        db::table(TABLE).insert(rows).await?;
+        db::table(EVENTS).insert(rows).await?;
+        added.store(true, Ordering::Relaxed);
+        order::add(tenant, &ids).await?;
+        added.store(false, Ordering::Relaxed);
 
         Ok(Executed {})
     }
@@ -329,14 +409,6 @@ fn another_writer_won(error: &laravel::Error) -> bool {
 
 fn appended_first(error: &laravel::Error) -> bool {
     db::is_unique_violation(error) || still_open(error)
-}
-
-fn still_open(error: &laravel::Error) -> bool {
-    snapshot_conflict(server_error(error).and_then(|server| server.mysql_errno))
-}
-
-fn snapshot_conflict(number: Option<u16>) -> bool {
-    number == Some(MARIADB_SNAPSHOT_CONFLICT)
 }
 
 fn pause(attempt: u32, random: u16) -> Duration {
@@ -358,14 +430,6 @@ fn server_error(error: &laravel::Error) -> Option<&db::ServerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_the_snapshot_conflict_of_mariadb_means_the_other_writer_is_still_open() {
-        assert!(snapshot_conflict(Some(1020)));
-        for number in [None, Some(1062), Some(1213), Some(1205), Some(1021)] {
-            assert!(!snapshot_conflict(number), "{number:?}");
-        }
-    }
 
     #[test]
     fn each_pause_is_longer_than_the_last_with_a_random_part() {

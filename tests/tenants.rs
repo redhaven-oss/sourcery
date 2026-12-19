@@ -47,12 +47,8 @@ async fn refused<A: Aggregate<Event = OrderEvent>>(scope: Current) -> [laravel::
 }
 
 #[test]
-fn the_tenancy_package_finds_sourcery_events_and_its_tenant_column() {
-    let tables: Vec<_> = redhaven_tenant::tenant_tables()
-        .map(|table| (table.table(), table.column()))
-        .collect();
-
-    assert_eq!(tables, [("sourcery_events", "tenant_id")]);
+fn the_tenancy_package_finds_each_table_of_sourcery_and_its_tenant_column() {
+    assert_eq!(tenant_tables(), each_table_with_its_tenant());
     assert_eq!(
         redhaven_tenant::tenancy().map(Tenancy::name),
         Some("sourcery-tests")

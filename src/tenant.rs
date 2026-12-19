@@ -9,7 +9,10 @@ use redhaven_tenant::{Current, Id, TenantTable};
 use crate::aggregate::Aggregate;
 use crate::error::Error;
 
-pub(crate) const TABLE: &str = "sourcery_events";
+pub(crate) const EVENTS: &str = "sourcery_events";
+pub(crate) const UNPOSITIONED: &str = "sourcery_unpositioned";
+pub(crate) const POSITIONS: &str = "sourcery_positions";
+pub(crate) const HEADS: &str = "sourcery_heads";
 pub(crate) const COLUMN: &str = "tenant_id";
 const LONGEST_ID: usize = 63;
 
@@ -23,7 +26,10 @@ const _: () = assert!(align_of::<Config>() > ANSWER && OLD_TENANTRY.len() < ANSW
 static LAST_CHECKED: AtomicUsize = AtomicUsize::new(0);
 static LAST_CONFIG: Mutex<Option<Arc<Config>>> = Mutex::new(None);
 
-redhaven_tenant::tenant_table!(TenantTable::new(TABLE, COLUMN));
+redhaven_tenant::tenant_table!(TenantTable::new(EVENTS, COLUMN));
+redhaven_tenant::tenant_table!(TenantTable::new(UNPOSITIONED, COLUMN));
+redhaven_tenant::tenant_table!(TenantTable::new(POSITIONS, COLUMN));
+redhaven_tenant::tenant_table!(TenantTable::new(HEADS, COLUMN));
 
 pub(crate) struct Tenant(Option<Id>);
 

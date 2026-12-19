@@ -10,7 +10,7 @@
 //! commands.
 //!
 //! The database keeps each stream, in the table `sourcery_events`. A migration of the application
-//! creates the table with [`create_events_table!`], on the database that the migration runs on.
+//! creates Sourcery's tables with [`create_tables!`], on the database that the migration runs on.
 //! [`stream`] names a stream. Its [`state`](Stream::state) reads the events, and
 //! [`execute`](Stream::execute) runs a command and appends its events:
 //!
@@ -112,6 +112,45 @@
 //!     .then_error(OrderError::NotPlaced);
 //! ```
 //!
+//! # The order
+//!
+//! Each tenant's events also have one order, across its streams: each event gets a position, its
+//! place in the tenant's order, from 1, with no gap. Within a stream, the positions follow the
+//! versions. An application with no tenancy package has one order, of no tenant.
+//!
+//! An append gives its events no position. In its transaction, it adds a row for each event to
+//! `sourcery_unpositioned`, and the database gives each row a higher `id` than each row before
+//! it. A step that runs later gives the events their positions, in the order of those rows: so a
+//! transaction that commits late gets later positions, and no event is ever skipped. One step at
+//! a time runs for each tenant. Each round of a step locks the tenant's head, the row of
+//! `sourcery_heads`, and then the committed rows that it moves, by their keys. It skips a row that
+//! another transaction holds, and never waits for a lock: when another transaction holds what the
+//! round needs, the round changes nothing, and the step ends. So no append waits for a step, and a
+//! step waits for no append.
+//!
+//! A row whose event is gone gets no position: the step removes it. The delete of a tenant leaves
+//! such a row when an append to the tenant commits during the delete.
+//!
+//! Nothing runs the step yet. A later release runs it in the background, and reads each tenant's
+//! order for projectors. Until then, `sourcery_unpositioned` keeps a row for each event.
+//!
+//! Things to know:
+//!
+//! - The order holds on one primary database. On a cluster with many primaries, such as Galera,
+//!   the database gives the rows of `sourcery_unpositioned` their `id`s out of order, and the
+//!   positions of a stream can stop following its versions.
+//! - On PostgreSQL, the sequence of `sourcery_unpositioned` caches 1 key, as the migration makes
+//!   it. With a larger cache, each connection takes its keys from a block of its own, and a later
+//!   append can take a lower key.
+//! - On SQLite, one writer at a time writes the database's file. So an append waits for a step,
+//!   and a step for an append, as two appends wait for each other.
+//! - On MySQL and MariaDB, the first step of a tenant inserts the tenant's head. During the delete
+//!   of the tenant, that insert waits for the delete to end.
+//! - On MariaDB with `innodb_snapshot_isolation`, Tenantry 0.12.1 reads the tenant's row before
+//!   it deletes the tenant's rows, without a lock. So MariaDB fails its delete with error 1020 when
+//!   a step or an append changed one of those rows since. The delete changes nothing then, and
+//!   runs again.
+//!
 //! # Tenants
 //!
 //! A tenancy package runs each piece of work in a tenant, or in central, which is work for the
@@ -145,16 +184,17 @@
 //! - A tenant's ID has 1 to 63 characters. Any other ID is [`Error::InvalidTenant`].
 //!
 //! The column `tenant_id` holds the tenant's ID, and is empty for a stream of no tenant. Each read
-//! filters on it, and each append writes it. Sourcery names its table to the tenancy package, so
-//! the delete of a tenant deletes the tenant's events.
+//! filters on it, and each append writes it. Each tenant has an order of its own. Sourcery names
+//! each of its tables to the tenancy package, so the delete of a tenant deletes the tenant's events
+//! and its order.
 //!
-//! The migration of [`create_events_table!`] goes where the tenants' tables go:
+//! The migration of [`create_tables!`] goes where the tenants' tables go:
 //!
 //! - With one database for all tenants, in the application's migrations.
 //! - With a database for each tenant, in the tenant migrations, such as the folder
 //!   `database/migrations/tenant` of Tenantry's `tenant_migrations!`. Work in central uses the
 //!   application's database. So with a central aggregate, the application's migrations need the
-//!   table too.
+//!   tables too.
 //!
 //! Things to know:
 //!
@@ -162,8 +202,10 @@
 //!   isn't central doesn't read them. So move each stream to its tenant first, with one database
 //!   for all tenants as in
 //!   `UPDATE sourcery_events SET tenant_id = 'acme' WHERE tenant_id = '' AND aggregate = 'order' AND stream_id IN ('7', '8')`.
-//!   With a database for each tenant, copy the rows into the tenant's database, with its ID in
-//!   `tenant_id`.
+//!   Then move the rows of their events in `sourcery_unpositioned`, as in
+//!   `UPDATE sourcery_unpositioned SET tenant_id = 'acme' WHERE tenant_id = '' AND event_id IN (SELECT id FROM sourcery_events WHERE tenant_id = 'acme')`.
+//!   That holds while nothing runs the step. With a database for each tenant, copy the rows into
+//!   the tenant's database, with its ID in `tenant_id`.
 //! - `laravel::db::using_connection` to another database inside a tenant is your own choice.
 //!   Sourcery uses that connection, and writes the tenant's ID there too. The tenancy package
 //!   deletes a tenant's events on the application's connection, or with the tenant's database. So
@@ -199,6 +241,7 @@
 mod aggregate;
 mod error;
 mod event;
+mod order;
 mod store;
 mod tenant;
 pub mod testing;
@@ -211,5 +254,8 @@ pub use self::store::{Executed, Stream, stream};
 #[doc(hidden)]
 pub mod __private {
     pub use crate::event::same_name;
+    pub use crate::order::{
+        End, LIMITS, Limits, Ordered, Positioned, Round, position, read, round,
+    };
     pub use serde_json;
 }

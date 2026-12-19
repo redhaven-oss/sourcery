@@ -1,4 +1,4 @@
-//! The `sourcery_events` table: what `create_events_table!` creates, and what an append writes.
+//! The tables of `create_tables!`, and what an append writes.
 
 mod common;
 
@@ -136,5 +136,148 @@ async fn the_ids_and_names_of_streams_compare_each_character_exactly() -> larave
             "{id:?}"
         );
     }
+    Ok(())
+}
+
+/// The columns of `table`, each with its type, by name.
+async fn columns(table: &str) -> laravel::Result<Vec<(String, String)>> {
+    let mut columns: Vec<(String, String)> = db::default_connection()?
+        .schema()
+        .columns(table)
+        .await?
+        .into_iter()
+        .map(|column| (column.name, column.type_name))
+        .collect();
+    columns.sort();
+    Ok(columns)
+}
+
+/// The keys of `table`: the columns of each unique index, with whether it is the primary key.
+async fn keys(table: &str) -> laravel::Result<Vec<(bool, Vec<String>)>> {
+    let mut keys: Vec<(bool, Vec<String>)> = db::default_connection()?
+        .schema()
+        .indexes(table)
+        .await?
+        .into_iter()
+        .filter(|index| index.unique)
+        .map(|index| (index.primary, index.columns))
+        .collect();
+    keys.sort();
+    Ok(keys)
+}
+
+fn key(primary: bool, columns: &[&str]) -> (bool, Vec<String>) {
+    (
+        primary,
+        columns.iter().map(|&column| column.to_owned()).collect(),
+    )
+}
+
+#[laravel::test(app = common::create)]
+async fn the_tables_of_the_order_have_the_tenant_first_in_each_key_and_its_type_of_the_events()
+-> laravel::Result<()> {
+    let events = columns("sourcery_events").await?;
+    let tenant_type = events
+        .iter()
+        .find(|(name, _)| name == "tenant_id")
+        .map(|(_, type_name)| type_name.clone());
+
+    let unpositioned = columns("sourcery_unpositioned").await?;
+    let positions = columns("sourcery_positions").await?;
+    let heads = columns("sourcery_heads").await?;
+
+    let names = |columns: &[(String, String)]| -> Vec<String> {
+        columns.iter().map(|(name, _)| name.clone()).collect()
+    };
+    assert_eq!(names(&unpositioned), ["event_id", "id", "tenant_id"]);
+    assert_eq!(names(&positions), ["event_id", "position", "tenant_id"]);
+    assert_eq!(names(&heads), ["position", "tenant_id"]);
+    for columns in [&unpositioned, &positions, &heads] {
+        let tenant = columns.iter().find(|(name, _)| name == "tenant_id");
+        assert_eq!(tenant.map(|(_, type_name)| type_name.clone()), tenant_type);
+    }
+    let auto_increment: Vec<String> = db::default_connection()?
+        .schema()
+        .columns("sourcery_unpositioned")
+        .await?
+        .into_iter()
+        .filter(|column| column.auto_increment)
+        .map(|column| column.name)
+        .collect();
+    assert_eq!(auto_increment, ["id"]);
+    assert_eq!(
+        keys("sourcery_unpositioned").await?,
+        [key(false, &["tenant_id", "id"]), key(true, &["id"])]
+    );
+    assert_eq!(
+        keys("sourcery_positions").await?,
+        [
+            key(false, &["tenant_id", "event_id"]),
+            key(true, &["tenant_id", "position"])
+        ]
+    );
+    assert_eq!(keys("sourcery_heads").await?, [key(true, &["tenant_id"])]);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn on_postgresql_the_sequence_of_the_keys_without_a_position_caches_no_key()
+-> laravel::Result<()> {
+    let connection = db::default_connection()?;
+    if connection.driver() != Driver::Postgres {
+        return Ok(());
+    }
+    let sql = "SELECT CAST(cache_size AS BIGINT) FROM pg_sequences \
+               WHERE sequencename = 'sourcery_unpositioned_id_seq'";
+
+    let cache = connection.query(sql).scalar::<i64>().await?;
+
+    assert_eq!(
+        cache,
+        Some(1),
+        "\nThe sequence of `sourcery_unpositioned` caches keys for each session, so a later \
+         append can take a lower key, and the step gives positions in the order of the keys. Give \
+         the sequence a cache of 1, as PostgreSQL does unless the migration says otherwise.\n"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn an_append_writes_a_row_without_a_position_for_each_event_in_the_order_of_its_versions()
+-> laravel::Result<()> {
+    stream::<Order>("7").execute(|order| order.place(1)).await?;
+    stream::<Order>("8")
+        .execute(|_| {
+            Ok::<_, OrderError>((1..=3).map(|total| OrderPlaced { total }.into()).collect())
+        })
+        .await?;
+
+    let rows: Vec<(i64, String, String, i64)> = db::table("sourcery_unpositioned")
+        .join(
+            "sourcery_events",
+            col("sourcery_events.id").eq(col("sourcery_unpositioned.event_id")),
+        )
+        .select([
+            "sourcery_unpositioned.id",
+            "sourcery_unpositioned.tenant_id",
+            "sourcery_events.stream_id",
+            "sourcery_events.version",
+        ])
+        .order_by("sourcery_unpositioned.id")
+        .get()
+        .await?;
+
+    let streams: Vec<(&str, &str, i64)> = rows
+        .iter()
+        .map(|(_, tenant, stream, version)| (tenant.as_str(), stream.as_str(), *version))
+        .collect();
+    assert_eq!(
+        streams,
+        [("", "7", 1), ("", "8", 1), ("", "8", 2), ("", "8", 3)]
+    );
+    assert!(
+        rows.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "{rows:?}"
+    );
     Ok(())
 }

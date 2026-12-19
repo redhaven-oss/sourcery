@@ -143,6 +143,28 @@ pub fn placed<A>(total: u64) -> impl Fn(&A) -> Result<Vec<OrderEvent>, OrderErro
     move |_| Ok(vec![OrderPlaced { total }.into()])
 }
 
+/// Each table of `create_tables!`, by name.
+pub const TABLES: [&str; 4] = [
+    "sourcery_events",
+    "sourcery_heads",
+    "sourcery_positions",
+    "sourcery_unpositioned",
+];
+
+/// Each tenant table that the program submits, with its tenant column, by name.
+pub fn tenant_tables() -> Vec<(&'static str, &'static str)> {
+    let mut tables: Vec<_> = redhaven_tenant::tenant_tables()
+        .map(|table| (table.table(), table.column()))
+        .collect();
+    tables.sort_unstable();
+    tables
+}
+
+/// Each table of `create_tables!`, with its tenant column.
+pub fn each_table_with_its_tenant() -> Vec<(&'static str, &'static str)> {
+    TABLES.iter().map(|table| (*table, "tenant_id")).collect()
+}
+
 /// The tenant and the version of each event of the stream of `aggregate` with the ID `id`, in
 /// each tenant. They are in the order of the tenants, then of the versions. `""` is no tenant.
 pub async fn tenant_rows(aggregate: &str, id: &str) -> laravel::Result<Vec<(String, i64)>> {
