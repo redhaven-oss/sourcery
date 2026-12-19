@@ -1,0 +1,387 @@
+use std::fmt::Display;
+use std::marker::PhantomData;
+use std::time::Duration;
+
+use laravel::db::{self, DatabaseError, ErrorKind, col, values};
+
+use crate::aggregate::{Aggregate, fold};
+use crate::error::Error;
+use crate::event::EventSet;
+use crate::tenant::{COLUMN, TABLE, Tenant};
+
+const ATTEMPTS: u32 = 3;
+const LONGEST_ID: usize = 255;
+const LONGEST_NAME: usize = 128;
+const MARIADB_SNAPSHOT_CONFLICT: u16 = 1020;
+const PAUSE_MICROSECONDS: u64 = 4_000;
+
+/// Defines a migration's `migrate` function that creates Sourcery's `sourcery_events` table.
+///
+/// Put the macro alone in a migration file of the application. The application's migrations then
+/// create the table on the database that they run on:
+///
+/// ```no_run
+/// // database/migrations/2026_12_18_000000_create_sourcery_events_table.rs
+/// redhaven_sourcery::create_events_table!();
+/// ```
+///
+/// The table holds one row for each event, and Sourcery never changes or deletes a row:
+///
+/// | Column | Holds |
+/// | --- | --- |
+/// | `id` | The event's ID: a UUID of version 7, which sorts by the time it was made |
+/// | `tenant_id` | The ID of the stream's tenant, of 63 characters at most. It is empty for a stream of no tenant |
+/// | `aggregate` | The aggregate's stored name, of 128 characters at most |
+/// | `stream_id` | The stream's ID, of 255 characters at most |
+/// | `version` | The event's version: its place in its stream, from 1 |
+/// | `event` | The event's stored name, of 128 characters at most |
+/// | `payload` | The event's payload, as JSON |
+/// | `appended_at` | When the event was appended, from `laravel::now()` |
+///
+/// A unique index on `tenant_id`, `aggregate`, `stream_id`, and `version` stops two writers of one
+/// version. So two tenants never conflict. On MySQL and MariaDB, the four text columns compare each
+/// character exactly, as on PostgreSQL and SQLite, so `order-7` and `Order-7` name two streams.
+///
+/// Sourcery names the table and its column `tenant_id` to the tenancy package, through
+/// `redhaven-tenant`. So the tenancy package deletes the events of a tenant that it deletes. The
+/// [crate docs](crate#tenants) say where the migration goes with a tenancy package.
+///
+/// The table this macro creates never changes. A later release that changes the table adds a
+/// macro of its own, for a new migration file, and leaves this one as it is. So a migration that
+/// ran never changes what it means.
+#[macro_export]
+macro_rules! create_events_table {
+    () => {
+        pub async fn migrate(tx: &mut ::laravel::db::Transaction<'_>) -> ::laravel::Result<()> {
+            let exact = match tx.driver() {
+                ::laravel::db::Driver::MySql => ::core::option::Option::Some("utf8mb4_0900_bin"),
+                ::laravel::db::Driver::MariaDb => ::core::option::Option::Some("utf8mb4_nopad_bin"),
+                _ => ::core::option::Option::None,
+            };
+            tx.schema()
+                .create("sourcery_events", |table| {
+                    table.charset("utf8mb4");
+                    table.uuid("id").primary();
+                    let columns = [
+                        ("tenant_id", 63),
+                        ("aggregate", 128),
+                        ("stream_id", 255),
+                        ("event", 128),
+                    ];
+                    for (column, length) in columns {
+                        let column = table.string(column).length(length);
+                        if let ::core::option::Option::Some(collation) = exact {
+                            column.collation(collation);
+                        }
+                    }
+                    table.big_integer("version");
+                    table.jsonb("payload");
+                    table.timestamp("appended_at");
+
+                    table.unique(["tenant_id", "aggregate", "stream_id", "version"]);
+                })
+                .await
+        }
+    };
+}
+
+/// The stream of the aggregate `A` whose ID is `id`, as in `stream::<Order>(id)`.
+///
+/// The ID is the text of `id`'s `Display`, so a string, a `laravel::str::Uuid`, a
+/// `laravel::str::Ulid`, or an integer names a stream. It has 1 to 255 characters.
+///
+/// The stream holds no connection. Each read and each append runs on the default connection at
+/// the time of the call, so `laravel::db::using_connection` chooses the database.
+///
+/// The stream holds no tenant either. Each read and each append finds the stream's tenant at the
+/// time of the call, as the [crate docs](crate#tenants) say.
+///
+/// ```no_run
+/// # use redhaven_sourcery::{Aggregate, Event, EventSet};
+/// # use serde::{Deserialize, Serialize};
+/// # #[derive(Event, Serialize, Deserialize)]
+/// # #[event(name = "order.shipped")]
+/// # struct OrderShipped;
+/// # #[derive(EventSet)]
+/// # enum OrderEvent { Shipped(OrderShipped) }
+/// # #[derive(Default)]
+/// # struct Order { shipped: bool }
+/// # impl Aggregate for Order {
+/// #     const NAME: &'static str = "order";
+/// #     type Event = OrderEvent;
+/// #     fn apply(&mut self, _: &OrderEvent) { self.shipped = true; }
+/// # }
+/// # impl Order {
+/// #     fn ship(&self) -> laravel::Result<Vec<OrderEvent>> { Ok(vec![OrderShipped.into()]) }
+/// # }
+/// # async fn ship(id: laravel::str::Uuid) -> laravel::Result<()> {
+/// redhaven_sourcery::stream::<Order>(id).execute(|order| order.ship()).await?;
+///
+/// let order: Order = redhaven_sourcery::stream::<Order>(id).state().await?;
+/// assert!(order.shipped);
+/// # Ok(())
+/// # }
+/// ```
+pub fn stream<A: Aggregate>(id: impl Display) -> Stream<A> {
+    Stream {
+        id: id.to_string(),
+        aggregate: PhantomData,
+    }
+}
+
+/// The ordered events of one aggregate, from [`stream`].
+pub struct Stream<A> {
+    id: String,
+    aggregate: PhantomData<fn() -> A>,
+}
+
+/// What [`Stream::execute`] did. It holds nothing yet. A later release adds to it.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Executed {}
+
+struct Loaded<A> {
+    state: A,
+    version: i64,
+}
+
+impl<A: Aggregate> Stream<A> {
+    /// The state of the aggregate: its stream's events, folded with [`fold`]. A stream without
+    /// events gives the default state.
+    ///
+    /// It reads from the connection's writer, never from a read replica.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidName`], [`Error::InvalidId`], an error of the tenant, such as
+    /// [`Error::Outside`], [`Error::UnknownEvent`], [`Error::InvalidPayload`], or the database's
+    /// error.
+    pub async fn state(&self) -> laravel::Result<A> {
+        let tenant = self.check()?;
+        Ok(self.load(&tenant).await?.state)
+    }
+
+    /// Runs `command` on the state of the aggregate, and appends the events that it returns, at the
+    /// next versions of the stream. A command that returns no events appends nothing.
+    ///
+    /// The read, the command, and the append run in one transaction, and the read uses the
+    /// connection's writer. Two writers of one stream can't both append the same version: the
+    /// second gets a conflict. Each tenant has streams of its own, so two tenants never conflict.
+    ///
+    /// Outside a transaction, `execute` owns its transaction. On a conflict, it rolls back, reads
+    /// the stream again, and runs the command again, 3 times in all, and then returns
+    /// [`Error::Conflict`]. It does the same when the database cancels the transaction for a
+    /// deadlock or a serialization failure. So the command may run more than once: it decides from
+    /// the state alone, and writes nothing. After the commit, the command never runs again.
+    ///
+    /// A writer whose append meets another writer's open append of the same version waits for it,
+    /// and conflicts when it commits. On MariaDB with `innodb_snapshot_isolation`, which is on from
+    /// 11.6.2, the database doesn't wait, and the append conflicts at once. So `execute` waits a
+    /// short time before it tries again: 4 to 8 milliseconds, and then 8 to 16. It holds no
+    /// connection and no lock while it waits.
+    /// On SQLite, a transaction takes the database's file at its start, so writers wait for each
+    /// other and never conflict. A writer that waits longer than the connection's busy timeout
+    /// gets the database's busy error.
+    ///
+    /// Inside a transaction, `execute` joins it, runs the command once, and returns
+    /// [`Error::Conflict`] at once. Roll the transaction back, and run it again from its start. The
+    /// append runs in a savepoint, so the transaction is still usable when the error comes back. On
+    /// MariaDB with `innodb_snapshot_isolation`, MariaDB has rolled the whole transaction back
+    /// instead. A deadlock or a serialization failure comes back as the database's own error.
+    /// Events appended in a transaction that rolls back are gone, and no other connection sees
+    /// them before the commit.
+    ///
+    /// # Errors
+    ///
+    /// The command's own error, in a [`laravel::Error`] that keeps its type and its status. Else
+    /// [`Error::Conflict`], [`Error::InvalidName`], [`Error::InvalidId`], an error of the tenant,
+    /// such as [`Error::Outside`], [`Error::UnknownEvent`], [`Error::InvalidEvent`],
+    /// [`Error::InvalidPayload`], or the database's error.
+    pub async fn execute<E>(
+        &self,
+        command: impl Fn(&A) -> Result<Vec<A::Event>, E>,
+    ) -> laravel::Result<Executed>
+    where
+        E: Into<laravel::Error>,
+    {
+        let tenant = self.check()?;
+        let owned = !db::in_transaction()?;
+        let mut attempt = 1;
+        loop {
+            match db::transaction(async |_| self.decide(&command, &tenant).await).await {
+                Err(error) if owned && attempt < ATTEMPTS && another_writer_won(&error) => {
+                    if still_open(&error) {
+                        laravel::task::sleep(pause(attempt, random())).await;
+                    }
+                    attempt += 1;
+                }
+                Err(error) if (owned && another_writer_won(&error)) || appended_first(&error) => {
+                    return Err(Error::Conflict {
+                        aggregate: A::NAME,
+                        id: self.id.clone(),
+                    }
+                    .into());
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn check(&self) -> Result<Tenant, Error> {
+        let name = A::NAME.chars().count();
+        if !(1..=LONGEST_NAME).contains(&name) {
+            return Err(Error::InvalidName { name: A::NAME });
+        }
+        let length = self.id.chars().count();
+        if !(1..=LONGEST_ID).contains(&length) {
+            return Err(Error::InvalidId {
+                aggregate: A::NAME,
+                length,
+            });
+        }
+        Tenant::of::<A>()
+    }
+
+    async fn load(&self, tenant: &Tenant) -> laravel::Result<Loaded<A>> {
+        let rows: Vec<(i64, String, serde_json::Value)> = db::table(TABLE)
+            .select(["version", "event", "payload"])
+            .filter(
+                col(COLUMN).eq(tenant.as_str())
+                    & col("aggregate").eq(A::NAME)
+                    & col("stream_id").eq(self.id.as_str()),
+            )
+            .order_by("version")
+            .use_write_connection()
+            .get()
+            .await?;
+        let version = rows.last().map_or(0, |(version, ..)| *version);
+        let mut events = Vec::with_capacity(rows.len());
+        for (_, event, payload) in rows {
+            let read = A::Event::from_stored(&event, payload);
+            let Some(read) = read else {
+                return Err(Error::UnknownEvent {
+                    aggregate: A::NAME,
+                    event,
+                }
+                .into());
+            };
+            events.push(read.map_err(|source| Error::InvalidPayload {
+                aggregate: A::NAME,
+                event,
+                source,
+            })?);
+        }
+
+        Ok(Loaded {
+            state: fold(&events),
+            version,
+        })
+    }
+
+    async fn decide<E>(
+        &self,
+        command: &impl Fn(&A) -> Result<Vec<A::Event>, E>,
+        tenant: &Tenant,
+    ) -> laravel::Result<Executed>
+    where
+        E: Into<laravel::Error>,
+    {
+        let loaded = self.load(tenant).await?;
+        let events = command(&loaded.state).map_err(Into::into)?;
+        if events.is_empty() {
+            return Ok(Executed {});
+        }
+        let appended_at = laravel::now().timestamp();
+        let mut rows = Vec::with_capacity(events.len());
+        for (version, event) in (loaded.version + 1..).zip(&events) {
+            let payload = event.payload().map_err(|source| Error::InvalidEvent {
+                aggregate: A::NAME,
+                event: event.name(),
+                source,
+            })?;
+            rows.push(values! {
+                id: laravel::str::uuid7(),
+                tenant_id: tenant.as_str(),
+                aggregate: A::NAME,
+                stream_id: self.id.as_str(),
+                version: version,
+                event: event.name(),
+                payload: payload,
+                appended_at: appended_at,
+            });
+        }
+        db::table(TABLE).insert(rows).await?;
+
+        Ok(Executed {})
+    }
+}
+
+fn another_writer_won(error: &laravel::Error) -> bool {
+    appended_first(error)
+        || server_error(error).is_some_and(|server| {
+            matches!(
+                server.kind,
+                ErrorKind::Deadlock | ErrorKind::SerializationFailure
+            )
+        })
+}
+
+fn appended_first(error: &laravel::Error) -> bool {
+    db::is_unique_violation(error) || still_open(error)
+}
+
+fn still_open(error: &laravel::Error) -> bool {
+    snapshot_conflict(server_error(error).and_then(|server| server.mysql_errno))
+}
+
+fn snapshot_conflict(number: Option<u16>) -> bool {
+    number == Some(MARIADB_SNAPSHOT_CONFLICT)
+}
+
+fn pause(attempt: u32, random: u16) -> Duration {
+    let least = PAUSE_MICROSECONDS * u64::from(attempt);
+    Duration::from_micros(least) + Duration::from_micros(u64::from(random) % least)
+}
+
+fn random() -> u16 {
+    let [.., low, high] = laravel::str::uuid().into_bytes();
+    u16::from_le_bytes([low, high])
+}
+
+fn server_error(error: &laravel::Error) -> Option<&db::ServerError> {
+    error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_snapshot_conflict_of_mariadb_means_the_other_writer_is_still_open() {
+        assert!(snapshot_conflict(Some(1020)));
+        for number in [None, Some(1062), Some(1213), Some(1205), Some(1021)] {
+            assert!(!snapshot_conflict(number), "{number:?}");
+        }
+    }
+
+    #[test]
+    fn each_pause_is_longer_than_the_last_with_a_random_part() {
+        let us = Duration::from_micros;
+        assert_eq!(pause(1, 0), us(4_000));
+        assert_eq!(pause(2, 0), us(8_000));
+        assert_eq!(pause(1, 2_000), us(6_000));
+        assert_eq!(pause(2, 4_000), us(12_000));
+        assert_eq!(pause(1, 3_999), us(7_999));
+        assert_eq!(pause(2, 7_999), us(15_999));
+        assert_eq!(pause(1, u16::MAX), us(5_535));
+        assert_eq!(pause(2, u16::MAX), us(9_535));
+    }
+
+    #[test]
+    fn the_random_part_differs_from_one_pause_to_the_next() {
+        let randoms: std::collections::BTreeSet<u16> = (0..20).map(|_| random()).collect();
+        assert!(randoms.len() > 15, "{randoms:?}");
+    }
+}

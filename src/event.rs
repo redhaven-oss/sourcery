@@ -48,6 +48,22 @@ use serde::de::DeserializeOwned;
 /// }
 /// ```
 ///
+/// A stored name has 128 characters at most, so that a database column holds it. A longer name
+/// doesn't compile:
+///
+/// ```compile_fail
+/// use redhaven_sourcery::Event;
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Event, Serialize, Deserialize)]
+/// #[event(
+///     name = "order.placed.at.the.counter.of.the.shop.on.the.corner.of.the.street.by.the.river.in.the.old.town.on.a.monday.morning.in.the.rains"
+/// )]
+/// struct OrderPlaced {
+///     total: u64,
+/// }
+/// ```
+///
 /// One stored name names one type. So an event has no generic parameters, and a generic struct
 /// doesn't compile. Make a struct for each concrete event:
 ///
@@ -150,12 +166,69 @@ pub trait Event: Serialize + DeserializeOwned + Send + Sync + 'static {
     note = "derive `EventSet` on an enum with one variant for each event, as in \
             `enum OrderEvent {{ Placed(OrderPlaced) }}`"
 )]
-pub trait EventSet: Send + Sync + 'static {
+pub trait EventSet: Sized + Send + Sync + 'static {
     /// The stored names of the events of the set, in the order of the variants.
     const NAMES: &'static [&'static str];
 
     /// The stored name of the event that the value holds.
     fn name(&self) -> &'static str;
+
+    /// The payload of the event that the value holds: the event struct as JSON, by its
+    /// `Serialize`.
+    ///
+    /// ```
+    /// # use redhaven_sourcery::{Event, EventSet};
+    /// # use serde::{Deserialize, Serialize};
+    /// # #[derive(Event, Serialize, Deserialize)]
+    /// # #[event(name = "order.placed")]
+    /// # struct OrderPlaced {
+    /// #     total: u64,
+    /// # }
+    /// # #[derive(EventSet)]
+    /// # enum OrderEvent {
+    /// #     Placed(OrderPlaced),
+    /// # }
+    /// let event: OrderEvent = OrderPlaced { total: 2500 }.into();
+    /// assert_eq!(event.payload()?, serde_json::json!({ "total": 2500 }));
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// When the struct's `Serialize` fails, or writes what JSON can't hold, such as a map whose
+    /// keys aren't text.
+    fn payload(&self) -> Result<serde_json::Value, serde_json::Error>;
+
+    /// Builds the event with the stored name `name` from its payload, by its `Deserialize`.
+    /// `None` when no event of the set has the stored name.
+    ///
+    /// ```
+    /// # use redhaven_sourcery::{Event, EventSet};
+    /// # use serde::{Deserialize, Serialize};
+    /// # #[derive(Event, Serialize, Deserialize, Debug, PartialEq)]
+    /// # #[event(name = "order.placed")]
+    /// # struct OrderPlaced {
+    /// #     total: u64,
+    /// # }
+    /// # #[derive(EventSet, Debug, PartialEq)]
+    /// # enum OrderEvent {
+    /// #     Placed(OrderPlaced),
+    /// # }
+    /// let payload = serde_json::json!({ "total": 2500 });
+    ///
+    /// let event = OrderEvent::from_stored("order.placed", payload.clone());
+    /// assert_eq!(event.transpose()?, Some(OrderPlaced { total: 2500 }.into()));
+    /// assert!(OrderEvent::from_stored("order.refunded", payload).is_none());
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// `Some` of an error when the payload doesn't deserialize into the event's struct.
+    fn from_stored(
+        name: &str,
+        payload: serde_json::Value,
+    ) -> Option<Result<Self, serde_json::Error>>;
 }
 
 /// Whether two stored names are the same. It runs at compile time, in the check of `EventSet`.

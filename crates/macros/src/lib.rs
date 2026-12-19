@@ -34,11 +34,13 @@ use syn::{Data, DeriveInput, Fields, Ident, LitStr, Token, Type, Variant};
 const TAKES_NAME: &str = "`#[event]` takes the stored name of the event, as in \
                           `#[event(name = \"order.placed\")]`";
 
+const LONGEST_NAME: usize = 128;
+
 /// Implements `redhaven_sourcery::Event` for the struct of an event.
 ///
 /// The struct takes its stored name in `#[event(name = "order.placed")]`. The name is required,
-/// and it can't be empty. The stored name never comes from the name of the struct or from its
-/// path. One stored name names one type, so an event has no generic parameters.
+/// and it has 1 to 128 characters. The stored name never comes from the name of the struct or
+/// from its path. One stored name names one type, so an event has no generic parameters.
 #[proc_macro_derive(Event, attributes(event))]
 pub fn derive_event(input: TokenStream) -> TokenStream {
     expand(event_of(input.into()))
@@ -48,7 +50,8 @@ pub fn derive_event(input: TokenStream) -> TokenStream {
 /// variant, it implements `From<E>` for the enum, where `E` is the event struct of the variant.
 ///
 /// Each variant holds one event struct, as in `Placed(OrderPlaced)`. Two events of one set with
-/// the same stored name don't compile.
+/// the same stored name don't compile. The set writes the payload of each event as JSON, and
+/// reads it back by the event's stored name.
 #[proc_macro_derive(EventSet)]
 pub fn derive_event_set(input: TokenStream) -> TokenStream {
     expand(event_set_of(input.into()))
@@ -123,6 +126,15 @@ fn name_of(event: &DeriveInput) -> syn::Result<LitStr> {
         );
         return Err(syn::Error::new(name.span(), message));
     }
+    let length = name.value().chars().count();
+    if length > LONGEST_NAME {
+        let message = format!(
+            "the stored name of `{ident}` has {length} characters, and a stored name has \
+             {LONGEST_NAME} at most, so that a database column holds it. Give the event a shorter \
+             name, as in `#[event(name = \"order.placed\")]`"
+        );
+        return Err(syn::Error::new(name.span(), message));
+    }
 
     Ok(name)
 }
@@ -164,6 +176,22 @@ fn event_set_of(input: Tokens) -> syn::Result<Tokens> {
             }
         }
     });
+    let json = quote!(::redhaven_sourcery::__private::serde_json);
+    let payloads = events
+        .iter()
+        .map(|(variant, _)| quote!(Self::#variant(ref event) => #json::to_value(event),));
+    let readers = events.iter().map(|(variant, event)| {
+        quote! {
+            if name == <#event as ::redhaven_sourcery::Event>::NAME {
+                return ::core::option::Option::Some(#json::from_value(payload).map(Self::#variant));
+            }
+        }
+    });
+    let unknown = if events.is_empty() {
+        quote!(::core::mem::drop((name, payload));)
+    } else {
+        Tokens::new()
+    };
     let checks = distinct(ident, &events);
 
     Ok(quote! {
@@ -174,6 +202,21 @@ fn event_set_of(input: Tokens) -> syn::Result<Tokens> {
                 match *self {
                     #(#arms)*
                 }
+            }
+
+            fn payload(&self) -> ::core::result::Result<#json::Value, #json::Error> {
+                match *self {
+                    #(#payloads)*
+                }
+            }
+
+            fn from_stored(
+                name: &str,
+                payload: #json::Value,
+            ) -> ::core::option::Option<::core::result::Result<Self, #json::Error>> {
+                #(#readers)*
+                #unknown
+                ::core::option::Option::None
             }
         }
 
@@ -408,6 +451,36 @@ mod tests {
                         Self::Shipped(_) => <events::OrderShipped as ::redhaven_sourcery::Event>::NAME,
                     }
                 }
+
+                fn payload(&self) -> ::core::result::Result<
+                    ::redhaven_sourcery::__private::serde_json::Value,
+                    ::redhaven_sourcery::__private::serde_json::Error
+                > {
+                    match *self {
+                        Self::Placed(ref event) => ::redhaven_sourcery::__private::serde_json::to_value(event),
+                        Self::Shipped(ref event) => ::redhaven_sourcery::__private::serde_json::to_value(event),
+                    }
+                }
+
+                fn from_stored(
+                    name: &str,
+                    payload: ::redhaven_sourcery::__private::serde_json::Value,
+                ) -> ::core::option::Option<::core::result::Result<
+                    Self,
+                    ::redhaven_sourcery::__private::serde_json::Error
+                >> {
+                    if name == <OrderPlaced as ::redhaven_sourcery::Event>::NAME {
+                        return ::core::option::Option::Some(
+                            ::redhaven_sourcery::__private::serde_json::from_value(payload).map(Self::Placed)
+                        );
+                    }
+                    if name == <events::OrderShipped as ::redhaven_sourcery::Event>::NAME {
+                        return ::core::option::Option::Some(
+                            ::redhaven_sourcery::__private::serde_json::from_value(payload).map(Self::Shipped)
+                        );
+                    }
+                    ::core::option::Option::None
+                }
             }
 
             impl ::core::convert::From<OrderPlaced> for OrderEvent {
@@ -461,6 +534,50 @@ mod tests {
         )));
         assert!(!empty.contains("assert"));
         assert!(empty.contains("match * self { }"));
+        assert!(!set.contains("drop"));
+    }
+
+    #[test]
+    fn an_empty_event_set_reads_no_event() {
+        let empty = text(event_set_of(quote!(
+            enum NoEvent {}
+        )));
+
+        let reader = quote! {
+            fn from_stored(
+                name: &str,
+                payload: ::redhaven_sourcery::__private::serde_json::Value,
+            ) -> ::core::option::Option<::core::result::Result<
+                Self,
+                ::redhaven_sourcery::__private::serde_json::Error
+            >> {
+                ::core::mem::drop((name, payload));
+                ::core::option::Option::None
+            }
+        };
+        assert!(empty.contains(&reader.to_string()), "{empty}");
+    }
+
+    #[test]
+    fn a_stored_name_has_128_characters_at_most() {
+        let longest = "é".repeat(128);
+        let event = text(event_of(quote!(
+            #[event(name = #longest)]
+            struct OrderPlaced;
+        )));
+        assert!(event.contains(&longest));
+
+        let longer = "é".repeat(129);
+        let error = error(event_of(quote!(
+            #[event(name = #longer)]
+            struct OrderPlaced;
+        )));
+        assert_eq!(
+            error,
+            "the stored name of `OrderPlaced` has 129 characters, and a stored name has 128 at \
+             most, so that a database column holds it. Give the event a shorter name, as in \
+             `#[event(name = \"order.placed\")]`",
+        );
     }
 
     #[test]

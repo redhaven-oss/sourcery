@@ -1,6 +1,8 @@
 name: Mutants
 
-# Every mutant of the crate. A pull request tests only the mutants in its own lines, in tests.yml.
+# Every mutant of the crate, on each database. A pull request tests only the mutants in its own
+# lines, in tests.yml. Each shard tests an eighth of the mutants, to stay inside the time limit of
+# a job.
 on:
   schedule:
     # Mondays at 5:00 AM EST, which is 6:00 AM EDT.
@@ -11,9 +13,42 @@ jobs:
   mutants:
     runs-on: ubuntu-latest
     timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     env:
       # Git's empty tree. The diff from it holds each line of the crate.
       MUTANTS_BASE: 4b825dc642cb6eb9a060e54bf8d69288fbee4904
+      SHARD: ${{ matrix.shard }}/8
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: secret
+          POSTGRES_DB: sourcery
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: secret
+          MYSQL_DATABASE: sourcery
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -uroot -psecret"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      mariadb:
+        image: mariadb:11.7
+        env:
+          MARIADB_ROOT_PASSWORD: secret
+          MARIADB_DATABASE: sourcery
+        ports: ["3307:3306"]
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -21,9 +56,22 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants,cargo-nextest
-      - run: scripts/mutants-in-diff
+      - name: Mutants on SQLite
+        run: scripts/mutants-in-diff --shard "$SHARD"
+      - name: Mutants on PostgreSQL
+        run: scripts/mutants-in-diff --shard "$SHARD"
+        env:
+          SOURCERY_TEST_DATABASE: postgres://postgres:secret@127.0.0.1:5432/sourcery
+      - name: Mutants on MySQL
+        run: scripts/mutants-in-diff --shard "$SHARD"
+        env:
+          SOURCERY_TEST_DATABASE: mysql://root:secret@127.0.0.1:3306/sourcery
+      - name: Mutants on MariaDB
+        run: scripts/mutants-in-diff --last --shard "$SHARD"
+        env:
+          SOURCERY_TEST_DATABASE: mariadb://root:secret@127.0.0.1:3307/sourcery
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: mutants
+          name: mutants-${{ matrix.shard }}
           path: ${{ runner.temp }}/mutants/mutants.out

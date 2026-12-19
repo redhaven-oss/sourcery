@@ -6,11 +6,33 @@ Each rule of this crate is a check, and each failure names its fix. [`AGENTS.md`
 
 - Rust 1.99 or later. `rust-version` in `Cargo.toml` names it.
 - `cargo install cargo-nextest cargo-mutants cargo-semver-checks`. `scripts/mutants-in-diff` needs the first two, and `scripts/semver` needs the third.
+- Docker, to run the tests on a database server.
 
 ## Before you push
 
-1. Run `scripts/check`. It runs what CI runs.
-2. Run `scripts/mutants-in-diff`. A missed mutant is a changed line that no test checks. Add a test that fails for it.
+1. Run `scripts/check`. It runs what CI runs on SQLite.
+2. If your change reaches a database, run the tests on each server too. Start them as CI does:
+
+   ```sh
+   docker run -d --rm --name sourcery-pg -e POSTGRES_PASSWORD=secret -e POSTGRES_DB=sourcery -p 5432:5432 postgres:17
+   docker run -d --rm --name sourcery-mysql -e MYSQL_ROOT_PASSWORD=secret -e MYSQL_DATABASE=sourcery -p 3306:3306 mysql:8.4
+   docker run -d --rm --name sourcery-mariadb -e MARIADB_ROOT_PASSWORD=secret -e MARIADB_DATABASE=sourcery -p 3307:3306 mariadb:11.7
+   ```
+
+   Then `SOURCERY_TEST_DATABASE` names the server for `cargo test`:
+
+   ```sh
+   SOURCERY_TEST_DATABASE=postgres://postgres:secret@127.0.0.1:5432/sourcery cargo test
+   SOURCERY_TEST_DATABASE=mysql://root:secret@127.0.0.1:3306/sourcery cargo test
+   SOURCERY_TEST_DATABASE=mariadb://root:secret@127.0.0.1:3307/sourcery cargo test
+   ```
+
+   The account must be able to create databases: each test borrows a copy of `sourcery`, and each test of `tests/production.rs` and of `with-tenantry/` makes databases of its own. Without `SOURCERY_TEST_DATABASE`, the tests run on SQLite, in memory, and those tests run on SQLite files.
+
+   MariaDB runs as production has it, with `innodb_snapshot_isolation` on, its default from 11.6.2. CI also runs `cargo test --test production --test tenants` and `cargo test -p redhaven-sourcery-with-tenantry` after `SET GLOBAL innodb_snapshot_isolation = OFF`, because writers wait for each other without it.
+
+   `with-tenantry/` holds the tests of Sourcery with Tenantry, its tenancy package. Tenantry's own tests need snapshot isolation off, for the framework's `refresh_database`. These tests need no `refresh_database`: each one runs an application in the `production` environment, on databases of its own. So they run with the setting on, and off.
+3. Run `scripts/mutants-in-diff --last`. A missed mutant is a changed line that no test checks. Add a test that fails for it. If a line runs only on a server, run the script on that server first, with `SOURCERY_TEST_DATABASE` set.
 
 ## When a check fails
 
@@ -24,12 +46,16 @@ Branch from `main`, and open the pull request against `main`. Merge a pull reque
 
 - One person other than its author approves it.
 - The owner in [`.github/CODEOWNERS`](.github/CODEOWNERS) approves it, if it changes a file that holds rules. The `rules` job of CI warns on each such file.
-- Each CI job passes: `tests`, `semver`, `rules`, and `mutants`.
+- Each CI job passes: `tests`, `semver`, `rules`, and `mutants (0)` to `mutants (3)`. CI runs the tests on SQLite, PostgreSQL, MySQL, and MariaDB.
 - Each review conversation is resolved.
 
 GitHub enforces none of these while the repository is private on the free plan, which has no rulesets and no code owners. People keep them.
 
 A break of the public API needs a new minor version in `Cargo.toml`. The `semver` job fails until it has one.
+
+## The canary
+
+`.github/workflows/canary.yml` runs `scripts/canary` each Monday. It runs the tests on SQLite with the `0.x` branch of the framework, which becomes its next release. A failure is a break that the next framework release brings. It stops no pull request. Run `scripts/canary` to see the break.
 
 ## Agents
 

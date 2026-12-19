@@ -1,7 +1,8 @@
 # Each crate of `crates/` is a member, and a default member, so that `cargo test` runs its tests.
+# So is `with-tenantry`, which holds the tests of Sourcery with Tenantry, and is never published.
 [workspace]
-members = ["crates/macros"]
-default-members = [".", "crates/macros"]
+members = ["crates/macros", "with-tenantry"]
+default-members = [".", "crates/macros", "with-tenantry"]
 
 [workspace.package]
 version = "0.1.0"
@@ -43,20 +44,52 @@ exclude = [
   "CLAUDE.md",
   "CONTRIBUTING.md",
   "clippy.toml",
+  "with-tenantry/",
 ]
 
 [dependencies]
+laravel-rust = { version = "0.4", default-features = false, features = ["database"] }
 redhaven-sourcery-macros = { version = "0.1.0", path = "crates/macros" }
+# Which tenant the running work is for, from the application's tenancy package, if it has one.
+redhaven-tenant = "1"
 serde = "1"
+# The payload of an event: the JSON that `EventSet` writes and reads.
+serde_json = "1"
+thiserror = "2"
+
+# An application's own `laravel-rust` selects the database driver. The framework doesn't compile
+# without one, so a build of this crate alone selects one here.
+[features]
+database-mysql = ["laravel-rust/database-mysql"]
+database-postgres = ["laravel-rust/database-postgres"]
+database-sqlite = ["laravel-rust/database-sqlite"]
+
+[package.metadata.docs.rs]
+features = ["database-sqlite"]
 
 [dev-dependencies]
+laravel-rust = { version = "0.4", default-features = false, features = [
+    "database-mysql",
+    "database-postgres",
+    "database-sqlite",
+] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 # The tests and the examples derive the events' `Serialize` and `Deserialize`, as an application
 # does.
 serde = { version = "1", features = ["derive"] }
 syn = { version = "2", features = ["full", "visit"] }
+# `tests/production.rs` starts writers at the same moment, and orders the steps of two writers, with
+# Tokio's barrier, notifications, and `select!`. The framework already runs on Tokio.
+tokio = { version = "1", features = ["macros", "sync"] }
 
 # Each target: the library and the tests. The rules for the library alone are at the top of
 # `src/lib.rs`. `clippy.toml` holds what a test may do, and the banned functions and types.
 [lints]
 workspace = true
+
+# TEMPORARY, until `redhaven-tenant` 1.0.0 and `redhaven-tenantry` 0.12.1 are on crates.io. Remove
+# this table, and nothing else, before a release: `cargo publish` refuses a dependency that
+# crates.io doesn't have. The paths are the repositories beside this one.
+[patch.crates-io]
+redhaven-tenant = { path = "../tenant" }
+redhaven-tenantry = { path = "../tenantry" }
