@@ -1302,38 +1302,90 @@ async fn a_run_that_fails_at_any_statement_of_sourcery_changes_nothing_it_did_no
     .await;
 }
 
+/// How the move of a checkpoint fails in `a_failure_of_no_event_...`: not at all, once, or each
+/// time.
+#[derive(Clone, Copy, PartialEq)]
+enum Moves {
+    Pass,
+    FailOnce,
+    Fail,
+}
+
 #[laravel::test]
-async fn a_run_that_looks_for_its_failing_event_one_at_a_time_stops_at_its_limits() {
+async fn a_failure_of_no_event_is_found_one_event_at_a_time_up_to_the_limits_and_counts_once() {
     deployed("projector_one_at_a_time", async || {
-        append::<Order>("one_at_a_time", "1", 4, false).await?;
-        drain("one_at_a_time").await?;
-        let fails = Arc::new(Mutex::new(true));
+        let tenant = "one_at_a_time";
+        append::<Order>(tenant, "1", 6, false).await?;
+        drain(tenant).await?;
+        let moves = Arc::new(Mutex::new(Moves::FailOnce));
         db::manager().before_executing({
-            let fails = Arc::clone(&fails);
+            let moves = Arc::clone(&moves);
             move |query| {
                 let sql = query.sql.to_ascii_lowercase().replace(['`', '"'], "");
-                if !sql.starts_with("update sourcery_checkpoints")
-                    || !std::mem::take(&mut *fails.lock().unwrap())
+                let mut moves = moves.lock().unwrap();
+                if !sql.starts_with("update sourcery_checkpoints set position")
+                    || *moves == Moves::Pass
                 {
                     return Ok(());
+                }
+                if *moves == Moves::FailOnce {
+                    *moves = Moves::Pass;
                 }
                 Err(laravel::Error::msg(
                     "the test fails the move of the checkpoint",
                 ))
             }
         });
+        let begun = Arc::new(Mutex::new(0_usize));
+        db::manager().before_starting_transaction({
+            let begun = Arc::clone(&begun);
+            move |_, _| {
+                *begun.lock().unwrap() += 1;
+                Ok(())
+            }
+        });
 
         assert_eq!(
-            run("sales", "one_at_a_time", limits(2, 1)).await?,
+            run("sales", tenant, limits(2, 1)).await?,
             ran(2, Ended::Limits),
-            "the failure belonged to no event, and the rounds of one event stop at the limit"
+            "the failure belonged to no event, and the rounds of one event stop at the limits"
         );
-        assert!(!*fails.lock().unwrap());
+        assert!(*moves.lock().unwrap() == Moves::Pass);
+        assert_eq!(checkpoint_of(tenant, "sales").await?, Checkpoint::at(2));
+        assert_eq!(positions(tenant, "sales").await?, from_1(2));
+
+        fail(tenant, "sales", 3, 1);
+        *begun.lock().unwrap() = 0;
         assert_eq!(
-            checkpoint_of("one_at_a_time", "sales").await?,
-            Checkpoint::at(2)
+            run("sales", tenant, limits(2, 1)).await?,
+            ran(0, Ended::Waits)
         );
-        assert_eq!(positions("one_at_a_time", "sales").await?, from_1(2));
+        assert_eq!(
+            *begun.lock().unwrap(),
+            2,
+            "a failure at the first event of the round: the round, then the failure"
+        );
+        assert_eq!(checkpoint_of(tenant, "sales").await?.attempts, 1);
+        time_passes(tenant, "sales").await?;
+
+        *moves.lock().unwrap() = Moves::Fail;
+        assert_eq!(
+            run("sales", tenant, limits(2, 1)).await?,
+            ran(0, Ended::Waits),
+            "the round of the first event alone fails too, so the failure is that event's"
+        );
+        let failed = checkpoint_of(tenant, "sales").await?;
+        assert_eq!((failed.position, failed.attempts), (2, 2));
+        let last_error = failed.last_error.unwrap_or_default();
+        assert!(
+            last_error.contains("the test fails the move"),
+            "{last_error}"
+        );
+
+        *moves.lock().unwrap() = Moves::Pass;
+        time_passes(tenant, "sales").await?;
+        assert_eq!(run("sales", tenant, LIMITS).await?, ran(4, Ended::Done));
+        assert_eq!(positions(tenant, "sales").await?, from_1(6));
         Ok(())
     })
     .await;
