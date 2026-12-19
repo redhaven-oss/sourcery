@@ -144,8 +144,8 @@
 //! A row whose event is gone gets no position: the step removes it. The delete of a tenant leaves
 //! such a row when an append to the tenant commits during the delete.
 //!
-//! Nothing runs the step yet. A later release runs it in the background, and reads each tenant's
-//! order for projectors. Until then, `sourcery_unpositioned` keeps a row for each event.
+//! Nothing runs the step yet. A later release runs it in the background, with each projector.
+//! Until then, `sourcery_unpositioned` keeps a row for each event.
 //!
 //! Things to know:
 //!
@@ -164,6 +164,111 @@
 //!   it deletes the tenant's rows, without a lock. So MariaDB fails its delete with error 1020 when
 //!   a step or an append changed one of those rows since. The delete changes nothing then, and
 //!   runs again.
+//!
+//! # Projectors
+//!
+//! A projector keeps tables of the application up to date with each tenant's order, such as a
+//! table of the sales of each day. Its handler is an `async fn` with [`projector`], and gets each
+//! event of its tenant once, in the order of the positions:
+//!
+//! ```no_run
+//! # use redhaven_sourcery::Event;
+//! # use serde::{Deserialize, Serialize};
+//! # #[derive(Event, Serialize, Deserialize)]
+//! # #[event(name = "order.placed")]
+//! # struct OrderPlaced { total: u64 }
+//! # #[derive(Event, Serialize, Deserialize)]
+//! # #[event(name = "order.refunded")]
+//! # struct OrderRefunded { total: u64 }
+//! use laravel::db::{self, col, values};
+//! use redhaven_sourcery::{EventSet, Recorded, projector};
+//!
+//! #[derive(EventSet)]
+//! enum Sales {
+//!     Placed(OrderPlaced),
+//!     Refunded(OrderRefunded),
+//! }
+//!
+//! #[projector(name = "sales")]
+//! async fn sales(event: Sales, recorded: &Recorded) -> laravel::Result<()> {
+//!     let day = recorded.appended_at.strftime("%F").to_string();
+//!     let (orders, total) = match event {
+//!         Sales::Placed(placed) => (1, i64::try_from(placed.total)?),
+//!         Sales::Refunded(refunded) => (0, -i64::try_from(refunded.total)?),
+//!     };
+//!     let sales = || {
+//!         db::table("daily_sales")
+//!             .filter(col("tenant_id").eq(recorded.tenant.as_str()) & col("day").eq(day.as_str()))
+//!     };
+//!     if !sales().exists().await? {
+//!         db::table("daily_sales")
+//!             .insert(values! {
+//!                 tenant_id: recorded.tenant.as_str(),
+//!                 day: day.as_str(),
+//!                 orders: 0_i64,
+//!                 total: 0_i64,
+//!             })
+//!             .await?;
+//!     }
+//!     sales().increment("orders", orders).await?;
+//!     sales().increment("total", total).await?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! That is the whole projector. `#[projector]` adds it to the program, so it needs nothing else:
+//!
+//! - The stored name, in `#[projector(name = "...")]`, has 1 to 128 characters. It names the
+//!   projector's checkpoints. A projector with a new name starts again from the first event.
+//! - The handler takes an [`EventSet`] of the events that it handles, of any aggregates, and a
+//!   [`Recorded`]: the tenant, the aggregate, the stream, the version, the position, and the time
+//!   of the event. An event of another stored name passes it, and its payload is never
+//!   deserialized. A payload that doesn't deserialize into its struct is a failure of the handler.
+//! - The handler writes through `laravel::db`, on the default connection. Its writes commit with
+//!   the checkpoint, or not at all.
+//! - A projector has no effect outside the database: no mail, no queued job, no request to
+//!   another service, no other connection, no task, and no [`execute`](Stream::execute). A
+//!   later release adds reactors for those.
+//! - The projector is in the program when its crate is. Two projectors of one stored name stop
+//!   each run with [`Error::SameProjectorName`], before any SQL.
+//! - An event that a projector adds to its event set later never reaches it for the positions
+//!   that its checkpoints passed. A later release replays a projector from the first event.
+//!
+//! Nothing runs projectors yet. A later release runs each of them for each tenant, in the
+//! background.
+//!
+//! `sourcery_checkpoints` holds the checkpoint of each projector in each tenant: the last position
+//! that it passed, from 0. A run of a projector for a tenant creates the checkpoint when there is
+//! none, then runs rounds. Each round is a transaction of its own. Its first statement locks the
+//! checkpoint. It skips the lock that another transaction holds: then the run ends at once. Then
+//! the round reads the next events of the order, runs the handler on each, moves the checkpoint
+//! to the last, and commits. A round locks no row of the order. So no append and no step waits
+//! for a run, and a run waits for none of them.
+//!
+//! When the handler fails at an event:
+//!
+//! - The events before it commit with their checkpoint. The writes of the failing event don't.
+//! - The checkpoint keeps the number of attempts, the error, and the time of the next attempt.
+//!   The first wait is 1 second, and each wait is twice the one before, up to 5 minutes.
+//! - After 10 attempts, about 8 minutes after the first, the projector stops for the tenant.
+//!   Sourcery reports [`Error::ProjectorStopped`] through `laravel::report`, once. The other
+//!   projectors, and the other tenants, run on. The projector stays stopped until it is restarted.
+//! - A gap in the order stops the projector at once.
+//! - A deadlock, a serialization failure, and MariaDB's error 1020 count no attempt. The run ends
+//!   as busy, and the next one tries again. So does a lost connection, as an error. A lock wait
+//!   timeout in the handler is a failure, and counts.
+//!
+//! The time of the next attempt is the database's clock, which the round reads in its first
+//! statement. So no two machines compare their clocks. A jump of the database's clock makes one
+//! wait shorter or longer, and nothing else.
+//!
+//! On MariaDB with `innodb_snapshot_isolation`, the round's first read gives it a snapshot. A
+//! handler that writes a row that another transaction changed since gets error 1020. The run ends
+//! as busy, and the next one runs the round again.
+//!
+//! A checkpoint keeps the ID of the event at its position. When the order no longer holds that
+//! event there, as for a new tenant with the ID of a deleted one, the projector starts again from
+//! the first event of the tenant.
 //!
 //! # Tenants
 //!
@@ -238,6 +343,18 @@
 //!   of the events. For a tenant with few events, only a new stream of a tenant whose ID sorts
 //!   next to the deleted one can wait. On PostgreSQL, no append of another tenant waits. On
 //!   SQLite, each writer waits for it.
+//! - Run a projector in its tenant, as with Tenantry's `run`. Then its handler writes on the
+//!   tenant's connection, and the tenancy package checks each query of a tenant table.
+//! - Tenantry 0.12.1 deletes the rows of the application's tables first, then Sourcery's. A round
+//!   whose handler writes a table that the delete already passed waits for the delete, and the
+//!   delete waits for the round's checkpoint. On MySQL and MariaDB, the database ends the round
+//!   in a deadlock: the run ends as busy, and the delete goes on. That held in each test, as the
+//!   database ends the transaction that changed fewer rows. On PostgreSQL, nothing waits: the
+//!   round commits, and the rows that it wrote outlive the delete, as the rows of each writer in
+//!   the tenant during its delete do. Tenantry 0.12.1 runs jobs in a tenant that is down.
+//! - On MySQL and MariaDB, the first run of a projector in a tenant inserts its checkpoint. During
+//!   the delete of the tenant, that insert waits for the delete to end. At REPEATABLE READ, it
+//!   waits during the delete of a tenant beside it too.
 
 #![warn(
     missing_docs,
@@ -259,13 +376,15 @@ mod aggregate;
 mod error;
 mod event;
 mod order;
+mod projector;
 mod store;
 mod tenant;
 pub mod testing;
 
 pub use self::aggregate::{Aggregate, fold};
 pub use self::error::Error;
-pub use self::event::{Event, EventSet};
+pub use self::event::{Event, EventSet, projector};
+pub use self::projector::Recorded;
 pub use self::store::{Executed, Stream, stream};
 
 #[doc(hidden)]
@@ -273,6 +392,10 @@ pub mod __private {
     pub use crate::event::same_name;
     pub use crate::order::{
         End, LIMITS, Limits, Ordered, Positioned, Round, position, read, round,
+    };
+    pub use crate::projector::{
+        Ended, Handle, Handled, Handling, Projector, Ran, handled, inventory, projectors, restart,
+        run,
     };
     pub use serde_json;
 }

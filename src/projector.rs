@@ -1,0 +1,586 @@
+pub use inventory;
+
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Instant;
+
+use laravel::db::{self, DatabaseError, Driver, ErrorKind, Raw, col, values};
+use laravel::str::Uuid;
+use laravel::time::Timestamp;
+
+use crate::error::Error;
+use crate::order::{self, Limits, Ordered};
+use crate::tenant::{CHECKPOINTS, COLUMN};
+
+const MOST_ATTEMPTS: u32 = 10;
+const FIRST_WAIT_MILLISECONDS: i64 = 1_000;
+const LONGEST_WAIT_MILLISECONDS: i64 = 300_000;
+const LONGEST_ERROR: usize = 1_000;
+const MARIADB_SNAPSHOT_CONFLICT: u16 = 1020;
+
+/// Where and when an event was recorded: what a read table needs beside the event itself. A
+/// projector's handler gets it with each event.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Recorded {
+    /// The ID of the event's tenant. It is empty for an event of no tenant.
+    pub tenant: String,
+    /// The stored name of the event's aggregate.
+    pub aggregate: String,
+    /// The ID of the event's stream.
+    pub stream_id: String,
+    /// The event's version: its place in its stream, from 1.
+    pub version: i64,
+    /// The event's position: its place in its tenant's order, from 1.
+    pub position: i64,
+    /// When the event was appended, from `laravel::now()`.
+    pub appended_at: Timestamp,
+}
+
+/// The handler of a projector at work on one event.
+pub type Handling<'a> = Pin<Box<dyn Future<Output = laravel::Result<()>> + Send + 'a>>;
+
+/// What the handler of a projector does with an event: `None` for an event that the projector
+/// doesn't name, and `Some` of an error for a payload that doesn't deserialize.
+pub type Handled<'a> = Option<Result<Handling<'a>, serde_json::Error>>;
+
+/// The handler of a projector, as `#[projector]` writes it: the stored name of an event, its
+/// payload, and where it was recorded.
+pub type Handle = for<'a> fn(&str, serde_json::Value, &'a Recorded) -> Handled<'a>;
+
+/// A projector of the program, as `#[projector]` submits it at link time.
+#[derive(Debug)]
+pub struct Projector {
+    name: &'static str,
+    handle: Handle,
+    at: &'static str,
+}
+
+impl Projector {
+    /// The projector with the stored name `name`, which handles its events with `handle`. `at` is
+    /// where its `#[projector]` is, as `src/sales.rs:12`.
+    #[must_use]
+    pub const fn new(name: &'static str, handle: Handle, at: &'static str) -> Self {
+        Self { name, handle, at }
+    }
+}
+
+inventory::collect!(Projector);
+
+/// Starts the handler `handler` on the event that `read` holds, as `#[projector]` writes it.
+pub fn handled<'a, E, F>(
+    read: Option<Result<E, serde_json::Error>>,
+    handler: impl FnOnce(E) -> F,
+) -> Handled<'a>
+where
+    F: Future<Output = laravel::Result<()>> + Send + 'a,
+{
+    Some(read?.map(|event| -> Handling<'a> { Box::pin(handler(event)) }))
+}
+
+/// Each projector of the program, in the order of their stored names.
+///
+/// # Errors
+///
+/// [`Error::SameProjectorName`] when two projectors have one stored name.
+pub fn projectors() -> Result<Vec<&'static Projector>, Error> {
+    let mut all: Vec<&'static Projector> = inventory::iter::<Projector>.into_iter().collect();
+    all.sort_unstable_by_key(|projector| (projector.name, projector.at));
+    for pair in all.windows(2) {
+        if let [first, second] = pair
+            && first.name == second.name
+        {
+            return Err(Error::SameProjectorName {
+                name: first.name,
+                first: first.at,
+                second: second.at,
+            });
+        }
+    }
+    Ok(all)
+}
+
+fn find(name: &str) -> Result<&'static Projector, Error> {
+    projectors()?
+        .into_iter()
+        .find(|projector| projector.name == name)
+        .ok_or_else(|| Error::UnknownProjector {
+            name: name.to_owned(),
+        })
+}
+
+/// What one call of [`run`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ran {
+    /// How many events the checkpoint passed: each that the handler handled, and each that the
+    /// projector doesn't name.
+    pub events: u64,
+    /// Why the run ended.
+    pub end: Ended,
+}
+
+/// Why a call of [`run`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// No event followed the checkpoint when the last round read.
+    Done,
+    /// The run stopped at its limits after a full round, so events can still follow.
+    Limits,
+    /// Another transaction held the checkpoint: another run, a restart, or the delete of the
+    /// tenant.
+    Held,
+    /// The database ended the round in a deadlock, with a serialization failure, or with MariaDB's
+    /// error 1020. The round changed nothing.
+    Busy,
+    /// The handler failed at the event after the checkpoint, and its next attempt is later.
+    Waits,
+    /// The projector is stopped for the tenant, until it is restarted.
+    Stopped,
+}
+
+enum Round {
+    Moved { events: u64, full: bool },
+    Ended { events: u64, end: Ended },
+}
+
+enum Batch {
+    Handled { events: u64, position: i64 },
+    Restarted,
+    Ended(Ended),
+}
+
+#[derive(Default)]
+struct Seen {
+    start: Option<i64>,
+    failed: Option<u64>,
+}
+
+type CheckpointRow = (i64, Option<Uuid>, i32, Option<i64>, bool, i64);
+
+struct Checkpoint {
+    position: i64,
+    event: Option<Uuid>,
+    attempts: u32,
+    next_attempt_at: Option<i64>,
+    stopped: bool,
+    clock: i64,
+}
+
+/// Runs the projector with the stored name `projector` on the order of the tenant `tenant`, from
+/// its checkpoint. `tenant` is the ID as `sourcery_events` holds it: empty for the events of no
+/// tenant.
+///
+/// It runs on the default connection, which holds the tenant's tables. It creates the checkpoint
+/// when the tenant has none, at position 0. It runs rounds, each in a transaction of its own,
+/// while each round fills `limits.events`, up to the limits. A round locks the checkpoint, reads
+/// the events after it, runs the handler on each in order, and moves the checkpoint to the last.
+/// A round whose checkpoint another transaction holds changes nothing, and the call ends, and
+/// says so.
+///
+/// When the handler fails at an event, the events before it commit with their checkpoint, and the
+/// failure goes to the checkpoint in a transaction of its own. The next attempt waits 1 second,
+/// then 2, 4, and so on, up to 5 minutes. After 10 attempts, the projector stops for the tenant,
+/// and `laravel::report` gets [`Error::ProjectorStopped`], once.
+///
+/// # Errors
+///
+/// [`Error::ProjectorInTransaction`] inside a transaction, [`Error::UnknownProjector`],
+/// [`Error::SameProjectorName`], or the database's error, as when the insert of the checkpoint
+/// waits past the lock wait timeout. Each round that fails changes nothing.
+pub async fn run(projector: &str, tenant: &str, limits: Limits) -> laravel::Result<Ran> {
+    if db::in_transaction()? {
+        return Err(Error::ProjectorInTransaction.into());
+    }
+    let projector = find(projector)?;
+    let started = Instant::now();
+    let mut ran = Ran {
+        events: 0,
+        end: Ended::Done,
+    };
+    if !exists(tenant, projector.name).await? {
+        create(tenant, projector.name).await?;
+    }
+    for _ in 0..limits.rounds() {
+        match round(projector, tenant, limits.events()).await? {
+            Round::Moved { events, full } => {
+                ran.events += events;
+                if !full {
+                    return Ok(ran);
+                }
+            }
+            Round::Ended { events, end } => {
+                ran.events += events;
+                ran.end = end;
+                return Ok(ran);
+            }
+        }
+        if started.elapsed() >= limits.time() {
+            break;
+        }
+    }
+    ran.end = Ended::Limits;
+    Ok(ran)
+}
+
+/// Clears the failure and the stop of the projector with the stored name `projector` for the
+/// tenant `tenant`, so that its next run tries the event after its checkpoint again. A tenant
+/// without a checkpoint keeps none.
+///
+/// # Errors
+///
+/// [`Error::ProjectorInTransaction`] inside a transaction, [`Error::UnknownProjector`],
+/// [`Error::SameProjectorName`], or the database's error.
+pub async fn restart(projector: &str, tenant: &str) -> laravel::Result<()> {
+    if db::in_transaction()? {
+        return Err(Error::ProjectorInTransaction.into());
+    }
+    let projector = find(projector)?;
+    if exists(tenant, projector.name).await? {
+        db::table(CHECKPOINTS)
+            .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name))
+            .update(values! {
+                attempts: 0_i32,
+                last_error: None::<String>,
+                next_attempt_at: None::<i64>,
+                stopped: false,
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+async fn round(projector: &'static Projector, tenant: &str, events: u64) -> laravel::Result<Round> {
+    let mut limit = events;
+    let mut expected = None;
+    let mut failure = None;
+    loop {
+        let mut seen = Seen::default();
+        let done = db::transaction(async |_| {
+            round_of(projector, tenant, limit, expected, &mut seen).await
+        })
+        .await;
+        let error = match unless_busy(done, Batch::Ended(Ended::Busy)) {
+            Ok(Batch::Handled {
+                events: handled,
+                position,
+            }) => {
+                let Some(failure) = failure else {
+                    return Ok(Round::Moved {
+                        events: handled,
+                        full: handled == events,
+                    });
+                };
+                let end = record(projector, tenant, position, failure, false).await?;
+                return Ok(Round::Ended {
+                    events: handled,
+                    end,
+                });
+            }
+            Ok(Batch::Restarted) => {
+                limit = events;
+                expected = None;
+                failure = None;
+                continue;
+            }
+            Ok(Batch::Ended(end)) => return Ok(Round::Ended { events: 0, end }),
+            Err(error) => error,
+        };
+        let Some(start) = seen.start.filter(|_| counts(&error)) else {
+            return Err(error);
+        };
+        let gap = matches!(error.downcast_ref::<Error>(), Some(Error::Gap { .. }));
+        match seen.failed {
+            None if gap => {
+                let end = record(projector, tenant, start, error.to_string(), true).await?;
+                return Ok(Round::Ended { events: 0, end });
+            }
+            Some(0) => {
+                let end = record(projector, tenant, start, error.to_string(), false).await?;
+                return Ok(Round::Ended { events: 0, end });
+            }
+            Some(before) => {
+                limit = before;
+                expected = Some(start);
+                failure = Some(error.to_string());
+            }
+            None => return Err(error),
+        }
+    }
+}
+
+async fn round_of(
+    projector: &Projector,
+    tenant: &str,
+    events: u64,
+    expected: Option<i64>,
+    seen: &mut Seen,
+) -> laravel::Result<Batch> {
+    let Some(checkpoint) = lock(tenant, projector.name).await? else {
+        return Ok(Batch::Ended(Ended::Held));
+    };
+    let start = checkpoint.position;
+    if start > 0 && order::event_at(tenant, start).await? != checkpoint.event {
+        db::table(CHECKPOINTS)
+            .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name))
+            .update(values! {
+                position: 0_i64,
+                event_id: None::<Uuid>,
+                attempts: 0_i32,
+                last_error: None::<String>,
+                next_attempt_at: None::<i64>,
+                stopped: false,
+            })
+            .await?;
+        return Ok(Batch::Restarted);
+    }
+    if checkpoint.stopped {
+        return Ok(Batch::Ended(Ended::Stopped));
+    }
+    if checkpoint
+        .next_attempt_at
+        .is_some_and(|at| at > checkpoint.clock)
+    {
+        return Ok(Batch::Ended(Ended::Waits));
+    }
+    if expected.is_some_and(|expected| expected != start) {
+        return Ok(Batch::Ended(Ended::Held));
+    }
+    seen.start = Some(start);
+    let batch = order::read(tenant, start, events).await?;
+    let Some(last) = batch.last().map(|ordered| (ordered.position, ordered.id)) else {
+        return Ok(Batch::Handled {
+            events: 0,
+            position: start,
+        });
+    };
+    let mut handled = 0;
+    for ordered in batch {
+        if let Err(error) = handle(projector, tenant, ordered).await {
+            seen.failed = Some(handled);
+            return Err(error);
+        }
+        handled += 1;
+    }
+    move_to(tenant, projector.name, last.0, last.1).await?;
+    Ok(Batch::Handled {
+        events: handled,
+        position: last.0,
+    })
+}
+
+async fn move_to(tenant: &str, projector: &str, position: i64, event: Uuid) -> laravel::Result<()> {
+    db::table(CHECKPOINTS)
+        .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector))
+        .update(values! {
+            position: position,
+            event_id: event,
+            attempts: 0_i32,
+            last_error: None::<String>,
+            next_attempt_at: None::<i64>,
+        })
+        .await?;
+    Ok(())
+}
+
+async fn handle(projector: &Projector, tenant: &str, ordered: Ordered) -> laravel::Result<()> {
+    let recorded = Recorded {
+        tenant: tenant.to_owned(),
+        aggregate: ordered.aggregate,
+        stream_id: ordered.stream_id,
+        version: ordered.version,
+        position: ordered.position,
+        appended_at: ordered.appended_at,
+    };
+    match (projector.handle)(&ordered.event, ordered.payload, &recorded) {
+        None => Ok(()),
+        Some(Ok(handling)) => handling.await,
+        Some(Err(source)) => Err(Error::ProjectorPayload {
+            projector: projector.name,
+            event: ordered.event,
+            position: ordered.position,
+            source,
+        }
+        .into()),
+    }
+}
+
+async fn record(
+    projector: &Projector,
+    tenant: &str,
+    after: i64,
+    failure: String,
+    stop: bool,
+) -> laravel::Result<Ended> {
+    let done = db::transaction(async |_| {
+        let Some(checkpoint) = lock(tenant, projector.name).await? else {
+            return Ok((Ended::Held, None));
+        };
+        if checkpoint.stopped {
+            return Ok((Ended::Stopped, None));
+        }
+        if checkpoint.position != after {
+            return Ok((Ended::Held, None));
+        }
+        let attempts = checkpoint.attempts + 1;
+        let stopped = stop || attempts >= MOST_ATTEMPTS;
+        let error: String = failure.chars().take(LONGEST_ERROR).collect();
+        db::table(CHECKPOINTS)
+            .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name))
+            .update(values! {
+                attempts: i32::try_from(attempts)?,
+                last_error: error.as_str(),
+                next_attempt_at: checkpoint.clock + wait(attempts),
+                stopped: stopped,
+            })
+            .await?;
+        if !stopped {
+            return Ok((Ended::Waits, None));
+        }
+        let report = Error::ProjectorStopped {
+            projector: projector.name,
+            tenant: tenant.to_owned(),
+            position: after,
+            attempts,
+            error,
+        };
+        Ok((Ended::Stopped, Some(report)))
+    })
+    .await;
+    let (end, report) = unless_busy(done, (Ended::Busy, None))?;
+    if let Some(report) = report {
+        laravel::report(report);
+    }
+    Ok(end)
+}
+
+fn unless_busy<T>(done: laravel::Result<T>, busy: T) -> laravel::Result<T> {
+    match done {
+        Err(error) if ended_the_transaction(&error) => Ok(busy),
+        done => done,
+    }
+}
+
+async fn lock(tenant: &str, projector: &str) -> laravel::Result<Option<Checkpoint>> {
+    let clock = clock(db::default_connection()?.driver());
+    let row: Option<CheckpointRow> = db::table(CHECKPOINTS)
+        .select((
+            "position",
+            "event_id",
+            "attempts",
+            "next_attempt_at",
+            "stopped",
+            clock.alias("clock"),
+        ))
+        .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector))
+        .skip_locked()
+        .first()
+        .await?;
+    let Some((position, event, attempts, next_attempt_at, stopped, clock)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(Checkpoint {
+        position,
+        event,
+        attempts: u32::try_from(attempts)?,
+        next_attempt_at,
+        stopped,
+        clock,
+    }))
+}
+
+fn clock(driver: Driver) -> Raw {
+    match driver {
+        Driver::Postgres => {
+            db::raw!("CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)")
+        }
+        Driver::MySql | Driver::MariaDb => db::raw!(
+            "CAST(TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', UTC_TIMESTAMP(6)) DIV 1000 AS SIGNED)"
+        ),
+        Driver::Sqlite => db::raw!("CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"),
+    }
+}
+
+async fn exists(tenant: &str, projector: &str) -> laravel::Result<bool> {
+    db::table(CHECKPOINTS)
+        .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector))
+        .use_write_connection()
+        .exists()
+        .await
+}
+
+async fn create(tenant: &str, projector: &str) -> laravel::Result<()> {
+    let checkpoint = values! {
+        tenant_id: tenant,
+        projector: projector,
+        position: 0_i64,
+        attempts: 0_i32,
+        stopped: false,
+    };
+    match db::table(CHECKPOINTS).insert(checkpoint).await {
+        Err(error) if !db::is_unique_violation(&error) => Err(error),
+        _ => Ok(()),
+    }
+}
+
+fn wait(attempts: u32) -> i64 {
+    let doublings = attempts.saturating_sub(1).min(31);
+    FIRST_WAIT_MILLISECONDS
+        .saturating_mul(1_i64 << doublings)
+        .min(LONGEST_WAIT_MILLISECONDS)
+}
+
+fn counts(error: &laravel::Error) -> bool {
+    error.downcast_ref::<DatabaseError>().is_none_or(|error| {
+        error
+            .as_server_error()
+            .is_some_and(|server| !server.is_lost_connection())
+    })
+}
+
+fn ended_the_transaction(error: &laravel::Error) -> bool {
+    error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error)
+        .is_some_and(|server| ends_the_transaction(server.kind, server.mysql_errno))
+}
+
+fn ends_the_transaction(kind: ErrorKind, number: Option<u16>) -> bool {
+    matches!(kind, ErrorKind::Deadlock | ErrorKind::SerializationFailure)
+        || number == Some(MARIADB_SNAPSHOT_CONFLICT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_wait_is_twice_the_last_from_a_second_up_to_five_minutes() {
+        let waits: Vec<i64> = (1..=11).map(wait).collect();
+        assert_eq!(
+            waits,
+            [
+                1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000, 300_000,
+                300_000
+            ]
+        );
+        assert_eq!(wait(0), 1_000);
+        assert_eq!(wait(u32::MAX), 300_000);
+    }
+
+    #[test]
+    fn a_deadlock_a_serialization_failure_and_the_snapshot_conflict_end_the_transaction() {
+        assert!(ends_the_transaction(ErrorKind::Deadlock, Some(1213)));
+        assert!(ends_the_transaction(ErrorKind::Deadlock, None));
+        assert!(ends_the_transaction(ErrorKind::SerializationFailure, None));
+        assert!(ends_the_transaction(ErrorKind::Other, Some(1020)));
+        for (kind, number) in [
+            (ErrorKind::Other, Some(1205)),
+            (ErrorKind::Other, None),
+            (ErrorKind::UniqueViolation, Some(1062)),
+            (ErrorKind::Busy, None),
+            (ErrorKind::Other, Some(1021)),
+        ] {
+            assert!(!ends_the_transaction(kind, number), "{kind:?} {number:?}");
+        }
+    }
+}

@@ -13,6 +13,7 @@ pub(crate) const EVENTS: &str = "sourcery_events";
 pub(crate) const UNPOSITIONED: &str = "sourcery_unpositioned";
 pub(crate) const POSITIONS: &str = "sourcery_positions";
 pub(crate) const HEADS: &str = "sourcery_heads";
+pub(crate) const CHECKPOINTS: &str = "sourcery_checkpoints";
 pub(crate) const COLUMN: &str = "tenant_id";
 const LONGEST_ID: usize = 63;
 
@@ -30,6 +31,7 @@ redhaven_tenant::tenant_table!(TenantTable::new(EVENTS, COLUMN));
 redhaven_tenant::tenant_table!(TenantTable::new(UNPOSITIONED, COLUMN));
 redhaven_tenant::tenant_table!(TenantTable::new(POSITIONS, COLUMN));
 redhaven_tenant::tenant_table!(TenantTable::new(HEADS, COLUMN));
+redhaven_tenant::tenant_table!(TenantTable::new(CHECKPOINTS, COLUMN));
 
 pub(crate) struct Tenant(Option<Id>);
 

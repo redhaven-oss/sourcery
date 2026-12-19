@@ -201,6 +201,77 @@ pub enum Error {
         /// The position without an event.
         position: i64,
     },
+    /// Two projectors of the program have one stored name, so they would share one checkpoint for
+    /// each tenant.
+    #[error(
+        "two projectors have the stored name `{name}`, at {first} and at {second}; give each its \
+         own name in `#[projector(name = \"...\")]`"
+    )]
+    SameProjectorName {
+        /// The stored name.
+        name: &'static str,
+        /// Where the first projector is, as `src/sales.rs:12`.
+        first: &'static str,
+        /// Where the second projector is.
+        second: &'static str,
+    },
+    /// No projector of the program has the stored name. The crate of a projector is in the program
+    /// only when the program uses it.
+    #[error(
+        "no projector of the program has the stored name `{name}`; add `#[projector(name = \
+         \"{name}\")]` to an `async fn` of a crate that the program uses"
+    )]
+    UnknownProjector {
+        /// The stored name.
+        name: String,
+    },
+    /// A run of a projector, or its restart, ran inside a transaction.
+    ///
+    /// Each round of a run is a transaction of its own. Its lock of the checkpoint is the first
+    /// statement of each, so that its read of the order sees each round before it.
+    #[error(
+        "a projector ran inside a transaction; run it outside each transaction, so that each of \
+         its rounds is a transaction of its own"
+    )]
+    ProjectorInTransaction,
+    /// A projector names an event, and the payload of an event of that stored name doesn't
+    /// deserialize into its struct. It is a failure of the projector at the event.
+    #[error(
+        "the projector `{projector}` reads the event `{event}` at position {position}, and its \
+         payload doesn't deserialize into its struct: {source}; give the struct a `Deserialize` \
+         that reads each payload it stored"
+    )]
+    ProjectorPayload {
+        /// The stored name of the projector.
+        projector: &'static str,
+        /// The stored name of the event.
+        event: String,
+        /// The position of the event.
+        position: i64,
+        /// The error of the deserialization.
+        source: serde_json::Error,
+    },
+    /// A projector stopped for a tenant. Sourcery reports it once, through `laravel::report`.
+    ///
+    /// It stops after its handler fails at one event 10 times, or when the tenant's order has a
+    /// gap. It stays stopped until it is restarted.
+    #[error(
+        "the projector `{projector}` stopped for the tenant `{tenant}` at the event after position \
+         {position}, after {attempts} attempts: {error}; fix the handler or the event, then \
+         restart the projector for the tenant"
+    )]
+    ProjectorStopped {
+        /// The stored name of the projector.
+        projector: &'static str,
+        /// The tenant's ID. It is empty for the events of no tenant.
+        tenant: String,
+        /// The projector's checkpoint: the last position that it handled.
+        position: i64,
+        /// How many times it tried the event after the checkpoint.
+        attempts: u32,
+        /// The error of its last attempt.
+        error: String,
+    },
     /// A stored payload doesn't deserialize into the struct of its event.
     #[error(
         "a stream of `{aggregate}` holds an event `{event}` whose payload doesn't deserialize into \

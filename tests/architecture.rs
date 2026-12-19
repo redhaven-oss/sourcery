@@ -9,19 +9,20 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 7] = [
+const LAYERS: [&str; 8] = [
     "event",
     "aggregate",
     "error",
     "tenant",
     "order",
+    "projector",
     "store",
     "testing",
 ];
 
 /// The framework's surfaces and the crates of `crates/`, with the only modules that use each one,
 /// and what the others do instead.
-const SURFACES: [(&str, &[&str], &str); 6] = [
+const SURFACES: [(&str, &[&str], &str); 7] = [
     (
         "redhaven_sourcery_macros",
         &["event"],
@@ -30,10 +31,17 @@ const SURFACES: [(&str, &[&str], &str); 6] = [
     ),
     (
         "laravel::db",
-        &["order", "store"],
-        "Only `src/store.rs`, with the streams, and `src/order.rs`, with the order of each \
-         tenant's events, reach the database. Add what you need to one of them, and give the \
-         other modules plain values, such as an aggregate's state.",
+        &["order", "projector", "store"],
+        "Only `src/store.rs`, with the streams, `src/order.rs`, with the order of each tenant's \
+         events, and `src/projector.rs`, with the checkpoints, reach the database. Add what you \
+         need to one of them, and give the other modules plain values, such as an aggregate's \
+         state.",
+    ),
+    (
+        "inventory",
+        &["projector"],
+        "Only `src/projector.rs` collects items at link time: the projectors that `#[projector]` \
+         submits. Read the projectors from there, and give the other modules plain values.",
     ),
     (
         "redhaven_tenant",

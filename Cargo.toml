@@ -53,6 +53,8 @@ exclude = [
 
 [dependencies]
 laravel-rust = { version = "0.4", default-features = false, features = ["database"] }
+# Each `#[projector]` of the program, collected at link time, as `redhaven-tenant` collects tables.
+inventory = "0.3"
 redhaven-sourcery-macros = { version = "0.1.0", path = "crates/macros" }
 # Which tenant the running work is for, from the application's tenancy package, if it has one.
 redhaven-tenant = "1"

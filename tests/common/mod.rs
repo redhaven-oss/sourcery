@@ -144,7 +144,8 @@ pub fn placed<A>(total: u64) -> impl Fn(&A) -> Result<Vec<OrderEvent>, OrderErro
 }
 
 /// Each table of `create_tables!`, by name.
-pub const TABLES: [&str; 4] = [
+pub const TABLES: [&str; 5] = [
+    "sourcery_checkpoints",
     "sourcery_events",
     "sourcery_heads",
     "sourcery_positions",

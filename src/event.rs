@@ -1,4 +1,4 @@
-pub use redhaven_sourcery_macros::{Event, EventSet};
+pub use redhaven_sourcery_macros::{Event, EventSet, projector};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 

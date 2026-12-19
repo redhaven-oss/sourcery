@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use laravel::db::{self, Driver, col};
+use laravel::db::{self, Driver, col, values};
 use laravel::str::Uuid;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
@@ -217,6 +217,56 @@ async fn the_tables_of_the_order_have_the_tenant_first_in_each_key_and_its_type_
         ]
     );
     assert_eq!(keys("sourcery_heads").await?, [key(true, &["tenant_id"])]);
+
+    let checkpoints = columns("sourcery_checkpoints").await?;
+    assert_eq!(
+        names(&checkpoints),
+        [
+            "attempts",
+            "event_id",
+            "last_error",
+            "next_attempt_at",
+            "position",
+            "projector",
+            "stopped",
+            "tenant_id"
+        ]
+    );
+    let tenant = checkpoints.iter().find(|(name, _)| name == "tenant_id");
+    assert_eq!(tenant.map(|(_, type_name)| type_name.clone()), tenant_type);
+    assert_eq!(
+        keys("sourcery_checkpoints").await?,
+        [key(true, &["tenant_id", "projector"])]
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn the_tenants_and_the_names_of_checkpoints_compare_each_character_exactly()
+-> laravel::Result<()> {
+    let keys = [
+        ("acme", "sales"),
+        ("acme", "Sales"),
+        ("acme", "sales "),
+        ("acme", "sälés"),
+        ("Acme", "sales"),
+        ("acme ", "sales"),
+    ];
+
+    for (tenant, projector) in keys {
+        db::table("sourcery_checkpoints")
+            .insert(values! {
+                tenant_id: tenant,
+                projector: projector,
+                position: 0_i64,
+                attempts: 0_i32,
+                stopped: false,
+            })
+            .await?;
+    }
+
+    let count = db::table("sourcery_checkpoints").count().await?;
+    assert_eq!(count, 6);
     Ok(())
 }
 

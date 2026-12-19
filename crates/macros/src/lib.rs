@@ -1,11 +1,11 @@
 //! Internal to `redhaven-sourcery`, and not for direct use. An application adds `redhaven-sourcery`,
 //! and it brings this crate with it.
 //!
-//! The derives of `redhaven-sourcery`: `Event` for an event, and `EventSet` for the events of an
-//! aggregate.
+//! The macros of `redhaven-sourcery`: the derives `Event` for an event and `EventSet` for the
+//! events of an aggregate, and the attribute `projector` for the handler of a projector.
 //!
 //! The crate reads and writes Rust syntax, and knows nothing of events or of the framework. So the
-//! compiler keeps the rest of `redhaven-sourcery` out of it. The code that the derives write names
+//! compiler keeps the rest of `redhaven-sourcery` out of it. The code that the macros write names
 //! `redhaven_sourcery`, and compiles in the application.
 
 #![warn(
@@ -27,9 +27,9 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as Tokens;
 use quote::{quote, quote_spanned};
-use syn::parse::ParseStream;
+use syn::parse::{ParseStream, Parser};
 use syn::spanned::Spanned;
-use syn::{Data, DeriveInput, Fields, Ident, LitStr, Token, Type, Variant};
+use syn::{Data, DeriveInput, Fields, FnArg, Ident, ItemFn, LitStr, Token, Type, Variant};
 
 const TAKES_NAME: &str = "`#[event]` takes the stored name of the event, as in \
                           `#[event(name = \"order.placed\")]`";
@@ -55,6 +55,16 @@ pub fn derive_event(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(EventSet)]
 pub fn derive_event_set(input: TokenStream) -> TokenStream {
     expand(event_set_of(input.into()))
+}
+
+/// Makes an `async fn` the handler of a projector, and adds the projector to the program.
+///
+/// The projector takes its stored name in `#[projector(name = "sales")]`. The name is required,
+/// and it has 1 to 128 characters. The function takes an event set of the events that the
+/// projector handles, then a `&redhaven_sourcery::Recorded`, and returns `laravel::Result<()>`.
+#[proc_macro_attribute]
+pub fn projector(attribute: TokenStream, item: TokenStream) -> TokenStream {
+    expand(projector_of(attribute.into(), item.into()))
 }
 
 fn expand(expanded: syn::Result<Tokens>) -> TokenStream {
@@ -272,11 +282,111 @@ fn shown(ty: &Type) -> String {
     quote!(#ty).to_string().replace(' ', "")
 }
 
+const SHAPE: &str = "async fn sales(event: Sales, recorded: &Recorded) -> laravel::Result<()>";
+
+fn projector_of(attribute: Tokens, item: Tokens) -> syn::Result<Tokens> {
+    let handler: ItemFn = syn::parse2(item).map_err(|error| {
+        let message = format!(
+            "a projector is an `async fn`, as in `{SHAPE}`. Put `#[projector]` on its handler"
+        );
+        syn::Error::new(error.span(), message)
+    })?;
+    let ident = &handler.sig.ident;
+    let name = projector_name(attribute, ident)?;
+    if handler.sig.asyncness.is_none() {
+        let message = format!("the projector `{ident}` isn't async. Write it as `{SHAPE}`");
+        return Err(syn::Error::new(handler.sig.fn_token.span(), message));
+    }
+    if !handler.sig.generics.params.is_empty() {
+        let message = format!(
+            "the projector `{ident}` has generic parameters, and a projector has none. Name its \
+             event set, as in `{SHAPE}`"
+        );
+        return Err(syn::Error::new(handler.sig.generics.span(), message));
+    }
+    let (Some(FnArg::Typed(event)), 2) = (handler.sig.inputs.first(), handler.sig.inputs.len())
+    else {
+        let message = format!(
+            "the projector `{ident}` takes the event set of the events that it handles, then \
+             where each was recorded, as in `{SHAPE}`"
+        );
+        return Err(syn::Error::new(handler.sig.inputs.span(), message));
+    };
+    let set = &event.ty;
+    let json = quote!(::redhaven_sourcery::__private::serde_json);
+    let private = quote!(::redhaven_sourcery::__private);
+    let call = quote_spanned! {handler.sig.span()=>
+        move |event| #ident(event, recorded)
+    };
+
+    Ok(quote! {
+        #handler
+
+        const _: () = {
+            fn __redhaven_sourcery_handle<'a>(
+                name: &str,
+                payload: #json::Value,
+                recorded: &'a ::redhaven_sourcery::Recorded,
+            ) -> #private::Handled<'a> {
+                #private::handled(
+                    <#set as ::redhaven_sourcery::EventSet>::from_stored(name, payload),
+                    #call,
+                )
+            }
+
+            #private::inventory::submit! {
+                #private::Projector::new(
+                    #name,
+                    __redhaven_sourcery_handle,
+                    ::core::concat!(::core::file!(), ":", ::core::line!()),
+                )
+            }
+        };
+    })
+}
+
+fn projector_name(attribute: Tokens, ident: &Ident) -> syn::Result<LitStr> {
+    let takes = format!(
+        "`#[projector]` takes the stored name of the projector, as in `#[projector(name = \
+         \"sales\")]`. Sourcery stores the checkpoint of `{ident}` under that name"
+    );
+    let span = attribute.span();
+    let parsed = (|input: ParseStream| {
+        let key: Ident = input.parse()?;
+        input.parse::<Token![=]>()?;
+        let name: LitStr = input.parse()?;
+        Ok((key, name))
+    })
+    .parse2(attribute);
+    let name = match parsed {
+        Ok((key, name)) if key == "name" => name,
+        _ => return Err(syn::Error::new(span, takes)),
+    };
+    let length = name.value().chars().count();
+    if length == 0 {
+        let message = format!(
+            "the stored name of the projector `{ident}` is empty. Name it, as in \
+             `#[projector(name = \"sales\")]`"
+        );
+        return Err(syn::Error::new(name.span(), message));
+    }
+    if length > LONGEST_NAME {
+        let message = format!(
+            "the stored name of the projector `{ident}` has {length} characters, and a stored name \
+             has {LONGEST_NAME} at most, so that a database column holds it. Give the projector a \
+             shorter name, as in `#[projector(name = \"sales\")]`"
+        );
+        return Err(syn::Error::new(name.span(), message));
+    }
+
+    Ok(name)
+}
+
 #[cfg(test)]
 mod tests {
     use quote::quote;
 
-    use super::{event_of, event_set_of};
+    use super::{event_of, event_set_of, projector_of};
 
     fn error(expanded: syn::Result<proc_macro2::TokenStream>) -> String {
         expanded.unwrap_err().to_string()
@@ -635,6 +745,147 @@ mod tests {
                 fn order() {}
             ))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn a_projector_submits_its_stored_name_and_a_handler_that_reads_its_event_set() {
+        let expanded = text(projector_of(
+            quote!(name = "sales"),
+            quote!(
+                async fn sales(event: Sales, recorded: &Recorded) -> laravel::Result<()> {
+                    Ok(())
+                }
+            ),
+        ));
+
+        let expected = quote! {
+            async fn sales(event: Sales, recorded: &Recorded) -> laravel::Result<()> {
+                Ok(())
+            }
+
+            const _: () = {
+                fn __redhaven_sourcery_handle<'a>(
+                    name: &str,
+                    payload: ::redhaven_sourcery::__private::serde_json::Value,
+                    recorded: &'a ::redhaven_sourcery::Recorded,
+                ) -> ::redhaven_sourcery::__private::Handled<'a> {
+                    ::redhaven_sourcery::__private::handled(
+                        <Sales as ::redhaven_sourcery::EventSet>::from_stored(name, payload),
+                        move |event| sales(event, recorded),
+                    )
+                }
+
+                ::redhaven_sourcery::__private::inventory::submit! {
+                    ::redhaven_sourcery::__private::Projector::new(
+                        "sales",
+                        __redhaven_sourcery_handle,
+                        ::core::concat!(::core::file!(), ":", ::core::line!()),
+                    )
+                }
+            };
+        };
+        assert_eq!(expanded, expected.to_string());
+    }
+
+    #[test]
+    fn a_projector_takes_one_stored_name_of_128_characters_at_most() {
+        let handler = quote!(
+            async fn sales(event: Sales, recorded: &Recorded) -> laravel::Result<()> {
+                Ok(())
+            }
+        );
+        let takes = "`#[projector]` takes the stored name of the projector, as in \
+                     `#[projector(name = \"sales\")]`. Sourcery stores the checkpoint of `sales` \
+                     under that name";
+        for wrong in [
+            quote!(),
+            quote!("sales"),
+            quote!(title = "sales"),
+            quote!(name = sales),
+            quote!(name = "sales", other = "x"),
+        ] {
+            let error = error(projector_of(wrong.clone(), handler.clone()));
+            assert_eq!(error, takes, "{wrong}");
+        }
+        let empty = error(projector_of(quote!(name = ""), handler.clone()));
+        assert_eq!(
+            empty,
+            "the stored name of the projector `sales` is empty. Name it, as in \
+             `#[projector(name = \"sales\")]`"
+        );
+        let longest = "é".repeat(128);
+        let named = text(projector_of(quote!(name = #longest), handler.clone()));
+        assert!(named.contains(&longest));
+        let longer = "é".repeat(129);
+        let long = error(projector_of(quote!(name = #longer), handler));
+        assert_eq!(
+            long,
+            "the stored name of the projector `sales` has 129 characters, and a stored name has \
+             128 at most, so that a database column holds it. Give the projector a shorter name, \
+             as in `#[projector(name = \"sales\")]`"
+        );
+    }
+
+    #[test]
+    fn a_projector_is_an_async_fn_of_its_event_set_and_where_each_was_recorded() {
+        let shape = "async fn sales(event: Sales, recorded: &Recorded) -> laravel::Result<()>";
+        let name = quote!(name = "sales");
+        let not_async = error(projector_of(
+            name.clone(),
+            quote!(
+                fn sales(event: Sales, recorded: &Recorded) -> laravel::Result<()> {}
+            ),
+        ));
+        assert_eq!(
+            not_async,
+            format!("the projector `sales` isn't async. Write it as `{shape}`")
+        );
+        let generic = error(projector_of(
+            name.clone(),
+            quote!(
+                async fn sales<E>(event: E, recorded: &Recorded) -> laravel::Result<()> {}
+            ),
+        ));
+        assert_eq!(
+            generic,
+            format!(
+                "the projector `sales` has generic parameters, and a projector has none. Name its \
+                 event set, as in `{shape}`"
+            )
+        );
+        for inputs in [
+            quote!(event: Sales),
+            quote!(event: Sales, recorded: &Recorded, more: u8),
+            quote!(&self, recorded: &Recorded),
+            quote!(),
+        ] {
+            let wrong = error(projector_of(
+                name.clone(),
+                quote!(
+                    async fn sales(#inputs) -> laravel::Result<()> {}
+                ),
+            ));
+            assert_eq!(
+                wrong,
+                format!(
+                    "the projector `sales` takes the event set of the events that it handles, \
+                     then where each was recorded, as in `{shape}`"
+                ),
+                "{inputs}"
+            );
+        }
+        let not_a_fn = error(projector_of(
+            name,
+            quote!(
+                struct Sales;
+            ),
+        ));
+        assert_eq!(
+            not_a_fn,
+            format!(
+                "a projector is an `async fn`, as in `{shape}`. Put `#[projector]` on its handler"
+            )
         );
     }
 }

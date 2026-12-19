@@ -1,0 +1,1372 @@
+//! Projectors, on connections of their own whose transactions commit, as in `tests/production.rs`:
+//! runs of a projector for a tenant, beside appends and steps of the order. Each test has an
+//! application in the `production` environment, on a database of its own. The program has no
+//! tenancy package, so work in a tenant has the tenant's streams and order.
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use common::deployment::{
+    Deployment, connection_id, driver, lock_waits, signalled, snapshot_isolation, tables_locked_by,
+    together,
+};
+use common::{Order, OrderError, OrderEvent, OrderPlaced, OrderShipped, server_error, sourcery};
+use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
+use laravel::testing::prelude::*;
+use redhaven_sourcery::__private::{
+    Ended, LIMITS, Limits, Ran, Round, position, restart, round, run,
+};
+use redhaven_sourcery::{Aggregate, Error, Event, EventSet, Recorded, projector, stream};
+use redhaven_tenant::{Current, Id};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+
+/// A second aggregate of each tenant, with the events of `Order`.
+#[derive(Default)]
+struct Cart;
+
+impl Aggregate for Cart {
+    const NAME: &'static str = "cart";
+    type Event = OrderEvent;
+
+    fn apply(&mut self, _: &OrderEvent) {}
+}
+
+#[derive(EventSet, Debug)]
+enum Sales {
+    Placed(OrderPlaced),
+    Shipped(OrderShipped),
+}
+
+/// Writes a row of `projected` for each event of `order` and of `cart`.
+#[projector(name = "sales")]
+async fn sales(event: Sales, recorded: &Recorded) -> laravel::Result<()> {
+    let total = match event {
+        Sales::Placed(placed) => placed.total,
+        Sales::Shipped(OrderShipped) => 0,
+    };
+    project("sales", recorded, total).await
+}
+
+#[derive(EventSet, Debug)]
+enum Shipments {
+    Shipped(OrderShipped),
+}
+
+/// Writes a row of `projected` for each shipment, and skips each other event.
+#[projector(name = "shipments")]
+async fn shipments(event: Shipments, recorded: &Recorded) -> laravel::Result<()> {
+    let Shipments::Shipped(OrderShipped) = event;
+    project("shipments", recorded, 0).await
+}
+
+/// The event `order.placed`, read as a struct whose total is text: no payload of `order.placed`
+/// deserializes into it.
+#[derive(Event, Serialize, Deserialize, Debug)]
+#[event(name = "order.placed")]
+struct PlacedAsText {
+    total: String,
+}
+
+#[derive(EventSet, Debug)]
+enum Strict {
+    Placed(PlacedAsText),
+}
+
+#[projector(name = "strict")]
+async fn strict(event: Strict, recorded: &Recorded) -> laravel::Result<()> {
+    let Strict::Placed(PlacedAsText { total }) = event;
+    project("strict", recorded, total.len() as u64).await
+}
+
+/// Adds each placed total to the tenant's row of `counters`, which the test inserts.
+#[projector(name = "counts")]
+async fn counts(event: Sales, recorded: &Recorded) -> laravel::Result<()> {
+    let Sales::Placed(placed) = event else {
+        return Ok(());
+    };
+    gate(&recorded.tenant, recorded.position).await?;
+    let total = i64::try_from(placed.total)?;
+    db::table("counters")
+        .filter(col("tenant_id").eq(recorded.tenant.as_str()))
+        .increment("total", total)
+        .await?;
+    Ok(())
+}
+
+/// The handler of `sales`, with a savepoint around the writes of each event.
+#[projector(name = "saved")]
+async fn saved(event: Sales, recorded: &Recorded) -> laravel::Result<()> {
+    let total = match event {
+        Sales::Placed(placed) => placed.total,
+        Sales::Shipped(OrderShipped) => 0,
+    };
+    db::transaction(async |_| project("saved", recorded, total).await).await
+}
+
+/// Writes the row of the event of `recorded` in `projected`, then fails when the test fails the
+/// event. So a failing event has writes that its round rolls back.
+async fn project(projector: &'static str, recorded: &Recorded, total: u64) -> laravel::Result<()> {
+    gate(&recorded.tenant, recorded.position).await?;
+    db::table("projected")
+        .insert(values! {
+            tenant_id: recorded.tenant.as_str(),
+            projector: projector,
+            position: recorded.position,
+            aggregate: recorded.aggregate.as_str(),
+            stream_id: recorded.stream_id.as_str(),
+            version: recorded.version,
+            total: i64::try_from(total)?,
+            appended_at: recorded.appended_at.as_second(),
+        })
+        .await?;
+    fault(projector, recorded)
+}
+
+/// The events at which a handler fails: the tenant, the projector, the position, and how many
+/// more times it fails there. Each test has tenants of its own.
+static FAULTS: Mutex<Vec<(String, &str, i64, u32)>> = Mutex::new(Vec::new());
+
+/// Fails the handler of `projector` at the event at `position` of `tenant`, the next `times`
+/// times.
+fn fail(tenant: &str, projector: &'static str, position: i64, times: u32) {
+    let mut faults = FAULTS.lock().unwrap();
+    faults.retain(|(t, p, at, _)| (t.as_str(), *p, *at) != (tenant, projector, position));
+    faults.push((tenant.to_owned(), projector, position, times));
+}
+
+fn fault(projector: &str, recorded: &Recorded) -> laravel::Result<()> {
+    let mut faults = FAULTS.lock().unwrap();
+    let found = faults.iter_mut().find(|(tenant, of, at, times)| {
+        *tenant == recorded.tenant && *of == projector && *at == recorded.position && *times > 0
+    });
+    let Some((_, _, _, times)) = found else {
+        return Ok(());
+    };
+    *times -= 1;
+    Err(laravel::Error::msg(format!(
+        "the test fails `{projector}` at position {}",
+        recorded.position
+    )))
+}
+
+/// A handler held open at an event, inside its round, until the test releases it.
+struct Gate {
+    entered: Notify,
+    release: Notify,
+    connection: Mutex<i64>,
+}
+
+/// The events at which a handler waits: the tenant and the position.
+static GATES: Mutex<Vec<(String, i64, Arc<Gate>)>> = Mutex::new(Vec::new());
+
+/// Holds the handler at the event at `position` of `tenant`, once, before its writes.
+async fn gate(tenant: &str, position: i64) -> laravel::Result<()> {
+    let gate = {
+        let mut gates = GATES.lock().unwrap();
+        let at = gates
+            .iter()
+            .position(|(t, p, _)| t == tenant && *p == position);
+        at.map(|at| gates.remove(at).2)
+    };
+    if let Some(gate) = gate {
+        *gate.connection.lock().unwrap() = connection_id().await?;
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
+    Ok(())
+}
+
+/// A run of a projector whose round is held open at an event, after the lock of its checkpoint
+/// and the read of its batch.
+struct HeldRun {
+    task: JoinHandle<laravel::Result<Ran>>,
+    gate: Arc<Gate>,
+    /// The ID of the connection of the round.
+    connection: i64,
+}
+
+async fn hold_run(projector: &'static str, tenant: &'static str, position: i64) -> HeldRun {
+    let gate = Arc::new(Gate {
+        entered: Notify::new(),
+        release: Notify::new(),
+        connection: Mutex::new(0),
+    });
+    GATES
+        .lock()
+        .unwrap()
+        .push((tenant.to_owned(), position, Arc::clone(&gate)));
+    let mut task = laravel::task::spawn(run(projector, tenant, LIMITS));
+    signalled(&gate.entered, &mut task).await;
+    let connection = *gate.connection.lock().unwrap();
+
+    HeldRun {
+        task,
+        gate,
+        connection,
+    }
+}
+
+impl HeldRun {
+    async fn commit(self) -> laravel::Result<Ran> {
+        self.gate.release.notify_one();
+        self.task.await?
+    }
+}
+
+/// The errors that Sourcery reports, as text.
+static REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The application of `deployment`, which keeps each error that Sourcery reports.
+fn app(deployment: &Deployment) -> Application {
+    deployment
+        .configure()
+        .with_errors(|errors, _| {
+            errors.report::<Error>(|error| REPORTED.lock().unwrap().push(error.to_string()));
+        })
+        .create()
+}
+
+/// Each error that Sourcery reported for `tenant`.
+fn reported(tenant: &str) -> Vec<String> {
+    let of = format!("the tenant `{tenant}`");
+    let reported = REPORTED.lock().unwrap();
+    reported
+        .iter()
+        .filter(|error| error.contains(&of))
+        .cloned()
+        .collect()
+}
+
+/// The table that the projectors of the tests write, and the counters of `counts`.
+async fn create_read_tables() -> laravel::Result<()> {
+    let connection = db::default_connection()?;
+    connection
+        .query(
+            "CREATE TABLE projected (tenant_id VARCHAR(63) NOT NULL, \
+             projector VARCHAR(128) NOT NULL, position BIGINT NOT NULL, \
+             aggregate VARCHAR(128) NOT NULL, stream_id VARCHAR(255) NOT NULL, \
+             version BIGINT NOT NULL, total BIGINT NOT NULL, appended_at BIGINT NOT NULL, \
+             PRIMARY KEY (tenant_id, projector, position))",
+        )
+        .statement()
+        .await?;
+    connection
+        .query(
+            "CREATE TABLE counters (tenant_id VARCHAR(63) NOT NULL, total BIGINT NOT NULL, \
+             PRIMARY KEY (tenant_id))",
+        )
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Runs `test` on a new database with Sourcery's tables and the read tables.
+async fn deployed(name: &'static str, test: impl AsyncFnOnce() -> laravel::Result<()>) {
+    let deployment = Deployment::new(name);
+    deployment
+        .run(app(&deployment), async || {
+            create_read_tables().await?;
+            test().await
+        })
+        .await;
+}
+
+/// The scope of the work of `tenant`: the tenant, or no tenant for `""`.
+fn scope(tenant: &str) -> Current {
+    if tenant.is_empty() {
+        Current::Outside
+    } else {
+        Current::Tenant(Id::from(tenant))
+    }
+}
+
+/// Appends `placed` placed events to the stream `id` of `A` in the tenant `of`, then a shipment
+/// when `shipped`.
+async fn append<A: Aggregate<Event = OrderEvent>>(
+    of: &str,
+    id: &str,
+    placed: u64,
+    shipped: bool,
+) -> laravel::Result<()> {
+    let events = move |_: &A| -> Result<Vec<OrderEvent>, OrderError> {
+        let mut events: Vec<OrderEvent> = (1..=placed)
+            .map(|total| OrderPlaced { total }.into())
+            .collect();
+        if shipped {
+            events.push(OrderShipped.into());
+        }
+        Ok(events)
+    };
+    let id = id.to_owned();
+    let execute = async move { stream::<A>(id).execute(events).await };
+    Box::pin(redhaven_tenant::enter(scope(of), execute)).await?;
+    Ok(())
+}
+
+/// Runs steps of `tenant` until no event of it waits for a position.
+async fn drain(tenant: &str) -> laravel::Result<()> {
+    loop {
+        match position(tenant, LIMITS).await?.end {
+            redhaven_sourcery::__private::End::Done => return Ok(()),
+            redhaven_sourcery::__private::End::Limits => {}
+            end => panic!("no other transaction runs: {end:?}"),
+        }
+    }
+}
+
+fn ran(events: u64, end: Ended) -> Ran {
+    Ran { events, end }
+}
+
+fn limits(events: u64, rounds: u32) -> Limits {
+    Limits::of(events, rounds, Duration::from_secs(1)).unwrap()
+}
+
+/// The position, the aggregate, the stream, and the version of each row of `projected` of
+/// `projector` in `tenant`, in the order of the positions.
+async fn projected(
+    tenant: &str,
+    projector: &str,
+) -> laravel::Result<Vec<(i64, String, String, i64)>> {
+    db::table("projected")
+        .select(["position", "aggregate", "stream_id", "version"])
+        .filter(col("tenant_id").eq(tenant) & col("projector").eq(projector))
+        .order_by("position")
+        .get()
+        .await
+}
+
+/// The positions of the rows of `projected` of `projector` in `tenant`.
+async fn positions(tenant: &str, projector: &str) -> laravel::Result<Vec<i64>> {
+    let rows = projected(tenant, projector).await?;
+    Ok(rows.into_iter().map(|(position, ..)| position).collect())
+}
+
+fn from_1(last: i64) -> Vec<i64> {
+    (1..=last).collect()
+}
+
+/// The checkpoint of `projector` for `tenant`, as its row holds it.
+#[derive(Debug, PartialEq, db::FromRow)]
+struct Checkpoint {
+    position: i64,
+    attempts: i32,
+    last_error: Option<String>,
+    next_attempt_at: Option<i64>,
+    stopped: bool,
+}
+
+impl Checkpoint {
+    fn at(position: i64) -> Self {
+        Self {
+            position,
+            attempts: 0,
+            last_error: None,
+            next_attempt_at: None,
+            stopped: false,
+        }
+    }
+}
+
+async fn checkpoint(tenant: &str, projector: &str) -> laravel::Result<Option<Checkpoint>> {
+    db::table("sourcery_checkpoints")
+        .select([
+            "position",
+            "attempts",
+            "last_error",
+            "next_attempt_at",
+            "stopped",
+        ])
+        .filter(col("tenant_id").eq(tenant) & col("projector").eq(projector))
+        .first()
+        .await
+}
+
+/// The checkpoint of `projector` for `tenant`, which exists.
+async fn checkpoint_of(tenant: &str, projector: &str) -> laravel::Result<Checkpoint> {
+    Ok(checkpoint(tenant, projector).await?.expect("a checkpoint"))
+}
+
+/// The database's clock, in milliseconds since 1970, as Sourcery reads it.
+async fn clock() -> laravel::Result<i64> {
+    let sql = match driver() {
+        Driver::Postgres => "SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)",
+        Driver::Sqlite => "SELECT CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)",
+        _ => {
+            "SELECT CAST(TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', UTC_TIMESTAMP(6)) \
+             DIV 1000 AS SIGNED)"
+        }
+    };
+    let now = db::default_connection()?.query(sql).scalar::<i64>().await?;
+    Ok(now.unwrap())
+}
+
+/// Moves the next attempt of `projector` for `tenant` to the past, as the time of its wait passing
+/// does.
+async fn time_passes(tenant: &str, projector: &str) -> laravel::Result<()> {
+    db::table("sourcery_checkpoints")
+        .filter(col("tenant_id").eq(tenant) & col("projector").eq(projector))
+        .update(values! { next_attempt_at: 0_i64 })
+        .await?;
+    Ok(())
+}
+
+/// Runs `work`, and fails the test when a transaction waits for a lock before it ends.
+async fn at_once<T>(work: impl Future<Output = laravel::Result<T>>) -> laravel::Result<T> {
+    tokio::select! {
+        done = work => done,
+        waited = lock_waits(1) => panic!("the work waits for a lock: {waited:?}"),
+    }
+}
+
+#[laravel::test]
+async fn each_event_reaches_its_projector_once_in_order_with_where_it_was_recorded() {
+    deployed("projector_order", async || {
+        append::<Order>("order", "1", 2, true).await?;
+        append::<Cart>("order", "9", 1, false).await?;
+        append::<Order>("order", "2", 1, false).await?;
+        append::<Order>("order_2", "1", 1, false).await?;
+        drain("order").await?;
+        drain("order_2").await?;
+        let before = laravel::now().timestamp().as_second();
+
+        assert_eq!(run("sales", "order", LIMITS).await?, ran(5, Ended::Done));
+        let row = |position, aggregate: &str, stream: &str, version| {
+            (position, aggregate.to_owned(), stream.to_owned(), version)
+        };
+        assert_eq!(
+            projected("order", "sales").await?,
+            [
+                row(1, "order", "1", 1),
+                row(2, "order", "1", 2),
+                row(3, "order", "1", 3),
+                row(4, "cart", "9", 1),
+                row(5, "order", "2", 1),
+            ]
+        );
+        let appended: Vec<i64> = db::table("projected")
+            .select(["appended_at"])
+            .filter(col("tenant_id").eq("order"))
+            .get()
+            .await?;
+        assert!(
+            appended
+                .iter()
+                .all(|at| (before - 60..=before).contains(at))
+        );
+        assert_eq!(checkpoint_of("order", "sales").await?, Checkpoint::at(5));
+        assert_eq!(run("sales", "order", LIMITS).await?, ran(0, Ended::Done));
+        assert_eq!(positions("order_2", "sales").await?, [] as [i64; 0]);
+
+        append::<Order>("order", "1", 1, false).await?;
+        drain("order").await?;
+        assert_eq!(run("sales", "order", LIMITS).await?, ran(1, Ended::Done));
+        assert_eq!(positions("order", "sales").await?, from_1(6));
+        assert_eq!(run("sales", "order_2", LIMITS).await?, ran(1, Ended::Done));
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn a_run_creates_the_checkpoint_at_0_and_one_with_no_event_reads_nothing() {
+    deployed("projector_create", async || {
+        assert_eq!(checkpoint("create", "sales").await?, None);
+        assert_eq!(run("sales", "create", LIMITS).await?, ran(0, Ended::Done));
+        assert_eq!(checkpoint_of("create", "sales").await?, Checkpoint::at(0));
+        assert_eq!(checkpoint("create", "shipments").await?, None);
+        assert_eq!(checkpoint("create_2", "sales").await?, None);
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn a_run_reads_full_rounds_up_to_its_limits_and_says_when_events_can_follow() {
+    deployed("projector_limits", async || {
+        append::<Order>("limits", "1", 7, false).await?;
+        drain("limits").await?;
+
+        assert_eq!(
+            run("sales", "limits", limits(2, 2)).await?,
+            ran(4, Ended::Limits)
+        );
+        assert_eq!(checkpoint_of("limits", "sales").await?, Checkpoint::at(4));
+        assert_eq!(
+            run("sales", "limits", limits(3, 5)).await?,
+            ran(3, Ended::Done)
+        );
+        assert_eq!(positions("limits", "sales").await?, from_1(7));
+        let limits = Limits::of(1, 100, Duration::ZERO).unwrap();
+        append::<Order>("limits", "1", 2, false).await?;
+        drain("limits").await?;
+        assert_eq!(run("sales", "limits", limits).await?, ran(1, Ended::Limits));
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn an_event_that_the_projector_doesnt_name_moves_its_checkpoint_without_its_handler() {
+    deployed("projector_skip", async || {
+        append::<Order>("skip", "1", 2, true).await?;
+        append::<Order>("skip", "2", 1, false).await?;
+        drain("skip").await?;
+
+        assert_eq!(run("shipments", "skip", LIMITS).await?, ran(4, Ended::Done));
+        assert_eq!(positions("skip", "shipments").await?, [3]);
+        assert_eq!(checkpoint_of("skip", "shipments").await?, Checkpoint::at(4));
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn a_payload_that_doesnt_deserialize_is_a_failure_of_the_projector_at_its_event() {
+    deployed("projector_payload", async || {
+        append::<Order>("payload", "1", 0, true).await?;
+        append::<Order>("payload", "2", 1, false).await?;
+        drain("payload").await?;
+
+        assert_eq!(
+            run("strict", "payload", LIMITS).await?,
+            ran(1, Ended::Waits)
+        );
+        let checkpoint = checkpoint_of("payload", "strict").await?;
+        assert_eq!((checkpoint.position, checkpoint.attempts), (1, 1));
+        let error = checkpoint.last_error.unwrap();
+        assert!(
+            error.starts_with(
+                "the projector `strict` reads the event `order.placed` at position 2, and its \
+                 payload doesn't deserialize into its struct: invalid type: integer `1`"
+            ),
+            "{error}"
+        );
+        assert_eq!(positions("payload", "strict").await?, [] as [i64; 0]);
+        assert_eq!(
+            run("shipments", "payload", LIMITS).await?,
+            ran(2, Ended::Done)
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn the_events_before_a_failing_event_commit_and_its_next_attempt_waits_a_second() {
+    deployed("projector_once", async || {
+        append::<Order>("once", "1", 5, false).await?;
+        drain("once").await?;
+        fail("once", "sales", 3, 1);
+
+        let before = clock().await?;
+        assert_eq!(run("sales", "once", LIMITS).await?, ran(2, Ended::Waits));
+        let after = clock().await?;
+        let failed = checkpoint_of("once", "sales").await?;
+        assert_eq!(positions("once", "sales").await?, [1, 2]);
+        assert_eq!(
+            (failed.position, failed.attempts, failed.stopped),
+            (2, 1, false)
+        );
+        assert_eq!(
+            failed.last_error.as_deref(),
+            Some("the test fails `sales` at position 3")
+        );
+        let next = failed.next_attempt_at.unwrap();
+        assert!(
+            (before + 1_000..=after + 1_000).contains(&next),
+            "{before} {next}"
+        );
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+        assert!(
+            now.abs_diff(u128::try_from(before)?) < 5_000,
+            "{now} {before}"
+        );
+
+        assert_eq!(run("sales", "once", LIMITS).await?, ran(0, Ended::Waits));
+        assert_eq!(checkpoint_of("once", "sales").await?, failed);
+        time_passes("once", "sales").await?;
+        assert_eq!(run("sales", "once", LIMITS).await?, ran(3, Ended::Done));
+        assert_eq!(positions("once", "sales").await?, from_1(5));
+        assert_eq!(checkpoint_of("once", "sales").await?, Checkpoint::at(5));
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn a_poison_event_waits_twice_as_long_each_time_then_stops_reported_once_until_restarted() {
+    deployed("projector_poison", async || {
+        append::<Order>("poison", "1", 3, false).await?;
+        append::<Order>("healthy", "1", 3, false).await?;
+        drain("poison").await?;
+        drain("healthy").await?;
+        fail("poison", "sales", 2, u32::MAX);
+        assert_eq!(run("sales", "healthy", LIMITS).await?, ran(3, Ended::Done));
+        let healthy = checkpoint_of("healthy", "sales").await?;
+
+        let mut waits = Vec::new();
+        for attempt in 1..=10_i32 {
+            let before = clock().await?;
+            let done = run("sales", "poison", LIMITS).await?;
+            let after = clock().await?;
+            let end = if attempt < 10 {
+                Ended::Waits
+            } else {
+                Ended::Stopped
+            };
+            assert_eq!(
+                done,
+                ran(u64::from(attempt == 1), end),
+                "attempt {attempt}: {waits:?}"
+            );
+            let failed = checkpoint_of("poison", "sales").await?;
+            assert_eq!((failed.position, failed.attempts), (1, attempt));
+            assert_eq!(failed.stopped, attempt == 10);
+            let next = failed.next_attempt_at.unwrap();
+            let wait = (1_000_i64 << (attempt - 1)).min(300_000);
+            waits.push(next - before);
+            assert!((before + wait..=after + wait).contains(&next), "{waits:?}");
+            time_passes("poison", "sales").await?;
+        }
+        assert_eq!(checkpoint_of("healthy", "sales").await?, healthy);
+        let reports = reported("poison");
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(
+            reports[0],
+            "the projector `sales` stopped for the tenant `poison` at the event after position 1, \
+             after 10 attempts: the test fails `sales` at position 2; fix the handler or the \
+             event, then restart the projector for the tenant"
+        );
+
+        assert_eq!(
+            run("sales", "poison", LIMITS).await?,
+            ran(0, Ended::Stopped)
+        );
+        assert_eq!(reported("poison").len(), 1);
+        assert_eq!(positions("poison", "sales").await?, [1]);
+        assert_eq!(
+            run("shipments", "poison", LIMITS).await?,
+            ran(3, Ended::Done)
+        );
+
+        fail("healthy", "sales", 4, 1);
+        append::<Order>("healthy", "1", 1, false).await?;
+        drain("healthy").await?;
+        assert_eq!(run("sales", "healthy", LIMITS).await?, ran(0, Ended::Waits));
+        let healthy = checkpoint_of("healthy", "sales").await?;
+        restart("sales", "poison").await?;
+        assert_eq!(checkpoint_of("poison", "sales").await?, Checkpoint::at(1));
+        assert_eq!(checkpoint_of("healthy", "sales").await?, healthy);
+        assert_eq!(run("sales", "poison", LIMITS).await?, ran(0, Ended::Waits));
+        assert_eq!(checkpoint_of("poison", "sales").await?.attempts, 1);
+        fail("poison", "sales", 2, 0);
+        time_passes("poison", "sales").await?;
+        assert_eq!(run("sales", "poison", LIMITS).await?, ran(2, Ended::Done));
+        assert_eq!(positions("poison", "sales").await?, from_1(3));
+        assert_eq!(reported("poison").len(), 1);
+
+        restart("sales", "nobody").await?;
+        assert_eq!(checkpoint("nobody", "sales").await?, None);
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn a_gap_in_the_order_stops_the_projector_and_is_reported_once() {
+    deployed("projector_gap", async || {
+        append::<Order>("gap", "1", 3, false).await?;
+        drain("gap").await?;
+        db::table("sourcery_positions")
+            .filter(col("tenant_id").eq("gap") & col("position").eq(2_i64))
+            .delete()
+            .await?;
+
+        assert_eq!(run("sales", "gap", LIMITS).await?, ran(0, Ended::Stopped));
+        let stopped = checkpoint_of("gap", "sales").await?;
+        assert_eq!(
+            (stopped.position, stopped.attempts, stopped.stopped),
+            (0, 1, true)
+        );
+        assert!(
+            stopped
+                .last_error
+                .unwrap()
+                .contains("has no event at position 2")
+        );
+        assert_eq!(run("sales", "gap", LIMITS).await?, ran(0, Ended::Stopped));
+        let reports = reported("gap");
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0].starts_with(
+            "the projector `sales` stopped for the tenant `gap` at the event after position 0, \
+             after 1 attempts: the order of the tenant `gap` has no event at position 2"
+        ));
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn a_checkpoint_whose_event_left_the_order_starts_again_from_position_0() {
+    deployed("projector_reused", async || {
+        append::<Order>("reused", "1", 2, false).await?;
+        append::<Order>("reused_2", "1", 1, false).await?;
+        drain("reused").await?;
+        drain("reused_2").await?;
+        assert_eq!(run("sales", "reused", LIMITS).await?, ran(2, Ended::Done));
+        assert_eq!(run("sales", "reused_2", LIMITS).await?, ran(1, Ended::Done));
+        fail("reused", "sales", 1, u32::MAX);
+        time_passes("reused", "sales").await?;
+        for table in [
+            "sourcery_events",
+            "sourcery_positions",
+            "sourcery_heads",
+            "projected",
+        ] {
+            db::table(table)
+                .filter(col("tenant_id").eq("reused"))
+                .delete()
+                .await?;
+        }
+
+        db::table("sourcery_checkpoints")
+            .insert(values! {
+                tenant_id: "reused",
+                projector: "shipments",
+                position: 0_i64,
+                attempts: 3_i32,
+                stopped: true,
+            })
+            .await?;
+        let shipments = checkpoint_of("reused", "shipments").await?;
+        assert_eq!(run("sales", "reused", LIMITS).await?, ran(0, Ended::Done));
+        assert_eq!(checkpoint_of("reused", "sales").await?, Checkpoint::at(0));
+        assert_eq!(checkpoint_of("reused_2", "sales").await?, Checkpoint::at(1));
+        assert_eq!(checkpoint_of("reused", "shipments").await?, shipments);
+        fail("reused", "sales", 1, 0);
+        append::<Order>("reused", "2", 1, false).await?;
+        drain("reused").await?;
+        assert_eq!(run("sales", "reused", LIMITS).await?, ran(1, Ended::Done));
+        let row = (1, "order".to_owned(), "2".to_owned(), 1);
+        assert_eq!(projected("reused", "sales").await?, [row]);
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn a_deadlock_a_serialization_failure_and_mariadb_s_1020_end_the_round_as_busy() {
+    deployed("projector_busy", async || {
+        append::<Order>("busy", "1", 3, false).await?;
+        drain("busy").await?;
+        let base = common::unique_violation().await;
+        let next: Arc<Mutex<Option<laravel::Error>>> = Arc::new(Mutex::new(None));
+        db::manager().before_executing({
+            let next = Arc::clone(&next);
+            move |query| {
+                let sql = query.sql.to_ascii_lowercase().replace(['`', '"'], "");
+                if !sql.starts_with("insert into projected") {
+                    return Ok(());
+                }
+                next.lock().unwrap().take().map_or(Ok(()), Err)
+            }
+        });
+
+        for (kind, number) in [
+            (ErrorKind::Deadlock, Some(1213)),
+            (ErrorKind::Deadlock, None),
+            (ErrorKind::SerializationFailure, None),
+            (ErrorKind::Other, Some(1020)),
+        ] {
+            *next.lock().unwrap() = Some(server_error(&base, kind, number));
+            assert_eq!(run("sales", "busy", LIMITS).await?, ran(0, Ended::Busy));
+            assert_eq!(checkpoint_of("busy", "sales").await?, Checkpoint::at(0));
+            assert_eq!(positions("busy", "sales").await?, [] as [i64; 0]);
+        }
+
+        let lost = server_error(&base, ErrorKind::LostConnection, None);
+        *next.lock().unwrap() = Some(lost);
+        let error = run("sales", "busy", LIMITS).await.unwrap_err();
+        assert!(error.downcast_ref::<DatabaseError>().is_some(), "{error}");
+        assert_eq!(checkpoint_of("busy", "sales").await?, Checkpoint::at(0));
+
+        let timeout = server_error(&base, ErrorKind::Other, Some(1205));
+        *next.lock().unwrap() = Some(timeout);
+        assert_eq!(run("sales", "busy", LIMITS).await?, ran(0, Ended::Waits));
+        assert_eq!(checkpoint_of("busy", "sales").await?.attempts, 1);
+        time_passes("busy", "sales").await?;
+        assert_eq!(run("sales", "busy", LIMITS).await?, ran(3, Ended::Done));
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn on_mariadb_a_handler_that_writes_a_row_changed_after_its_snapshot_is_busy_and_retried() {
+    deployed("projector_snapshot", async || {
+        if driver() == Driver::Sqlite {
+            return Ok(());
+        }
+        db::table("counters")
+            .insert(values! { tenant_id: "snap", total: 0_i64 })
+            .await?;
+        append::<Order>("snap", "1", 2, false).await?;
+        drain("snap").await?;
+        let held = hold_run("counts", "snap", 1).await;
+        db::table("counters")
+            .filter(col("tenant_id").eq("snap"))
+            .update(values! { total: 100_i64 })
+            .await?;
+
+        let busy = snapshot_isolation().await?;
+        let first = held.commit().await?;
+        if busy {
+            assert_eq!(first, ran(0, Ended::Busy));
+            assert_eq!(checkpoint_of("snap", "counts").await?, Checkpoint::at(0));
+            assert_eq!(run("counts", "snap", LIMITS).await?, ran(2, Ended::Done));
+        } else {
+            assert_eq!(first, ran(2, Ended::Done));
+        }
+        let total: Option<i64> = db::table("counters")
+            .select(["total"])
+            .filter(col("tenant_id").eq("snap"))
+            .first()
+            .await?;
+        assert_eq!(total, Some(103));
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn two_runs_at_once_one_moves_and_the_other_leaves_at_once_as_held() {
+    deployed("projector_two_runs", async || {
+        if driver() == Driver::Sqlite {
+            return Ok(());
+        }
+        append::<Order>("two_runs", "1", 3, false).await?;
+        drain("two_runs").await?;
+        let held = hold_run("sales", "two_runs", 2).await;
+
+        assert_eq!(
+            at_once(run("sales", "two_runs", LIMITS)).await?,
+            ran(0, Ended::Held)
+        );
+        assert_eq!(
+            at_once(run("shipments", "two_runs", LIMITS)).await?,
+            ran(3, Ended::Done)
+        );
+        assert_eq!(held.commit().await?, ran(3, Ended::Done));
+        assert_eq!(positions("two_runs", "sales").await?, from_1(3));
+        assert_eq!(checkpoint_of("two_runs", "sales").await?, Checkpoint::at(3));
+        Ok(())
+    })
+    .await;
+}
+
+/// The tables that the transaction of `connection` locks, and how. The tables of the order hold
+/// no lock but the `AccessShareLock` of PostgreSQL's plain reads.
+async fn assert_locks_only_its_checkpoint_and_its_writes(connection: i64) -> laravel::Result<()> {
+    let locked = tables_locked_by(connection).await?;
+    let order = [
+        "sourcery_events",
+        "sourcery_heads",
+        "sourcery_positions",
+        "sourcery_unpositioned",
+    ];
+    for (table, mode) in &locked {
+        let read = driver() == Driver::Postgres && mode == "AccessShareLock";
+        assert!(
+            !order.contains(&table.as_str()) || read,
+            "the round locks `{table}`: {locked:?}"
+        );
+        assert!(
+            ["sourcery_checkpoints", "projected"].contains(&table.as_str()) || read,
+            "{locked:?}"
+        );
+    }
+    let checkpoint = locked
+        .iter()
+        .any(|(table, _)| table == "sourcery_checkpoints");
+    assert!(checkpoint || driver() == Driver::Sqlite, "{locked:?}");
+    Ok(())
+}
+
+/// A round of a step of `tenant`, held open after its statements until it is released.
+struct HeldStep {
+    task: JoinHandle<laravel::Result<Round>>,
+    release: Arc<Notify>,
+}
+
+async fn hold_step(tenant: &'static str) -> HeldStep {
+    let (held, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut task = laravel::task::spawn({
+        let (held, release) = (Arc::clone(&held), Arc::clone(&release));
+        async move {
+            db::transaction(async |_| {
+                let moved = round(tenant, LIMITS).await?;
+                held.notify_one();
+                release.notified().await;
+                Ok(moved)
+            })
+            .await
+        }
+    });
+    signalled(&held, &mut task).await;
+    HeldStep { task, release }
+}
+
+/// An append of `tenant` held open after its statements until it is released.
+async fn hold_append(tenant: &'static str) -> HeldStep {
+    let (held, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut task = laravel::task::spawn({
+        let (held, release) = (Arc::clone(&held), Arc::clone(&release));
+        async move {
+            db::transaction(async |_| {
+                append::<Order>(tenant, "open", 1, false).await?;
+                held.notify_one();
+                release.notified().await;
+                Ok(Round::Held)
+            })
+            .await
+        }
+    });
+    signalled(&held, &mut task).await;
+    HeldStep { task, release }
+}
+
+impl HeldStep {
+    async fn commit(self) -> laravel::Result<Round> {
+        self.release.notify_one();
+        self.task.await?
+    }
+}
+
+#[laravel::test]
+async fn a_run_locks_no_row_of_the_order_and_waits_for_no_append_or_step_nor_they_for_it() {
+    deployed("projector_locks", async || {
+        if driver() == Driver::Sqlite {
+            return Ok(());
+        }
+        append::<Order>("locks", "1", 3, false).await?;
+        drain("locks").await?;
+        let held = hold_run("sales", "locks", 2).await;
+
+        assert_locks_only_its_checkpoint_and_its_writes(held.connection).await?;
+        at_once(append::<Order>("locks", "1", 1, false)).await?;
+        at_once(append::<Order>("locks", "2", 1, false)).await?;
+        let step = at_once(position("locks", LIMITS)).await?;
+        assert_eq!(step.events, 2);
+        assert_eq!(held.commit().await?, ran(3, Ended::Done));
+
+        append::<Order>("locks", "3", 1, false).await?;
+        let step = hold_step("locks").await;
+        let append = hold_append("locks").await;
+        assert_eq!(
+            at_once(run("sales", "locks", LIMITS)).await?,
+            ran(2, Ended::Done)
+        );
+        append.commit().await?;
+        step.commit().await?;
+        drain("locks").await?;
+        assert_eq!(run("sales", "locks", LIMITS).await?, ran(2, Ended::Done));
+        assert_eq!(positions("locks", "sales").await?, from_1(7));
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn the_first_statement_of_each_transaction_of_a_run_is_the_lock_of_its_checkpoint() {
+    deployed("projector_statements", async || {
+        append::<Order>("statements", "1", 3, false).await?;
+        drain("statements").await?;
+        fail("statements", "sales", 3, 1);
+        let attempts = common::attempts();
+
+        run("sales", "statements", LIMITS).await?;
+        let sent = attempts.lock().unwrap().clone();
+        let lock = match driver() {
+            Driver::Sqlite => {
+                "select position, event_id, attempts, next_attempt_at, stopped, cast((julianday('now') \
+                 - 2440587.5) * 86400000 as integer) as clock from sourcery_checkpoints where \
+                 tenant_id = ? and projector = ? limit 1"
+            }
+            Driver::Postgres => {
+                "select position, event_id, attempts, next_attempt_at, stopped, cast(extract(epoch \
+                 from clock_timestamp()) * 1000 as bigint) as clock from sourcery_checkpoints \
+                 where tenant_id = $1 and projector = $2 limit 1 for update skip locked"
+            }
+            _ => {
+                "select position, event_id, attempts, next_attempt_at, stopped, \
+                 cast(timestampdiff(microsecond, '1970-01-01 00:00:00', utc_timestamp(6)) div \
+                 1000 as signed) as clock from sourcery_checkpoints where tenant_id = ? and \
+                 projector = ? limit 1 for update skip locked"
+            }
+        };
+        let normalized: Vec<String> = sent
+            .iter()
+            .map(|sql| sql.to_ascii_lowercase().replace(['`', '"'], ""))
+            .collect();
+        let transactions: Vec<usize> = (0..normalized.len())
+            .filter(|at| normalized[*at].starts_with("a transaction of"))
+            .collect();
+        assert_eq!(transactions.len(), 3, "the round, its cut, the failure: {sent:#?}");
+        for at in transactions {
+            assert_eq!(normalized[at + 1], lock, "{sent:#?}");
+        }
+        assert!(!normalized.iter().any(|sql| sql.contains("nowait")));
+        let order_locks = normalized.iter().filter(|sql| {
+            sql.contains("for update") && !sql.contains("from sourcery_checkpoints")
+        });
+        assert_eq!(order_locks.count(), 0, "{sent:#?}");
+        Ok(())
+    })
+    .await;
+}
+
+/// Fails the statement of Sourcery after the next `next` of them, once: the statements whose SQL
+/// names a table of Sourcery.
+fn fail_after(next: &Arc<Mutex<Option<usize>>>) {
+    let next = Arc::clone(next);
+    db::manager().before_executing(move |query| {
+        if !query.sql.contains("sourcery_") {
+            return Ok(());
+        }
+        let mut next = next.lock().unwrap();
+        match *next {
+            Some(0) => {
+                *next = None;
+                let start: String = query.sql.chars().take(60).collect();
+                Err(laravel::Error::msg(format!("the test fails `{start}`")))
+            }
+            Some(later) => {
+                *next = Some(later - 1);
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    });
+}
+
+/// Each row of the checkpoints and of `projected`, as text, in their order.
+async fn state() -> laravel::Result<Vec<String>> {
+    let checkpoints: Vec<(String, String, i64, i32, Option<String>, bool)> =
+        db::table("sourcery_checkpoints")
+            .select([
+                "tenant_id",
+                "projector",
+                "position",
+                "attempts",
+                "last_error",
+                "stopped",
+            ])
+            .order_by("tenant_id")
+            .order_by("projector")
+            .get()
+            .await?;
+    let projected: Vec<(String, String, i64)> = db::table("projected")
+        .select(["tenant_id", "projector", "position"])
+        .order_by("tenant_id")
+        .order_by("projector")
+        .order_by("position")
+        .get()
+        .await?;
+    let mut rows: Vec<String> = checkpoints.iter().map(|row| format!("{row:?}")).collect();
+    rows.extend(projected.iter().map(|row| format!("{row:?}")));
+    Ok(rows)
+}
+
+/// The rows of `after` that `before` doesn't have. Each row of `before` is still in `after`.
+fn added(before: &[String], after: &[String]) -> Vec<String> {
+    for row in before {
+        assert!(after.contains(row), "{row} is gone: {after:#?}");
+    }
+    let rows = after.iter().filter(|row| !before.contains(row));
+    rows.cloned().collect()
+}
+
+#[laravel::test]
+async fn a_run_that_fails_at_any_statement_of_sourcery_changes_nothing_it_did_not_commit() {
+    deployed("projector_crash", async || {
+        append::<Order>("crash", "1", 3, false).await?;
+        append::<Order>("crash_2", "1", 3, false).await?;
+        drain("crash").await?;
+        drain("crash_2").await?;
+        let statements = common::statements();
+        fail("crash_2", "sales", 3, 1);
+        run("sales", "crash_2", LIMITS).await?;
+        let sent = statements.lock().unwrap().split_off(0);
+        let count = sent.iter().filter(|sql| sql.contains("sourcery_")).count();
+        assert_eq!(
+            count, 9,
+            "the check and the insert of the checkpoint, 2 rounds, the failure"
+        );
+
+        let created = vec![r#"("crash", "sales", 0, 0, None, false)"#.to_owned()];
+        let cut = vec![
+            r#"("crash", "sales", 2, 0, None, false)"#.to_owned(),
+            r#"("crash", "sales", 1)"#.to_owned(),
+            r#"("crash", "sales", 2)"#.to_owned(),
+        ];
+        let next = Arc::new(Mutex::new(None));
+        fail_after(&next);
+        for statement in 0..count {
+            for table in ["sourcery_checkpoints", "projected"] {
+                db::table(table)
+                    .filter(col("tenant_id").eq("crash"))
+                    .delete()
+                    .await?;
+            }
+            fail("crash", "sales", 3, 1);
+            let before = state().await?;
+            *next.lock().unwrap() = Some(statement);
+            let error = run("sales", "crash", LIMITS).await.unwrap_err();
+            assert_eq!(*next.lock().unwrap(), None, "statement {statement}");
+            assert!(error.to_string().starts_with("the test fails"), "{error}");
+
+            let added = added(&before, &state().await?);
+            assert!(
+                [vec![], created.clone(), cut.clone()].contains(&added),
+                "statement {statement}, {:?}: {added:#?}",
+                sent.iter()
+                    .filter(|sql| sql.contains("sourcery_"))
+                    .nth(statement)
+            );
+            fail("crash", "sales", 3, 0);
+            time_passes("crash", "sales").await?;
+            let done = run("sales", "crash", LIMITS).await?;
+            assert_eq!(done.end, Ended::Done, "statement {statement}");
+            assert_eq!(positions("crash", "sales").await?, from_1(3));
+            assert_eq!(checkpoint_of("crash", "sales").await?, Checkpoint::at(3));
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn a_run_or_a_restart_inside_a_transaction_or_of_an_unknown_projector_is_an_error_before_sql()
+{
+    deployed("projector_refused", async || {
+        let statements = common::statements();
+        let inside = db::transaction(async |_| run("sales", "refused", LIMITS).await).await;
+        assert!(matches!(
+            sourcery(&inside.unwrap_err()),
+            Error::ProjectorInTransaction
+        ));
+        let inside = db::transaction(async |_| restart("sales", "refused").await).await;
+        assert!(matches!(
+            sourcery(&inside.unwrap_err()),
+            Error::ProjectorInTransaction
+        ));
+        let unknown = run("nobody", "refused", LIMITS).await.unwrap_err();
+        assert_eq!(
+            unknown.to_string(),
+            "no projector of the program has the stored name `nobody`; add `#[projector(name = \
+             \"nobody\")]` to an `async fn` of a crate that the program uses"
+        );
+        assert!(restart("nobody", "refused").await.is_err());
+        let statements = statements.lock().unwrap();
+        let sourcery = statements.iter().filter(|sql| sql.contains("sourcery_"));
+        assert_eq!(sourcery.count(), 0, "{statements:?}");
+        Ok(())
+    })
+    .await;
+}
+
+/// Appends, steps, and runs of two projectors at once, for `seconds` seconds, in two tenants.
+/// Then each event reached each projector once, in the order of the positions.
+#[laravel::test]
+async fn runs_steps_and_appends_at_once_for_seconds_give_each_event_to_each_projector_once() {
+    deployed("projector_load", async || {
+        if driver() == Driver::Sqlite {
+            return Ok(());
+        }
+        let until = Instant::now() + Duration::from_secs(4);
+        let mut work: Vec<std::pin::Pin<Box<dyn Future<Output = laravel::Result<u64>> + Send>>> =
+            Vec::new();
+        for tenant in ["load", "load_2"] {
+            for writer in 0..3 {
+                work.push(Box::pin(async move {
+                    let mut appended = 0;
+                    while Instant::now() < until {
+                        let id = format!("{writer}-{}", appended % 4);
+                        append::<Order>(tenant, &id, 2, false).await?;
+                        appended += 2;
+                    }
+                    Ok(appended)
+                }));
+            }
+            work.push(Box::pin(async move {
+                while Instant::now() < until {
+                    position(tenant, LIMITS).await?;
+                }
+                Ok(0)
+            }));
+            for projector in ["sales", "sales", "shipments"] {
+                work.push(Box::pin(async move {
+                    let mut runs = 0;
+                    while Instant::now() < until {
+                        let done = run(projector, tenant, limits(7, 3)).await?;
+                        assert!(
+                            matches!(
+                                done.end,
+                                Ended::Done | Ended::Limits | Ended::Held | Ended::Busy
+                            ),
+                            "{done:?}"
+                        );
+                        runs += 1;
+                    }
+                    assert!(runs > 0);
+                    Ok(0)
+                }));
+            }
+        }
+        let done = together(work).await;
+        let appended: u64 = done.into_iter().map(Result::unwrap).sum();
+        assert!(appended > 0);
+        for tenant in ["load", "load_2"] {
+            drain(tenant).await?;
+            while run("sales", tenant, LIMITS).await?.end != Ended::Done {}
+            let events: u64 = db::table("sourcery_events")
+                .filter(col("tenant_id").eq(tenant))
+                .count()
+                .await?;
+            assert_eq!(
+                positions(tenant, "sales").await?,
+                from_1(i64::try_from(events)?)
+            );
+            let checkpoint = checkpoint_of(tenant, "sales").await?;
+            assert_eq!(checkpoint, Checkpoint::at(i64::try_from(events)?));
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// Prints what a run of 200 events costs with no savepoint, and with a savepoint around the
+/// writes of each event. `cargo test --test projector -- --ignored --nocapture` runs it.
+#[laravel::test]
+#[ignore = "a measurement, not a check"]
+async fn the_cost_of_a_savepoint_around_the_writes_of_each_event() {
+    deployed("projector_cost", async || {
+        for stream in 0..20 {
+            append::<Order>("cost", &stream.to_string(), 10, false).await?;
+        }
+        drain("cost").await?;
+        let mut costs = Vec::new();
+        for projector in ["sales", "saved", "sales", "saved"] {
+            db::table("sourcery_checkpoints").delete().await?;
+            db::table("projected").delete().await?;
+            let started = Instant::now();
+            assert_eq!(run(projector, "cost", LIMITS).await?, ran(200, Ended::Done));
+            costs.push((projector, started.elapsed()));
+        }
+        println!("{:?}: {costs:?}", driver());
+        Ok(())
+    })
+    .await;
+}
+
+/// Runs `sales` for `tenant` while another run of it waits between its transactions: the
+/// `between`-th transaction of this thread waits until a run on another thread, with an
+/// application of its own, ends.
+async fn run_with_another_between(
+    deployment: &'static Deployment,
+    tenant: &'static str,
+    between: usize,
+) -> laravel::Result<Ran> {
+    let started = Arc::new(Mutex::new(0));
+    let thread = std::thread::current().id();
+    db::manager().before_starting_transaction(move |_, _| {
+        if std::thread::current().id() != thread {
+            return Ok(());
+        }
+        let mut started = started.lock().unwrap();
+        *started += 1;
+        if *started == between {
+            run_to_the_end_elsewhere(deployment, tenant);
+        }
+        Ok(())
+    });
+    run("sales", tenant, LIMITS).await
+}
+
+/// Runs `sales` for `tenant` to its end on a thread of its own, with an application of its own.
+fn run_to_the_end_elsewhere(deployment: &'static Deployment, tenant: &'static str) {
+    let other = std::thread::spawn(move || {
+        laravel::testing::__run(async move {
+            let other = app(deployment);
+            other
+                .scope(async || run("sales", tenant, LIMITS).await)
+                .await
+        })
+    });
+    let ran = other.join().unwrap().unwrap();
+    assert_eq!(ran.end, Ended::Done, "{ran:?}");
+}
+
+#[laravel::test]
+async fn a_first_run_whose_checkpoint_another_run_creates_at_the_same_moment_goes_on() {
+    static DEPLOYMENT: std::sync::LazyLock<Deployment> =
+        std::sync::LazyLock::new(|| Deployment::new("projector_created"));
+    let deployment: &'static Deployment = &DEPLOYMENT;
+    deployment
+        .run(app(deployment), async || {
+            create_read_tables().await?;
+            append::<Order>("created", "1", 3, false).await?;
+            drain("created").await?;
+            let thread = std::thread::current().id();
+            let raced = Arc::new(Mutex::new(false));
+            db::manager().before_executing({
+                let raced = Arc::clone(&raced);
+                move |query| {
+                    let sql = query.sql.to_lowercase();
+                    let creates = sql.starts_with("insert") && sql.contains("sourcery_checkpoints");
+                    let mut raced = raced.lock().unwrap();
+                    if creates && !*raced && std::thread::current().id() == thread {
+                        *raced = true;
+                        run_to_the_end_elsewhere(deployment, "created");
+                    }
+                    Ok(())
+                }
+            });
+
+            assert_eq!(run("sales", "created", LIMITS).await?, ran(0, Ended::Done));
+            assert!(*raced.lock().unwrap());
+            assert_eq!(checkpoint_of("created", "sales").await?, Checkpoint::at(3));
+            assert_eq!(positions("created", "sales").await?, from_1(3));
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_failure_whose_checkpoint_another_run_moved_since_is_never_recorded() {
+    static DEPLOYMENT: std::sync::LazyLock<Deployment> =
+        std::sync::LazyLock::new(|| Deployment::new("projector_moved"));
+    let deployment: &'static Deployment = &DEPLOYMENT;
+    deployment
+        .run(app(deployment), async || {
+            create_read_tables().await?;
+            for (tenant, at) in [("moved_first", 1), ("moved_later", 3)] {
+                append::<Order>(tenant, "1", 4, false).await?;
+                drain(tenant).await?;
+                fail(tenant, "sales", at, 1);
+
+                let done = run_with_another_between(deployment, tenant, 2).await?;
+
+                assert_eq!(done, ran(0, Ended::Held), "{tenant}");
+                assert_eq!(checkpoint_of(tenant, "sales").await?, Checkpoint::at(4));
+                assert_eq!(positions(tenant, "sales").await?, from_1(4));
+            }
+            Ok(())
+        })
+        .await;
+}

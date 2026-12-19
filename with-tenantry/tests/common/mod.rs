@@ -160,7 +160,8 @@ impl Deployment {
         configure: impl FnOnce(ApplicationBuilder) -> ApplicationBuilder,
     ) -> Application {
         let provider = redhaven_tenantry::TenantryServiceProvider::new()
-            .identify(redhaven_tenantry::by::domain());
+            .identify(redhaven_tenantry::by::domain())
+            .tenant_table("projected");
         let provider = match self.mode {
             Mode::OneDatabase => provider,
             Mode::DatabaseForEachTenant => provider.tenant_database(tenant_migrations()),

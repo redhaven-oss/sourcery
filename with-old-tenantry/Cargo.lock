@@ -2812,6 +2812,7 @@ dependencies = [
 name = "redhaven-sourcery"
 version = "0.1.0"
 dependencies = [
+ "inventory",
  "laravel-rust",
  "redhaven-sourcery-macros",
  "redhaven-tenant",

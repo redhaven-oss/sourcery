@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use laravel::db::{self, AssertSqlSafe, DatabaseError, Driver, col, values};
 use laravel::str::Uuid;
+use laravel::time::Timestamp;
 
 use crate::error::Error;
 use crate::tenant::{COLUMN, EVENTS, HEADS, POSITIONS, Tenant, UNPOSITIONED};
@@ -38,6 +39,14 @@ impl Limits {
     #[must_use]
     pub const fn events(self) -> u64 {
         self.events
+    }
+
+    pub(crate) const fn rounds(self) -> u32 {
+        self.rounds
+    }
+
+    pub(crate) const fn time(self) -> Duration {
+        self.time
     }
 }
 
@@ -102,6 +111,8 @@ pub enum Round {
 pub struct Ordered {
     /// Its place in the tenant's order, from 1.
     pub position: i64,
+    /// Its ID.
+    pub id: Uuid,
     /// The stored name of its aggregate.
     pub aggregate: String,
     /// The ID of its stream.
@@ -112,6 +123,8 @@ pub struct Ordered {
     pub event: String,
     /// Its payload, as JSON.
     pub payload: serde_json::Value,
+    /// When it was appended, from `laravel::now()`.
+    pub appended_at: Timestamp,
 }
 
 pub(crate) async fn add(tenant: &Tenant, events: &[Uuid]) -> laravel::Result<u64> {
@@ -337,6 +350,17 @@ async fn create(tenant: &str) -> laravel::Result<()> {
     }
 }
 
+type OrderedRow = (
+    i64,
+    Uuid,
+    String,
+    String,
+    i64,
+    String,
+    serde_json::Value,
+    Timestamp,
+);
+
 /// The events of the tenant `tenant` after the position `after`, in the order of their
 /// positions, at most `limit` of them. `tenant` is the ID as `sourcery_events` holds it.
 ///
@@ -348,15 +372,17 @@ async fn create(tenant: &str) -> laravel::Result<()> {
 pub async fn read(tenant: &str, after: i64, limit: u64) -> laravel::Result<Vec<Ordered>> {
     let at = |column: &str| format!("{POSITIONS}.{column}");
     let of = |column: &str| format!("{EVENTS}.{column}");
-    let rows: Vec<(i64, String, String, i64, String, serde_json::Value)> = db::table(POSITIONS)
+    let rows: Vec<OrderedRow> = db::table(POSITIONS)
         .join(EVENTS, col(of("id")).eq(col(at("event_id"))))
         .select([
             at("position"),
+            of("id"),
             of("aggregate"),
             of("stream_id"),
             of("version"),
             of("event"),
             of("payload"),
+            of("appended_at"),
         ])
         .filter(col(at(COLUMN)).eq(tenant) & col(at("position")).gt(after))
         .order_by(at("position"))
@@ -365,7 +391,7 @@ pub async fn read(tenant: &str, after: i64, limit: u64) -> laravel::Result<Vec<O
         .get()
         .await?;
     let mut ordered = Vec::with_capacity(rows.len());
-    for (expected, (position, aggregate, stream_id, version, event, payload)) in
+    for (expected, (position, id, aggregate, stream_id, version, event, payload, appended_at)) in
         (after + 1..).zip(rows)
     {
         if position != expected {
@@ -377,14 +403,25 @@ pub async fn read(tenant: &str, after: i64, limit: u64) -> laravel::Result<Vec<O
         }
         ordered.push(Ordered {
             position,
+            id,
             aggregate,
             stream_id,
             version,
             event,
             payload,
+            appended_at,
         });
     }
     Ok(ordered)
+}
+
+pub(crate) async fn event_at(tenant: &str, position: i64) -> laravel::Result<Option<Uuid>> {
+    db::table(POSITIONS)
+        .select(["event_id"])
+        .filter(col(COLUMN).eq(tenant) & col("position").eq(position))
+        .use_write_connection()
+        .first()
+        .await
 }
 
 pub(crate) fn still_open(error: &laravel::Error) -> bool {
