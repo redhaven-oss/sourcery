@@ -91,5 +91,5 @@ workspace = true
 # this table, and nothing else, before a release: `cargo publish` refuses a dependency that
 # crates.io doesn't have. The paths are the repositories beside this one.
 [patch.crates-io]
-redhaven-tenant = { path = "../tenant" }
+redhaven-tenant = { path = "../tenantry/tenant" }
 redhaven-tenantry = { path = "../tenantry" }
