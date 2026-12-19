@@ -156,6 +156,51 @@ pub enum Error {
         /// The error of the serialization.
         source: serde_json::Error,
     },
+    /// The step that gives events their positions ran inside a transaction.
+    ///
+    /// The step runs in transactions of its own. Its lock of the tenant's head is the first
+    /// statement of each, so that its read sees each step before it.
+    #[error(
+        "the step that gives events their positions ran inside a transaction; run it outside each \
+         transaction, so that it runs in transactions of its own"
+    )]
+    PositionInTransaction,
+    /// A round of the step ran outside a transaction, where each of its statements would commit
+    /// alone.
+    #[error(
+        "a round of the step that gives events their positions ran outside a transaction; run it \
+         inside one, so that its statements commit together or not at all"
+    )]
+    RoundOutsideTransaction,
+    /// A stream's versions don't run 1, 2, 3 … with no gap. A writer other than Sourcery deleted
+    /// an event, or the stream's tenant was deleted while an append to it ran.
+    #[error(
+        "the stream `{id}` of `{aggregate}` has no event at version {version}, and a later version \
+         has one; a writer other than Sourcery deleted an event, or the tenant was deleted while \
+         an append ran, so restore the event, as from a backup, or stop the work of the deleted \
+         tenant"
+    )]
+    BrokenStream {
+        /// The stored name of the aggregate.
+        aggregate: &'static str,
+        /// The ID of the stream.
+        id: String,
+        /// The version without an event.
+        version: i64,
+    },
+    /// The order of a tenant has no event at a position, and a later position has one. A writer
+    /// other than Sourcery deleted a row of `sourcery_positions`, or the event of a position.
+    #[error(
+        "the order of the tenant `{tenant}` has no event at position {position}, and a later \
+         position has one; a writer other than Sourcery deleted a row of `sourcery_positions` or \
+         of `sourcery_events`, so restore the row, as from a backup"
+    )]
+    Gap {
+        /// The tenant's ID. It is empty for the events of no tenant.
+        tenant: String,
+        /// The position without an event.
+        position: i64,
+    },
     /// A stored payload doesn't deserialize into the struct of its event.
     #[error(
         "a stream of `{aggregate}` holds an event `{event}` whose payload doesn't deserialize into \

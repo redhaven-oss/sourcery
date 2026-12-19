@@ -81,6 +81,9 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 # The tests and the examples derive the events' `Serialize` and `Deserialize`, as an application
 # does.
 serde = { version = "1", features = ["derive"] }
+# `tests/order_model.rs` checks a model of the order in each order of the statements of its
+# appends, steps and readers.
+stateright = "0.31"
 syn = { version = "2", features = ["full", "visit"] }
 # `tests/production.rs` starts writers at the same moment, and orders the steps of two writers, with
 # Tokio's barrier, notifications, and `select!`. The framework already runs on Tokio.

@@ -17,13 +17,9 @@ fn tenant(id: &str) -> Current {
 }
 
 #[test]
-fn the_program_has_no_tenancy_package_and_still_names_sourcery_events() {
-    let tables: Vec<_> = redhaven_tenant::tenant_tables()
-        .map(|table| (table.table(), table.column()))
-        .collect();
-
+fn the_program_has_no_tenancy_package_and_still_names_each_table_of_sourcery() {
     assert!(redhaven_tenant::tenancy().is_none());
-    assert_eq!(tables, [("sourcery_events", "tenant_id")]);
+    assert_eq!(tenant_tables(), each_table_with_its_tenant());
 }
 
 /// Appends two events to the stream `7` of `A`: in a tenant, in central, and outside both. Then

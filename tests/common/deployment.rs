@@ -164,6 +164,7 @@ pub async fn snapshot_isolation() -> laravel::Result<bool> {
 
     Ok(on == Some(1))
 }
+
 /// Waits until `waiting` transactions of the test's database wait for a lock that another holds.
 /// The database's own report tells, so no step waits for a time. It runs outside a transaction:
 /// PostgreSQL shows a transaction one view of `pg_stat_activity`. `InnoDB` refreshes `INNODB_TRX`
@@ -186,23 +187,24 @@ pub async fn waiting_transactions() -> laravel::Result<usize> {
         let waiting = connection.query(sql).scalar::<i64>().await?.unwrap_or(0);
         return Ok(usize::try_from(waiting).unwrap());
     }
-    let table = events_table().await?;
+    let tables = tables_of_sourcery().await?;
     let status = innodb_status().await?;
     let transactions = status.split("---TRANSACTION").skip(1);
 
     Ok(transactions
-        .filter(|transaction| transaction.contains("LOCK WAIT") && transaction.contains(&table))
+        .filter(|transaction| transaction.contains("LOCK WAIT") && transaction.contains(&tables))
         .count())
 }
 
-/// The events table of the test's database, as `InnoDB` names it in its report.
-pub async fn events_table() -> laravel::Result<String> {
+/// The start of the name of each table of Sourcery in the test's database, as `InnoDB` names
+/// them in its report.
+pub async fn tables_of_sourcery() -> laravel::Result<String> {
     let database = db::default_connection()?
         .query("SELECT CAST(DATABASE() AS CHAR)")
         .scalar::<String>()
         .await?;
 
-    Ok(format!("`{}`.`sourcery_events`", database.unwrap()))
+    Ok(format!("`{}`.`sourcery_", database.unwrap()))
 }
 
 /// The text of `SHOW ENGINE INNODB STATUS`.

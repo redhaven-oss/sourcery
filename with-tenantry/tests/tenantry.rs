@@ -3,13 +3,17 @@
 
 mod common;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::*;
+use laravel::db::{self, Driver, col};
 use laravel::queue::{IntoMiddleware, Queueable, job};
 use laravel::testing::prelude::*;
+use redhaven_sourcery::__private::{End, LIMITS, Round, position, read, round};
 use redhaven_sourcery::{Aggregate, Executed, stream};
 use redhaven_tenantry::{TenantId, central, in_tenant, run, tenants};
+use tokio::sync::Notify;
 
 /// Appends an event of `total` to the stream `7` of `A`.
 async fn execute<A: Aggregate<Event = OrderEvent>>(total: u64) -> laravel::Result<Executed> {
@@ -268,4 +272,254 @@ async fn the_delete_of_a_tenant_deletes_its_events_and_keeps_the_others() {
             })
             .await;
     }
+}
+
+/// The position of each event of `tenant` and of no tenant, and the rows of `tenant` in the
+/// tables of the order, on the default connection.
+async fn order_rows(tenant: &str) -> laravel::Result<(Vec<i64>, usize)> {
+    let positions: Vec<i64> = db::table("sourcery_positions")
+        .select(["position"])
+        .filter(col("tenant_id").eq(tenant))
+        .order_by("position")
+        .get()
+        .await?;
+    let mut rows = positions.len();
+    for table in ["sourcery_unpositioned", "sourcery_heads"] {
+        let ids: Vec<String> = db::table(table)
+            .select(["tenant_id"])
+            .filter(col("tenant_id").eq(tenant))
+            .get()
+            .await?;
+        rows += ids.len();
+    }
+    Ok((positions, rows))
+}
+
+#[laravel::test]
+async fn a_step_in_a_tenant_gives_its_events_positions_from_1_and_its_delete_deletes_them() {
+    for mode in MODES {
+        let deployment = Deployment::new("order", mode);
+        deployment
+            .run(deployment.app(|app| app), async || {
+                create_acme_and_globex().await?;
+                for tenant in ["acme", "globex"] {
+                    for total in [1, 2] {
+                        run(tenant_id(tenant), || execute::<Order>(total)).await?;
+                    }
+                }
+
+                for tenant in ["acme", "globex"] {
+                    let positioned = run(tenant_id(tenant), || position(tenant, LIMITS)).await?;
+                    let read = run(tenant_id(tenant), || read(tenant, 0, 10)).await?;
+
+                    assert_eq!(positioned.events, 2, "{mode:?}");
+                    let order: Vec<(i64, i64)> = read
+                        .iter()
+                        .map(|event| (event.position, event.version))
+                        .collect();
+                    assert_eq!(order, [(1, 1), (2, 2)], "{mode:?}");
+                }
+                run(tenant_id("acme"), || execute::<Order>(3)).await?;
+                let before = run(tenant_id("acme"), || order_rows("acme")).await?;
+                tenants::delete(tenant_id("acme")).await?;
+
+                assert_eq!(before, (vec![1, 2], 4), "{mode:?}");
+                assert_eq!(central(|| order_rows("acme")).await?, (vec![], 0));
+                let globex = run(tenant_id("globex"), || order_rows("globex")).await?;
+                assert_eq!(globex, (vec![1, 2], 3), "{mode:?}");
+                Ok(())
+            })
+            .await;
+    }
+}
+
+/// Whether a transaction on the database of the default connection waits for a lock that another
+/// holds. The tests run at once, each on databases of its own.
+async fn a_transaction_waits() -> laravel::Result<bool> {
+    let connection = db::default_connection()?;
+    if connection.driver() == Driver::Postgres {
+        let sql = "SELECT count(*) FROM pg_stat_activity \
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        let waiting = connection.query(sql).scalar::<i64>().await?;
+        return Ok(waiting.unwrap_or(0) > 0);
+    }
+    let database = connection
+        .query("SELECT CAST(DATABASE() AS CHAR)")
+        .scalar::<String>()
+        .await?
+        .unwrap_or_default();
+    let status: Vec<(String, String, String)> = connection
+        .query("SHOW ENGINE INNODB STATUS")
+        .select_as()
+        .await?;
+    let ours = format!("`{database}`.");
+    Ok(status.iter().any(|(.., status)| {
+        status
+            .split("---TRANSACTION")
+            .any(|transaction| transaction.contains("LOCK WAIT") && transaction.contains(&ours))
+    }))
+}
+
+/// Waits until a transaction of the database waits for a lock, a second at most. The test fails
+/// when the delete `delete` ends first.
+async fn until_the_delete_waits(
+    delete: &tokio::task::JoinHandle<laravel::Result<()>>,
+) -> laravel::Result<()> {
+    for _ in 0..1_000 {
+        if a_transaction_waits().await? {
+            return Ok(());
+        }
+        assert!(!delete.is_finished(), "the delete waits for no lock");
+        laravel::task::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("no transaction waits for a lock");
+}
+
+/// A round of a step of acme in its own transaction, held open after its statements until it is
+/// released.
+async fn hold_a_round_of_acme() -> (tokio::task::JoinHandle<laravel::Result<Round>>, Arc<Notify>) {
+    let (held, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let task = laravel::task::spawn({
+        let (held, release) = (Arc::clone(&held), Arc::clone(&release));
+        async move {
+            run(tenant_id("acme"), || {
+                db::transaction(async |_| {
+                    let moved = round("acme", LIMITS).await?;
+                    held.notify_one();
+                    release.notified().await;
+                    Ok(moved)
+                })
+            })
+            .await
+        }
+    });
+    held.notified().await;
+    (task, release)
+}
+
+#[laravel::test]
+async fn the_delete_of_a_tenant_waits_for_a_round_of_its_step_and_then_deletes_its_rows() {
+    for mode in MODES {
+        let deployment = Deployment::new("order_delete", mode);
+        deployment
+            .run(deployment.app(|app| app), async || {
+                if deployment.server.is_none() {
+                    // SQLite has one writer, so the delete waits for the file.
+                    return Ok(());
+                }
+                create_acme_and_globex().await?;
+                for tenant in ["acme", "globex"] {
+                    run(tenant_id(tenant), || execute::<Order>(1)).await?;
+                    run(tenant_id(tenant), || position(tenant, LIMITS)).await?;
+                    run(tenant_id(tenant), || execute::<Order>(2)).await?;
+                }
+                let (step, release) = hold_a_round_of_acme().await;
+
+                let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
+                laravel::task::sleep(Duration::from_millis(200)).await;
+                let waited = !delete.is_finished();
+                release.notify_one();
+                let step = step.await?;
+                let deleted = delete.await?;
+
+                if mode == Mode::OneDatabase && snapshot_isolation().await? {
+                    let error = deleted.expect_err("MariaDB stops the delete");
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("Record has changed since last read"),
+                        "\nTenantry 0.12.1 reads the tenant's generation without a lock before it \
+                         deletes the tenant's rows. That read gives its transaction a snapshot, so \
+                         MariaDB, with snapshot isolation, stops the delete of a row that another \
+                         transaction changed since: here the head of the open round. A Tenantry \
+                         that reads the generation with a lock gives no snapshot, and its delete \
+                         waits for the round. Then expect the delete to succeed here.\n{error}\n"
+                    );
+                    tenants::delete(tenant_id("acme")).await?;
+                } else {
+                    deleted.unwrap_or_else(|error| panic!("{mode:?}: {error}"));
+                    assert!(waited, "the delete waits for the round: {mode:?}");
+                }
+
+                if mode == Mode::OneDatabase {
+                    assert_eq!(
+                        step?,
+                        Round::Moved {
+                            events: 1,
+                            removed: 0,
+                            full: false
+                        }
+                    );
+                    assert_eq!(central(|| order_rows("acme")).await?, (vec![], 0));
+                }
+                let globex = run(tenant_id("globex"), || order_rows("globex")).await?;
+                assert_eq!(globex, (vec![1], 3), "{mode:?}");
+                Ok(())
+            })
+            .await;
+    }
+}
+
+#[laravel::test]
+async fn a_step_during_the_delete_of_its_tenant_ends_at_once_and_the_delete_never_fails() {
+    let deployment = Deployment::new("order_during_delete", Mode::OneDatabase);
+    deployment
+        .run(deployment.app(|app| app), async || {
+            if deployment.server.is_none() {
+                return Ok(());
+            }
+            create_acme_and_globex().await?;
+            for total in [1, 2] {
+                run(tenant_id("acme"), || execute::<Order>(total)).await?;
+            }
+            run(tenant_id("acme"), || position("acme", LIMITS)).await?;
+            run(tenant_id("acme"), || execute::<Order>(3)).await?;
+            let (holding, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            let domain = laravel::task::spawn({
+                let (holding, release) = (Arc::clone(&holding), Arc::clone(&release));
+                central(move || {
+                    db::transaction(async move |_| {
+                        db::table("domains")
+                            .select(["tenant_id"])
+                            .filter(col("tenant_id").eq("acme"))
+                            .lock_for_update()
+                            .get::<(String,)>()
+                            .await?;
+                        holding.notify_one();
+                        release.notified().await;
+                        Ok(())
+                    })
+                })
+            });
+            holding.notified().await;
+
+            let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
+            until_the_delete_waits(&delete).await?;
+            let during = tokio::select! {
+                during = central(|| position("acme", LIMITS)) => during?,
+                () = laravel::task::sleep(Duration::from_secs(5)) => panic!("the step waits"),
+            };
+            release.notify_one();
+            domain.await??;
+            delete.await??;
+
+            assert_eq!(during.end, End::Held, "{during:?}");
+            assert_eq!(central(|| order_rows("acme")).await?, (vec![], 0));
+            Ok(())
+        })
+        .await;
+}
+
+/// Whether MariaDB checks each row that a transaction writes against its snapshot, as it does from
+/// 11.6.2 unless `innodb_snapshot_isolation` is off.
+async fn snapshot_isolation() -> laravel::Result<bool> {
+    let connection = db::default_connection()?;
+    if connection.driver() != Driver::MariaDb {
+        return Ok(false);
+    }
+    let on = connection
+        .query("SELECT @@innodb_snapshot_isolation")
+        .scalar::<i64>()
+        .await?;
+    Ok(on == Some(1))
 }

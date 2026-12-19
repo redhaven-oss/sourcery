@@ -245,3 +245,35 @@ async fn after_the_snapshot_conflict_of_mariadb_execute_waits_before_it_tries_ag
     assert_eq!(stored("7").await?, [(1, "order.placed".to_owned())]);
     Ok(())
 }
+
+#[laravel::test(app = common::create)]
+async fn a_unique_violation_after_the_events_is_the_database_s_error_and_no_conflict()
+-> laravel::Result<()> {
+    let base = unique_violation().await;
+    let errors = std::sync::Mutex::new(vec![base]);
+    db::manager().before_executing(move |query| {
+        let sql = query.sql.to_ascii_lowercase();
+        let mut errors = errors.lock().unwrap();
+        if !(sql.starts_with("insert") && sql.contains("sourcery_unpositioned"))
+            || errors.is_empty()
+        {
+            return Ok(());
+        }
+        Err(errors.remove(0))
+    });
+    let runs = AtomicUsize::new(0);
+
+    let error = stream::<Order>("7")
+        .execute(counted(&runs))
+        .await
+        .expect_err("the insert of the rows without a position fails");
+
+    assert!(db::is_unique_violation(&error), "{error}");
+    assert!(
+        error.downcast_ref::<Error>().is_none(),
+        "no conflict: {error}"
+    );
+    assert_eq!(runs.load(Ordering::Relaxed), 1, "no second run");
+    assert_eq!(stored("7").await?, Vec::<(i64, String)>::new());
+    Ok(())
+}

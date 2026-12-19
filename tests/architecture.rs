@@ -1,6 +1,6 @@
 //! Rules for the shape of `src/`, read from its syntax. Each failure says how to fix it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use proc_macro2::{LineColumn, TokenStream, TokenTree};
@@ -9,7 +9,15 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 6] = ["event", "aggregate", "error", "tenant", "store", "testing"];
+const LAYERS: [&str; 7] = [
+    "event",
+    "aggregate",
+    "error",
+    "tenant",
+    "order",
+    "store",
+    "testing",
+];
 
 /// The framework's surfaces and the crates of `crates/`, with the only modules that use each one,
 /// and what the others do instead.
@@ -22,9 +30,10 @@ const SURFACES: [(&str, &[&str], &str); 6] = [
     ),
     (
         "laravel::db",
-        &["store"],
-        "Only `src/store.rs` reaches the database. Add what you need to it, and give the other \
-         modules plain values, such as an aggregate's state.",
+        &["order", "store"],
+        "Only `src/store.rs`, with the streams, and `src/order.rs`, with the order of each \
+         tenant's events, reach the database. Add what you need to one of them, and give the \
+         other modules plain values, such as an aggregate's state.",
     ),
     (
         "redhaven_tenant",
@@ -406,6 +415,177 @@ fn each_package_outside_the_workspace_is_never_published_and_scripts_check_tests
         "\nA package that `exclude` of `[workspace]` in Cargo.toml names:\n{}\n",
         broken.join("\n"),
     );
+}
+
+#[test]
+fn the_order_model_names_functions_that_src_has() {
+    let functions = functions();
+    let missing: Vec<_> = Model::read()
+        .named
+        .into_iter()
+        .filter(|name| !functions.contains_key(name))
+        .collect();
+
+    assert!(
+        missing.is_empty(),
+        "\ntests/order_model.rs models {}, which src/ no longer has. Change the statements of the \
+         model to match the code, then name the functions that they model now.\n",
+        missing.join(", "),
+    );
+}
+
+#[test]
+fn the_order_model_has_the_awaits_of_src() {
+    let functions = functions();
+    let model = Model::read();
+    let mut broken = Vec::new();
+    for name in &model.named {
+        let Some(Function { awaits: code, .. }) = functions.get(name) else {
+            continue;
+        };
+        match model.awaits.get(name) {
+            None => broken.push(format!(
+                "tests/order_model.rs models `{name}`, and `AWAITS` doesn't have it. Check that \
+                 the statements of the model match its `.await`s, then add it: \
+                 (\"{name}\", &{code:?})."
+            )),
+            Some(modeled) if modeled != code => broken.push(format!(
+                "`{name}` awaits {code:?} in src/. The model in tests/order_model.rs is of \
+                 {modeled:?}. Another task can run at each `.await`, so the model has a statement \
+                 for each. Change the statements of the model to match the code, then set its \
+                 entry in `AWAITS`."
+            )),
+            Some(_) => {}
+        }
+    }
+    for name in model
+        .awaits
+        .keys()
+        .filter(|name| !model.named.contains(*name))
+    {
+        broken.push(format!(
+            "`AWAITS` in tests/order_model.rs has `{name}`, and no doc of the model names it. \
+             Name it in the doc of the statement that models it, or remove it from `AWAITS`."
+        ));
+    }
+
+    assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
+}
+
+#[test]
+fn each_async_call_of_the_order_model_is_in_it_or_outside_it() {
+    let functions = functions();
+    let model = Model::read();
+    let mut broken = Vec::new();
+    let mut called = BTreeSet::new();
+    for name in &model.named {
+        let Some(function) = functions.get(name) else {
+            continue;
+        };
+        for call in &function.calls {
+            called.insert(call);
+            if !model.named.contains(call) && !model.outside.contains_key(call) {
+                broken.push(format!(
+                    "`{name}` calls `{call}`, an `async fn` of src/, and tests/order_model.rs \
+                     neither models it nor has it in `OUTSIDE_THE_MODEL`. Another task can run at \
+                     each `.await` inside it, such as one that takes a lock. If that task can \
+                     change what the model checks, model it: name `{call}` in the doc of the \
+                     statement that models it, and add its `.await`s to `AWAITS`. Else add it to \
+                     `OUTSIDE_THE_MODEL`, with why."
+                ));
+            }
+        }
+    }
+    for name in model.outside.keys() {
+        if model.named.contains(name) {
+            broken.push(format!(
+                "`OUTSIDE_THE_MODEL` in tests/order_model.rs has `{name}`, and a doc of the model \
+                 names it. A function is in the model or outside it. Remove it from \
+                 `OUTSIDE_THE_MODEL`, or its name from the doc."
+            ));
+        } else if !called.contains(name) {
+            broken.push(format!(
+                "`OUTSIDE_THE_MODEL` in tests/order_model.rs has `{name}`, and no function of the \
+                 model calls it. Remove it from `OUTSIDE_THE_MODEL`."
+            ));
+        }
+    }
+
+    assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
+}
+
+#[test]
+fn each_statement_of_the_order_model_names_the_tests_that_prove_what_it_takes_of_it() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let text = fs::read_to_string(format!("{root}/tests/order_model.rs"))
+        .expect("tests/order_model.rs is readable");
+    let file = syn::parse_file(&text).expect("tests/order_model.rs parses");
+    let statements: BTreeSet<String> = file
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Enum(item) if item.ident == "At" => Some(
+                item.variants
+                    .iter()
+                    .map(|variant| variant.ident.to_string())
+                    .filter(|name| name != "Done")
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .expect("tests/order_model.rs has `enum At`");
+    let list = file
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Const(item) if item.ident == "LOCKS" => Some(&*item.expr),
+            _ => None,
+        })
+        .expect("tests/order_model.rs has `const LOCKS`");
+    let mut broken = Vec::new();
+    let mut proved = BTreeSet::new();
+    for entry in array(list, "`LOCKS`") {
+        let syn::Expr::Tuple(tuple) = entry else {
+            panic!("an entry of `LOCKS` is a triple");
+        };
+        let [statement, _, tests] = [&tuple.elems[0], &tuple.elems[1], &tuple.elems[2]];
+        let statement = string(statement);
+        if !statements.contains(&statement) {
+            broken.push(format!(
+                "`LOCKS` in tests/order_model.rs has `{statement}`, which `At` doesn't have. \
+                 Remove its entry, or name the statement as `At` does."
+            ));
+        }
+        let tests = array(tests, "the tests of an entry of `LOCKS`");
+        if tests.is_empty() {
+            broken.push(format!(
+                "`LOCKS` names no test for `{statement}`. Name the test on a real server that \
+                 proves what the model takes of it."
+            ));
+        }
+        for proof in tests {
+            let proof = string(proof);
+            let (path, name) = proof.split_once("::").expect("a test is `path::name`");
+            let found = fs::read_to_string(format!("{root}/{path}"))
+                .is_ok_and(|text| text.contains(&format!("fn {name}(")));
+            if !found {
+                broken.push(format!(
+                    "`LOCKS` names `{proof}` for `{statement}`, and {path} has no such test. Name \
+                     a test that proves what the model takes of the statement, on each server."
+                ));
+            }
+        }
+        proved.insert(statement);
+    }
+    for statement in statements.difference(&proved) {
+        broken.push(format!(
+            "`At::{statement}` of tests/order_model.rs has no entry in `LOCKS`. The model takes \
+             what the statement locks, waits for, and sees: write a test that proves it on \
+             PostgreSQL, MySQL and MariaDB, and name it in `LOCKS`, with what it proves."
+        ));
+    }
+
+    assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
 }
 
 fn layer(module: &str) -> usize {
@@ -984,5 +1164,345 @@ impl Visit<'_> for Unmutated {
             }
         }
         visit::visit_expr_struct(self, expr);
+    }
+}
+
+/// What `tests/order_model.rs` says of src/.
+struct Model {
+    /// Each `module::function` or `module::Type::method` of src/ in a doc of the model.
+    named: BTreeSet<String>,
+    /// Its `AWAITS`: each function, with the calls that it awaits, as `Functions` finds them.
+    awaits: BTreeMap<String, Vec<String>>,
+    /// Its `OUTSIDE_THE_MODEL`: each function, with why the model has no statement of it.
+    outside: BTreeMap<String, String>,
+}
+
+impl Model {
+    fn read() -> Self {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/order_model.rs");
+        let text = fs::read_to_string(path).expect("tests/order_model.rs is readable");
+        let docs: Vec<&str> = text
+            .lines()
+            .filter(|line| line.trim_start().starts_with("//"))
+            .collect();
+        let named: BTreeSet<String> = docs
+            .join("\n")
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|path| {
+                let mut segments = path.split("::");
+                let module = segments.next().unwrap_or_default();
+                let rest: Vec<_> = segments.collect();
+                LAYERS.contains(&module)
+                    && (1..=2).contains(&rest.len())
+                    && rest.iter().all(|segment| {
+                        !segment.is_empty()
+                            && segment.chars().all(|c| c == '_' || c.is_alphanumeric())
+                    })
+            })
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            !named.is_empty(),
+            "tests/order_model.rs names no function of src/"
+        );
+
+        let file = syn::parse_file(&text).expect("tests/order_model.rs parses");
+        let awaits = pairs(&file, "AWAITS")
+            .into_iter()
+            .map(|(name, awaits)| {
+                let awaits = array(awaits, "an entry of `AWAITS`")
+                    .into_iter()
+                    .map(string);
+                (name, awaits.collect())
+            })
+            .collect();
+        let outside = pairs(&file, "OUTSIDE_THE_MODEL")
+            .into_iter()
+            .map(|(name, why)| (name, string(why)))
+            .collect();
+
+        Self {
+            named,
+            awaits,
+            outside,
+        }
+    }
+}
+
+/// The entries of `const name: &[(&str, ..)]` in `file`, each with its string first.
+fn pairs<'a>(file: &'a syn::File, name: &str) -> Vec<(String, &'a syn::Expr)> {
+    let list = file
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Const(item) if item.ident == name => Some(&*item.expr),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("tests/order_model.rs has `const {name}`"));
+    array(list, &format!("`{name}`"))
+        .iter()
+        .map(|entry| match entry {
+            syn::Expr::Tuple(tuple) if tuple.elems.len() == 2 => {
+                (string(&tuple.elems[0]), &tuple.elems[1])
+            }
+            _ => panic!("an entry of `{name}` is a pair"),
+        })
+        .collect()
+}
+
+/// The elements of `&[...]`. `what` names `expr` in the panic when it is something else.
+fn array<'a>(expr: &'a syn::Expr, what: &str) -> Vec<&'a syn::Expr> {
+    if let syn::Expr::Reference(reference) = expr
+        && let syn::Expr::Array(array) = &*reference.expr
+    {
+        return array.elems.iter().collect();
+    }
+    panic!("{what} is `&[...]`");
+}
+
+/// The text of a string literal of `tests/order_model.rs`.
+fn string(expr: &syn::Expr) -> String {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(text),
+            ..
+        }) => text.value(),
+        _ => panic!(
+            "tests/order_model.rs:{} has no string where tests/architecture.rs reads one",
+            expr.span().start().line
+        ),
+    }
+}
+
+/// A function of src/.
+struct Function {
+    /// The calls that it awaits, as `Functions` finds them.
+    awaits: Vec<String>,
+    /// Each `async fn` of src/ that it calls by its path, as `module::function`. A method call
+    /// isn't there: the syntax doesn't say its type.
+    calls: BTreeSet<String>,
+}
+
+/// Each function of src/, as `module::function` or `module::Type::method`.
+fn functions() -> BTreeMap<String, Function> {
+    let mut found = Vec::new();
+    let mut root = BTreeMap::new();
+    let mut imported = BTreeMap::new();
+    for (module, text) in files() {
+        let file = syn::parse_file(&text).expect("a file of src/ parses");
+        if module == "lib" {
+            root = root_names(&file);
+        }
+        let mut functions = Functions::default();
+        functions.visit_file(&file);
+        imported.insert(module.clone(), file);
+        found.extend(
+            functions
+                .found
+                .into_iter()
+                .map(|(name, function)| (module.clone(), name, function)),
+        );
+    }
+    let imports: BTreeMap<String, BTreeMap<String, String>> = imported
+        .iter()
+        .map(|(module, file)| (module.clone(), imports(file, &root)))
+        .collect();
+    let asynchronous: BTreeSet<String> = found
+        .iter()
+        .filter(|(.., function)| function.is_async)
+        .map(|(module, name, _)| format!("{module}::{name}"))
+        .collect();
+
+    found
+        .into_iter()
+        .map(|(module, name, function)| {
+            let calls = function
+                .paths
+                .iter()
+                .map(|path| resolve(path, &module, &imports[&module], &root))
+                .filter(|call| asynchronous.contains(call))
+                .collect();
+            let function = Function {
+                awaits: function.awaits,
+                calls,
+            };
+            (format!("{module}::{name}"), function)
+        })
+        .collect()
+}
+
+/// The names that a file takes from the crate with `use crate::...`, each as
+/// `module::function`, such as `order::add` for `add`.
+fn imports(file: &syn::File, root: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let paths = file.items.iter().flat_map(|item| match item {
+        Item::Use(item) => expand(&item.tree),
+        _ => Vec::new(),
+    });
+    paths
+        .filter_map(|path| match path.as_slice() {
+            [first, ..] if first != "crate" => None,
+            [_, name] => root
+                .get(name)
+                .map(|module| (name.clone(), format!("{module}::{name}"))),
+            [_, rest @ .., name] => Some((name.clone(), format!("{}::{name}", rest.join("::")))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The function of src/ that `path` names in `module`, as `module::function`.
+fn resolve(
+    path: &[String],
+    module: &str,
+    imports: &BTreeMap<String, String>,
+    root: &BTreeMap<String, String>,
+) -> String {
+    match path {
+        [first, name] if first == "crate" => root
+            .get(name)
+            .map_or_else(String::new, |module| format!("{module}::{name}")),
+        [first, rest @ ..] if first == "crate" => rest.join("::"),
+        [first, _, ..] if LAYERS.contains(&first.as_str()) => path.join("::"),
+        [name] => imports
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| format!("{module}::{name}")),
+        _ => format!("{module}::{}", path.join("::")),
+    }
+}
+
+/// The functions of a file, outside its tests, as `function` or `Type::method`. Each has the
+/// calls that it awaits, in the order of the code: `has_work` for `has_work(tenant).await`,
+/// `insert` for `db::table(..).insert(rows).await`, and `transaction(round)` for
+/// `db::transaction(async |_| round(..).await).await`.
+#[derive(Default)]
+struct Functions {
+    found: BTreeMap<String, Found>,
+    /// The function that the visit is in, innermost last.
+    within: Vec<String>,
+    /// The type of the `impl` that the visit is in.
+    of_type: Option<String>,
+}
+
+/// What `Functions` finds in one function.
+#[derive(Default)]
+struct Found {
+    is_async: bool,
+    awaits: Vec<String>,
+    /// The path of each call, such as `["order", "add"]`. `Self` is the type of the `impl`.
+    paths: Vec<Vec<String>>,
+}
+
+impl Functions {
+    fn enter(&mut self, name: String, is_async: bool) {
+        self.found.entry(name.clone()).or_default().is_async = is_async;
+        self.within.push(name);
+    }
+}
+
+/// The name of the call that `expr` awaits.
+fn awaited(expr: &syn::Expr) -> String {
+    match expr {
+        syn::Expr::MethodCall(call) => call.method.to_string(),
+        syn::Expr::Call(call) => {
+            let name = match &*call.func {
+                syn::Expr::Path(path) => last(&path.path),
+                _ => "call".to_owned(),
+            };
+            let inner = call.args.iter().find_map(|argument| match argument {
+                syn::Expr::Closure(closure) => first_await(&closure.body),
+                _ => None,
+            });
+            match inner {
+                Some(inner) => format!("{name}({inner})"),
+                None => name,
+            }
+        }
+        syn::Expr::Paren(paren) => awaited(&paren.expr),
+        syn::Expr::Path(path) => last(&path.path),
+        _ => "async".to_owned(),
+    }
+}
+
+/// The name of the first call that `expr` awaits.
+fn first_await(expr: &syn::Expr) -> Option<String> {
+    #[derive(Default)]
+    struct First(Option<String>);
+
+    impl Visit<'_> for First {
+        fn visit_expr_await(&mut self, expr: &syn::ExprAwait) {
+            if self.0.is_none() {
+                self.0 = Some(awaited(&expr.base));
+            }
+        }
+    }
+
+    let mut first = First::default();
+    first.visit_expr(expr);
+    first.0
+}
+
+impl Visit<'_> for Functions {
+    fn visit_item_mod(&mut self, item: &syn::ItemMod) {
+        if item.ident != "tests" {
+            visit::visit_item_mod(self, item);
+        }
+    }
+
+    fn visit_item_impl(&mut self, item: &syn::ItemImpl) {
+        let of_type = match &*item.self_ty {
+            syn::Type::Path(path) => path.path.segments.last().map(|last| last.ident.to_string()),
+            _ => None,
+        };
+        let outer = std::mem::replace(&mut self.of_type, of_type);
+        visit::visit_item_impl(self, item);
+        self.of_type = outer;
+    }
+
+    fn visit_item_fn(&mut self, item: &syn::ItemFn) {
+        self.enter(item.sig.ident.to_string(), item.sig.asyncness.is_some());
+        visit::visit_item_fn(self, item);
+        self.within.pop();
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &syn::ImplItemFn) {
+        let name = item.sig.ident.to_string();
+        let name = match &self.of_type {
+            Some(of_type) => format!("{of_type}::{name}"),
+            None => name,
+        };
+        self.enter(name, item.sig.asyncness.is_some());
+        visit::visit_impl_item_fn(self, item);
+        self.within.pop();
+    }
+
+    fn visit_expr_await(&mut self, expr: &syn::ExprAwait) {
+        if let Some(function) = self.within.last() {
+            let call = awaited(&expr.base);
+            let found = self.found.entry(function.clone()).or_default();
+            found.awaits.push(call);
+        }
+        visit::visit_expr_await(self, expr);
+    }
+
+    fn visit_expr_call(&mut self, call: &syn::ExprCall) {
+        if let (syn::Expr::Path(callee), Some(function)) = (&*call.func, self.within.last()) {
+            let mut path: Vec<String> = callee
+                .path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect();
+            if let (Some(first), Some(of_type)) = (path.first_mut(), &self.of_type)
+                && first == "Self"
+            {
+                first.clone_from(of_type);
+            }
+            let found = self.found.entry(function.clone()).or_default();
+            found.paths.push(path);
+        }
+        visit::visit_expr_call(self, call);
     }
 }
