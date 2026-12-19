@@ -74,7 +74,7 @@ const PAUSE_MICROSECONDS: u64 = 4_000;
 /// | `tenant_id` | The ID of the tenant |
 /// | `projector` | The projector's stored name, of 128 characters at most |
 /// | `position` | The last position that the projector passed, from 0 |
-/// | `event_id` | The ID of the event at `position`, or none at 0 |
+/// | `event_id` | The ID of the event at `position`, or none at 0. A run checks it against the order |
 /// | `attempts` | How many times the handler failed at the event after `position` |
 /// | `last_error` | The error of the last failure, of 1000 characters at most |
 /// | `next_attempt_at` | When the next attempt may start, in milliseconds since 1970 by the database's clock |

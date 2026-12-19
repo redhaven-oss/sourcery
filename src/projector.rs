@@ -33,7 +33,9 @@ pub struct Recorded {
     pub version: i64,
     /// The event's position: its place in its tenant's order, from 1.
     pub position: i64,
-    /// When the event was appended, from `laravel::now()`.
+    /// When the event was appended, from `laravel::now()` on the application's server. It doesn't
+    /// follow the order of the positions: a later position can have an earlier time, as when the
+    /// clocks of two servers differ.
     pub appended_at: Timestamp,
 }
 
@@ -145,7 +147,7 @@ enum Round {
 
 enum Batch {
     Handled { events: u64, position: i64 },
-    Restarted,
+    NotInOrder(Error),
     Ended(Ended),
 }
 
@@ -231,13 +233,45 @@ pub async fn run(projector: &str, tenant: &str, limits: Limits) -> laravel::Resu
 /// [`Error::ProjectorInTransaction`] inside a transaction, [`Error::UnknownProjector`],
 /// [`Error::SameProjectorName`], or the database's error.
 pub async fn restart(projector: &str, tenant: &str) -> laravel::Result<()> {
+    clear(projector, tenant, false).await
+}
+
+/// Moves the checkpoint of the projector with the stored name `projector` for the tenant `tenant`
+/// to position 0, and clears its failure and its stop, so that its next run handles each event of
+/// the tenant from the first. It changes no table of the projector. A later release replays
+/// projectors with it. A tenant without a checkpoint keeps none.
+///
+/// # Errors
+///
+/// [`Error::ProjectorInTransaction`] inside a transaction, [`Error::UnknownProjector`],
+/// [`Error::SameProjectorName`], or the database's error.
+pub async fn start_over(projector: &str, tenant: &str) -> laravel::Result<()> {
+    clear(projector, tenant, true).await
+}
+
+async fn clear(projector: &str, tenant: &str, from_0: bool) -> laravel::Result<()> {
     if db::in_transaction()? {
         return Err(Error::ProjectorInTransaction.into());
     }
     let projector = find(projector)?;
-    if exists(tenant, projector.name).await? {
-        db::table(CHECKPOINTS)
-            .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name))
+    if !exists(tenant, projector.name).await? {
+        return Ok(());
+    }
+    let checkpoint =
+        db::table(CHECKPOINTS).filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name));
+    if from_0 {
+        checkpoint
+            .update(values! {
+                position: 0_i64,
+                event_id: None::<Uuid>,
+                attempts: 0_i32,
+                last_error: None::<String>,
+                next_attempt_at: None::<i64>,
+                stopped: false,
+            })
+            .await?;
+    } else {
+        checkpoint
             .update(values! {
                 attempts: 0_i32,
                 last_error: None::<String>,
@@ -276,11 +310,12 @@ async fn round(projector: &'static Projector, tenant: &str, events: u64) -> lara
                     end,
                 });
             }
-            Ok(Batch::Restarted) => {
-                limit = events;
-                expected = None;
-                failure = None;
-                continue;
+            Ok(Batch::NotInOrder(report)) => {
+                laravel::report(report);
+                return Ok(Round::Ended {
+                    events: 0,
+                    end: Ended::Stopped,
+                });
             }
             Ok(Batch::Ended(end)) => return Ok(Round::Ended { events: 0, end }),
             Err(error) => error,
@@ -318,28 +353,26 @@ async fn round_of(
     let Some(checkpoint) = lock(tenant, projector.name).await? else {
         return Ok(Batch::Ended(Ended::Held));
     };
-    let start = checkpoint.position;
-    if start > 0 && order::event_at(tenant, start).await? != checkpoint.event {
-        db::table(CHECKPOINTS)
-            .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name))
-            .update(values! {
-                position: 0_i64,
-                event_id: None::<Uuid>,
-                attempts: 0_i32,
-                last_error: None::<String>,
-                next_attempt_at: None::<i64>,
-                stopped: false,
-            })
-            .await?;
-        return Ok(Batch::Restarted);
-    }
     if checkpoint.stopped {
         return Ok(Batch::Ended(Ended::Stopped));
     }
-    if checkpoint
-        .next_attempt_at
-        .is_some_and(|at| at > checkpoint.clock)
-    {
+    let start = checkpoint.position;
+    if start > 0 && order::event_at(tenant, start).await? != checkpoint.event {
+        let report = Error::CheckpointNotInOrder {
+            projector: projector.name,
+            tenant: tenant.to_owned(),
+            position: start,
+        };
+        db::table(CHECKPOINTS)
+            .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name))
+            .update(values! {
+                last_error: bounded(&report.to_string()).as_str(),
+                stopped: true,
+            })
+            .await?;
+        return Ok(Batch::NotInOrder(report));
+    }
+    if waits(checkpoint.next_attempt_at, checkpoint.clock) {
         return Ok(Batch::Ended(Ended::Waits));
     }
     if expected.is_some_and(|expected| expected != start) {
@@ -423,7 +456,7 @@ async fn record(
         }
         let attempts = checkpoint.attempts + 1;
         let stopped = stop || attempts >= MOST_ATTEMPTS;
-        let error: String = failure.chars().take(LONGEST_ERROR).collect();
+        let error = bounded(&failure);
         db::table(CHECKPOINTS)
             .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name))
             .update(values! {
@@ -522,6 +555,14 @@ async fn create(tenant: &str, projector: &str) -> laravel::Result<()> {
     }
 }
 
+fn bounded(error: &str) -> String {
+    error.chars().take(LONGEST_ERROR).collect()
+}
+
+fn waits(next_attempt_at: Option<i64>, clock: i64) -> bool {
+    next_attempt_at.is_some_and(|at| at > clock)
+}
+
 fn wait(attempts: u32) -> i64 {
     let doublings = attempts.saturating_sub(1).min(31);
     FIRST_WAIT_MILLISECONDS
@@ -565,6 +606,14 @@ mod tests {
         );
         assert_eq!(wait(0), 1_000);
         assert_eq!(wait(u32::MAX), 300_000);
+    }
+
+    #[test]
+    fn the_next_attempt_may_start_at_its_time_since_the_checkpoint_says_when_it_may_start() {
+        assert!(waits(Some(1_001), 1_000));
+        assert!(!waits(Some(1_000), 1_000));
+        assert!(!waits(Some(999), 1_000));
+        assert!(!waits(None, 1_000));
     }
 
     #[test]

@@ -266,9 +266,12 @@
 //! handler that writes a row that another transaction changed since gets error 1020. The run ends
 //! as busy, and the next one runs the round again.
 //!
-//! A checkpoint keeps the ID of the event at its position. When the order no longer holds that
-//! event there, as for a new tenant with the ID of a deleted one, the projector starts again from
-//! the first event of the tenant.
+//! A checkpoint keeps the ID of the event at its position. When the order holds another event
+//! there, or none, the projector stops for the tenant at once. Sourcery reports
+//! [`Error::CheckpointNotInOrder`] through `laravel::report`, once. A run that raced the delete
+//! of a tenant leaves such a checkpoint for a new tenant with the same ID, with rows in the
+//! projector's tables. So does a writer other than Sourcery that changes `sourcery_positions`.
+//! Delete the projector's rows of the tenant, then start the projector over from position 0.
 //!
 //! # Tenants
 //!
@@ -395,7 +398,7 @@ pub mod __private {
     };
     pub use crate::projector::{
         Ended, Handle, Handled, Handling, Projector, Ran, handled, inventory, projectors, restart,
-        run,
+        run, start_over,
     };
     pub use serde_json;
 }

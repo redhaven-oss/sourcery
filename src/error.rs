@@ -272,6 +272,28 @@ pub enum Error {
         /// The error of its last attempt.
         error: String,
     },
+    /// The checkpoint of a projector is at a position whose event isn't the one that the projector
+    /// passed there. Sourcery stops the projector for the tenant, and reports it once, through
+    /// `laravel::report`.
+    ///
+    /// A run that raced the delete of a tenant leaves such a checkpoint for a new tenant with the
+    /// same ID, and rows in the projector's tables. A writer other than Sourcery that changes
+    /// `sourcery_positions` leaves one too.
+    #[error(
+        "the checkpoint of the projector `{projector}` for the tenant `{tenant}` is at position \
+         {position}, but the tenant's order holds another event there, or none: a run raced the \
+         delete of a tenant with this ID, or a writer other than Sourcery changed \
+         `sourcery_positions`; delete the projector's rows of the tenant, then start the \
+         projector over for the tenant, from position 0"
+    )]
+    CheckpointNotInOrder {
+        /// The stored name of the projector.
+        projector: &'static str,
+        /// The tenant's ID. It is empty for the events of no tenant.
+        tenant: String,
+        /// The position of the checkpoint.
+        position: i64,
+    },
     /// A stored payload doesn't deserialize into the struct of its event.
     #[error(
         "a stream of `{aggregate}` holds an event `{event}` whose payload doesn't deserialize into \

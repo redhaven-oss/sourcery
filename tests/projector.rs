@@ -16,7 +16,7 @@ use common::{Order, OrderError, OrderEvent, OrderPlaced, OrderShipped, server_er
 use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::testing::prelude::*;
 use redhaven_sourcery::__private::{
-    Ended, LIMITS, Limits, Ran, Round, position, restart, round, run,
+    Ended, LIMITS, Limits, Ran, Round, position, restart, round, run, start_over,
 };
 use redhaven_sourcery::{Aggregate, Error, Event, EventSet, Recorded, projector, stream};
 use redhaven_tenant::{Current, Id};
@@ -712,7 +712,7 @@ async fn a_gap_in_the_order_stops_the_projector_and_is_reported_once() {
 }
 
 #[laravel::test]
-async fn a_checkpoint_whose_event_left_the_order_starts_again_from_position_0() {
+async fn a_checkpoint_whose_event_left_its_position_stops_the_projector_and_is_reported_once() {
     deployed("projector_reused", async || {
         append::<Order>("reused", "1", 2, false).await?;
         append::<Order>("reused_2", "1", 1, false).await?;
@@ -720,40 +720,68 @@ async fn a_checkpoint_whose_event_left_the_order_starts_again_from_position_0() 
         drain("reused_2").await?;
         assert_eq!(run("sales", "reused", LIMITS).await?, ran(2, Ended::Done));
         assert_eq!(run("sales", "reused_2", LIMITS).await?, ran(1, Ended::Done));
-        fail("reused", "sales", 1, u32::MAX);
-        time_passes("reused", "sales").await?;
-        for table in [
-            "sourcery_events",
-            "sourcery_positions",
-            "sourcery_heads",
-            "projected",
-        ] {
+        for table in ["sourcery_events", "sourcery_positions", "sourcery_heads"] {
             db::table(table)
                 .filter(col("tenant_id").eq("reused"))
                 .delete()
                 .await?;
         }
-
-        db::table("sourcery_checkpoints")
-            .insert(values! {
-                tenant_id: "reused",
-                projector: "shipments",
-                position: 0_i64,
-                attempts: 3_i32,
-                stopped: true,
-            })
-            .await?;
-        let shipments = checkpoint_of("reused", "shipments").await?;
-        assert_eq!(run("sales", "reused", LIMITS).await?, ran(0, Ended::Done));
-        assert_eq!(checkpoint_of("reused", "sales").await?, Checkpoint::at(0));
-        assert_eq!(checkpoint_of("reused_2", "sales").await?, Checkpoint::at(1));
-        assert_eq!(checkpoint_of("reused", "shipments").await?, shipments);
-        fail("reused", "sales", 1, 0);
-        append::<Order>("reused", "2", 1, false).await?;
+        append::<Order>("reused", "2", 3, false).await?;
         drain("reused").await?;
-        assert_eq!(run("sales", "reused", LIMITS).await?, ran(1, Ended::Done));
-        let row = (1, "order".to_owned(), "2".to_owned(), 1);
-        assert_eq!(projected("reused", "sales").await?, [row]);
+
+        assert_eq!(
+            run("sales", "reused", LIMITS).await?,
+            ran(0, Ended::Stopped)
+        );
+        let message = "the checkpoint of the projector `sales` for the tenant `reused` is at \
+                       position 2, but the tenant's order holds another event there, or none: a \
+                       run raced the delete of a tenant with this ID, or a writer other than \
+                       Sourcery changed `sourcery_positions`; delete the projector's rows of the \
+                       tenant, then start the projector over for the tenant, from position 0";
+        assert_eq!(reported("reused"), [message]);
+        let stopped = Checkpoint {
+            last_error: Some(message.to_owned()),
+            stopped: true,
+            ..Checkpoint::at(2)
+        };
+        assert_eq!(checkpoint_of("reused", "sales").await?, stopped);
+        assert_eq!(
+            run("sales", "reused", LIMITS).await?,
+            ran(0, Ended::Stopped)
+        );
+        assert_eq!(reported("reused").len(), 1);
+        assert_eq!(checkpoint_of("reused_2", "sales").await?, Checkpoint::at(1));
+        let streams = async || -> laravel::Result<Vec<String>> {
+            let rows = projected("reused", "sales").await?;
+            Ok(rows.into_iter().map(|(_, _, stream, _)| stream).collect())
+        };
+        assert_eq!(streams().await?, ["1", "1"]);
+
+        db::table("projected")
+            .filter(col("tenant_id").eq("reused"))
+            .delete()
+            .await?;
+        start_over("sales", "reused").await?;
+        assert_eq!(checkpoint_of("reused", "sales").await?, Checkpoint::at(0));
+        assert_eq!(run("sales", "reused", LIMITS).await?, ran(3, Ended::Done));
+        assert_eq!(positions("reused", "sales").await?, from_1(3));
+        assert_eq!(streams().await?, ["2", "2", "2"]);
+
+        db::table("sourcery_positions")
+            .filter(col("tenant_id").eq("reused_2") & col("position").eq(1_i64))
+            .delete()
+            .await?;
+        assert_eq!(
+            run("sales", "reused_2", LIMITS).await?,
+            ran(0, Ended::Stopped)
+        );
+        let reports = reported("reused_2");
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0].contains("is at position 1, but"), "{reports:?}");
+        assert_eq!(checkpoint_of("reused", "sales").await?, Checkpoint::at(3));
+
+        start_over("sales", "nobody_else").await?;
+        assert_eq!(checkpoint("nobody_else", "sales").await?, None);
         Ok(())
     })
     .await;

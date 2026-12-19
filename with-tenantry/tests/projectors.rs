@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use common::*;
 use laravel::db::{self, Driver, col, values};
-use redhaven_sourcery::__private::{Ended, LIMITS, Ran, position, run as project};
+use redhaven_sourcery::__private::{Ended, LIMITS, Ran, position, run as project, start_over};
 use redhaven_sourcery::{Recorded, projector, stream};
 use redhaven_tenantry::{central, run, tenants};
 use tokio::sync::Notify;
@@ -313,50 +313,21 @@ async fn the_delete_of_a_tenant_during_a_round_that_holds_its_checkpoint_succeed
 
 #[laravel::test]
 async fn a_first_run_during_the_delete_of_its_tenant_leaves_no_checkpoint_that_skips_an_event() {
+    static REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let deployment = Deployment::new("projector_first", Mode::OneDatabase);
+    let app = deployment.app(|app| {
+        app.with_errors(|errors, _| {
+            errors.report::<redhaven_sourcery::Error>(|error| {
+                REPORTED.lock().unwrap().push(error.to_string());
+            });
+        })
+    });
     deployment
-        .run(deployment.app(|app| app), async || {
+        .run(app, async || {
             if deployment.server.is_none() {
                 return Ok(());
             }
-            central(create_projected).await?;
-            create("acme", Mode::OneDatabase).await?;
-            append("acme", "7", 3).await?;
-            let (holding, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-            let domain = laravel::task::spawn({
-                let (holding, release) = (Arc::clone(&holding), Arc::clone(&release));
-                central(move || {
-                    db::transaction(async move |_| {
-                        db::table("domains")
-                            .select(["tenant_id"])
-                            .filter(col("tenant_id").eq("acme"))
-                            .lock_for_update()
-                            .get::<(String,)>()
-                            .await?;
-                        holding.notify_one();
-                        release.notified().await;
-                        Ok(())
-                    })
-                })
-            });
-            holding.notified().await;
-            let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
-            until_a_transaction_waits(&delete, "domains").await?;
-
-            let mut during =
-                laravel::task::spawn(run(tenant_id("acme"), || project("sales", "acme", LIMITS)));
-            let ended_during_the_delete = tokio::select! {
-                ran = &mut during => Some(ran??),
-                () = laravel::task::sleep(Duration::from_millis(500)) => None,
-            };
-            release.notify_one();
-            domain.await??;
-            delete.await??;
-            let waited = ended_during_the_delete.is_none();
-            let ran = match ended_during_the_delete {
-                Some(ran) => ran,
-                None => during.await??,
-            };
+            let (ran, waited) = first_run_during_the_delete().await?;
 
             if innodb()? {
                 assert!(waited, "the insert of the checkpoint waits");
@@ -382,6 +353,38 @@ async fn a_first_run_during_the_delete_of_its_tenant_leaves_no_checkpoint_that_s
                     "\nOn PostgreSQL, the delete of the checkpoints saw no row, and the run read \
                      the events that the delete had not committed. Both rows outlive the delete.\n"
                 );
+            }
+            create("acme", Mode::OneDatabase).await?;
+            append("acme", "8", 4).await?;
+            let again = run(tenant_id("acme"), || project("sales", "acme", LIMITS)).await?;
+            let done = Ran {
+                events: 4,
+                end: Ended::Done,
+            };
+            if innodb()? {
+                assert_eq!(again, done);
+                assert!(REPORTED.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(
+                    again,
+                    Ran {
+                        events: 0,
+                        end: Ended::Stopped
+                    },
+                    "\nThe checkpoint of the deleted tenant holds the ID of the event at its \
+                     position. The new tenant has another event there, and the deleted tenant's \
+                     rows are still in `projected`. So the projector stops for the tenant.\n"
+                );
+                let reported = REPORTED.lock().unwrap().clone();
+                assert_eq!(reported.len(), 1, "{reported:?}");
+                assert!(
+                    reported[0].contains("for the tenant `acme` is at position 3, but"),
+                    "{reported:?}"
+                );
+                assert_eq!(
+                    rows().await?,
+                    (projected("acme", [1, 2, 3]), vec![checkpoint("acme", 3)])
+                );
                 central(|| async {
                     db::table("projected")
                         .filter(col("tenant_id").eq("acme"))
@@ -389,26 +392,62 @@ async fn a_first_run_during_the_delete_of_its_tenant_leaves_no_checkpoint_that_s
                         .await
                 })
                 .await?;
+                run(tenant_id("acme"), || start_over("sales", "acme")).await?;
+                let fixed = run(tenant_id("acme"), || project("sales", "acme", LIMITS)).await?;
+                assert_eq!(fixed, done);
+                assert_eq!(REPORTED.lock().unwrap().len(), 1);
             }
-            create("acme", Mode::OneDatabase).await?;
-            append("acme", "8", 1).await?;
-            let again = run(tenant_id("acme"), || project("sales", "acme", LIMITS)).await?;
-            assert_eq!(
-                again,
-                Ran {
-                    events: 1,
-                    end: Ended::Done
-                },
-                "\nThe checkpoint of the deleted tenant holds the ID of the event at its position. \
-                 The new tenant has another event there, so its run starts again from 0.\n"
-            );
             assert_eq!(
                 rows().await?,
-                (projected("acme", [1]), vec![checkpoint("acme", 1)])
+                (projected("acme", [1, 2, 3, 4]), vec![checkpoint("acme", 4)])
             );
             Ok(())
         })
         .await;
+}
+
+/// Creates the tenant `acme` with 3 events, and runs `sales` for it for the first time while
+/// Tenantry deletes it. Says how the run ended, and whether it waited for the delete.
+async fn first_run_during_the_delete() -> laravel::Result<(Ran, bool)> {
+    central(create_projected).await?;
+    create("acme", Mode::OneDatabase).await?;
+    append("acme", "7", 3).await?;
+    let (holding, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let domain = laravel::task::spawn({
+        let (holding, release) = (Arc::clone(&holding), Arc::clone(&release));
+        central(move || {
+            db::transaction(async move |_| {
+                db::table("domains")
+                    .select(["tenant_id"])
+                    .filter(col("tenant_id").eq("acme"))
+                    .lock_for_update()
+                    .get::<(String,)>()
+                    .await?;
+                holding.notify_one();
+                release.notified().await;
+                Ok(())
+            })
+        })
+    });
+    holding.notified().await;
+    let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
+    until_a_transaction_waits(&delete, "domains").await?;
+
+    let mut during =
+        laravel::task::spawn(run(tenant_id("acme"), || project("sales", "acme", LIMITS)));
+    let ended_during_the_delete = tokio::select! {
+        ran = &mut during => Some(ran??),
+        () = laravel::task::sleep(Duration::from_millis(500)) => None,
+    };
+    release.notify_one();
+    domain.await??;
+    delete.await??;
+    let waited = ended_during_the_delete.is_none();
+    let ran = match ended_during_the_delete {
+        Some(ran) => ran,
+        None => during.await??,
+    };
+    Ok((ran, waited))
 }
 
 /// Waits until a transaction of the database waits for a lock of a row of `table`. The test fails
