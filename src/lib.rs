@@ -162,8 +162,8 @@
 //!   the delete of a tenant beside it too.
 //! - On MariaDB with `innodb_snapshot_isolation`, Tenantry 0.12.1 reads the tenant's row before
 //!   it deletes the tenant's rows, without a lock. So MariaDB fails its delete with error 1020 when
-//!   a step or an append changed one of those rows since. The delete changes nothing then, and
-//!   runs again.
+//!   a step, an append, or a round of a projector changed one of those rows since. The delete
+//!   changes nothing then, and returns the error. Run it again.
 //!
 //! # Projectors
 //!
@@ -399,11 +399,19 @@
 //!   tenant's connection, and the tenancy package checks each query of a tenant table.
 //! - Tenantry 0.12.1 deletes the rows of the application's tables first, then Sourcery's. A round
 //!   whose handler writes a table that the delete already passed waits for the delete, and the
-//!   delete waits for the round's checkpoint. On MySQL and MariaDB, the database ends the round
-//!   in a deadlock: the run ends as busy, and the delete goes on. That held in each test, as the
-//!   database ends the transaction that changed fewer rows. On PostgreSQL, nothing waits: the
-//!   round commits, and the rows that it wrote outlive the delete, as the rows of each writer in
-//!   the tenant during its delete do. Tenantry 0.12.1 runs jobs in a tenant that is down.
+//!   delete waits for the round's checkpoint. On MySQL, and on MariaDB without
+//!   `innodb_snapshot_isolation`, the database ends the round in a deadlock: the run ends as busy,
+//!   and the delete goes on. That held in each test, as the database ends the transaction that
+//!   changed fewer rows. On MariaDB with `innodb_snapshot_isolation`, the delete fails with error
+//!   1020, as above. On PostgreSQL, nothing waits: the round commits, and the rows that it wrote
+//!   outlive the delete, as the rows of each writer in the tenant during its delete do. Tenantry
+//!   0.12.1 runs jobs in a tenant that is down.
+//! - Tenantry deletes the rows of the tables that the application names in the reverse order of
+//!   the names. So name `sourcery_checkpoints` after the projector's tables, as
+//!   `.tenant_table("daily_sales").tenant_table("sourcery_checkpoints")`. Then the delete deletes
+//!   the checkpoints first, and waits for a round that holds one. Once the round commits, the
+//!   delete deletes the rows that it wrote, on each database. On MariaDB with
+//!   `innodb_snapshot_isolation`, Tenantry 0.12.1 still fails that delete with error 1020.
 //! - On MySQL and MariaDB, the first run of a projector in a tenant inserts its checkpoint. During
 //!   the delete of the tenant, that insert waits for the delete to end. At REPEATABLE READ, it
 //!   waits during the delete of a tenant beside it too.

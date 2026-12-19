@@ -188,9 +188,21 @@ impl Deployment {
         &self,
         configure: impl FnOnce(ApplicationBuilder) -> ApplicationBuilder,
     ) -> Application {
-        let provider = redhaven_tenantry::TenantryServiceProvider::new()
-            .identify(redhaven_tenantry::by::domain())
-            .tenant_table("projected");
+        self.app_naming(&["projected"], configure)
+    }
+
+    /// The application, as `app` gives it, with the tenant tables `tables` named to Tenantry in
+    /// that order. Tenantry deletes the rows of the last first.
+    pub fn app_naming(
+        &self,
+        tables: &[&'static str],
+        configure: impl FnOnce(ApplicationBuilder) -> ApplicationBuilder,
+    ) -> Application {
+        let provider = tables.iter().fold(
+            redhaven_tenantry::TenantryServiceProvider::new()
+                .identify(redhaven_tenantry::by::domain()),
+            |provider, table| provider.tenant_table(*table),
+        );
         let provider = match self.mode {
             Mode::OneDatabase => provider,
             Mode::DatabaseForEachTenant => provider.tenant_database(tenant_migrations()),

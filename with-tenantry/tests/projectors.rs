@@ -563,3 +563,53 @@ async fn a_run_works_for_the_tenant_of_its_scope_and_nothing_outside_a_scope() {
             .await;
     }
 }
+
+#[laravel::test]
+async fn with_the_checkpoints_named_after_the_projector_s_tables_a_delete_during_a_round_leaves_no_row()
+ {
+    for (earlier, at) in [(3, 4), (0, 1)] {
+        let deployment = Deployment::new(
+            if earlier > 0 {
+                "projector_held_named"
+            } else {
+                "projector_held_named_first"
+            },
+            Mode::OneDatabase,
+        );
+        let app = deployment.app_naming(&["projected", "sourcery_checkpoints"], |app| app);
+        deployment
+            .run(app, async || {
+                if deployment.server.is_none() {
+                    return Ok(());
+                }
+                let (ran, deleted) = delete_during_a_round(earlier, at).await?;
+                assert_eq!(
+                    ran,
+                    Ran {
+                        events: 2,
+                        end: Ended::Done
+                    },
+                    "the delete waits for the round's checkpoint before it reaches `projected`, so \
+                     nothing ends the round"
+                );
+                if deleted != "deleted" {
+                    assert!(
+                        deleted.starts_with("Record has changed since last read"),
+                        "\nOn MariaDB with `innodb_snapshot_isolation`, Tenantry 0.12.1 reads \
+                         without a lock first, so the change of the checkpoint fails the delete, \
+                         which changes nothing. Any other failure is wrong: {deleted}\n"
+                    );
+                    tenants::delete(tenant_id("acme")).await?;
+                }
+                assert_eq!(
+                    rows().await?,
+                    (projected("globex", [1]), vec![checkpoint("globex", 1)]),
+                    "\nThe delete deletes the checkpoints first, so it waits for the round, and \
+                     then deletes the rows that the round wrote. Name `sourcery_checkpoints` to \
+                     Tenantry after the projector's tables, as the crate docs say.\n"
+                );
+                Ok(())
+            })
+            .await;
+    }
+}
