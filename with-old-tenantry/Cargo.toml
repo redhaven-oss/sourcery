@@ -34,9 +34,3 @@ allow_attributes_without_reason = "warn"
 
 [profile.dev]
 debug = "line-tables-only"
-
-# TEMPORARY, until `redhaven-tenant` 1.0.0 is on crates.io. Remove this table, and nothing else,
-# with the one of the workspace's `Cargo.toml`. The path is the repository beside this one.
-# Tenantry 0.12.0 comes from crates.io, so it has no patch.
-[patch.crates-io]
-redhaven-tenant = { path = "../../tenantry/tenant" }

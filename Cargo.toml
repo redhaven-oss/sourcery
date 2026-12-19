@@ -90,11 +90,3 @@ tokio = { version = "1", features = ["macros", "sync"] }
 # `src/lib.rs`. `clippy.toml` holds what a test may do, and the banned functions and types.
 [lints]
 workspace = true
-
-# TEMPORARY, until `redhaven-tenant` 1.0.0 and `redhaven-tenantry` 0.12.1 are on crates.io. Remove
-# this table, and nothing else, before a release: `cargo publish` refuses a dependency that
-# crates.io doesn't have. The paths are the repositories beside this one. `with-old-tenantry/`
-# has a table of its own, marked as this one is: remove it at the same time.
-[patch.crates-io]
-redhaven-tenant = { path = "../tenantry/tenant" }
-redhaven-tenantry = { path = "../tenantry" }
