@@ -254,9 +254,15 @@
 //!   Sourcery reports [`Error::ProjectorStopped`] through `laravel::report`, once. The other
 //!   projectors, and the other tenants, run on. The projector stays stopped until it is restarted.
 //! - A gap in the order stops the projector at once.
-//! - A deadlock, a serialization failure, and MariaDB's error 1020 count no attempt. The run ends
-//!   as busy, and the next one tries again. So does a lost connection, as an error. A lock wait
-//!   timeout in the handler is a failure, and counts.
+//! - Each failure of a round is an attempt at an event, whatever its kind, except the failures of
+//!   the environment. A deadlock, a serialization failure, and MariaDB's error 1020 count no
+//!   attempt: the run ends as busy, and the next one tries again. A lost connection, and a
+//!   connection that the run can't get, count none either: the run returns the error.
+//! - A failure after the handler ran on each event of the round, as at its commit, belongs to no
+//!   event yet. The run runs the events again, one round for each, to find the event.
+//! - A panic of the handler is a failure of its event, with the panic's message. The round rolls
+//!   back.
+//! - A lock wait timeout in the handler is a failure, and counts.
 //!
 //! The time of the next attempt is the database's clock, which the round reads in its first
 //! statement. So no two machines compare their clocks. A jump of the database's clock makes one

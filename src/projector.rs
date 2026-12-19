@@ -1,7 +1,9 @@
 pub use inventory;
 
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+use std::task::Poll;
 use std::time::Instant;
 
 use laravel::db::{self, DatabaseError, Driver, ErrorKind, Raw, col, values};
@@ -132,7 +134,7 @@ pub enum Ended {
     /// tenant.
     Held,
     /// The database ended the round in a deadlock, with a serialization failure, or with MariaDB's
-    /// error 1020. The round changed nothing.
+    /// error 1020, or the insert of the checkpoint in a deadlock. The round changed nothing.
     Busy,
     /// The handler failed at the event after the checkpoint, and its next attempt is later.
     Waits,
@@ -206,7 +208,11 @@ pub async fn run(projector: &str, limits: Limits) -> laravel::Result<Ran> {
         end: Ended::Done,
     };
     if !exists(tenant, projector.name).await? {
-        create(tenant, projector.name).await?;
+        let created = create(tenant, projector.name).await.map(|()| true);
+        if !unless_busy(created, false)? {
+            ran.end = Ended::Busy;
+            return Ok(ran);
+        }
     }
     for _ in 0..limits.rounds() {
         match round(projector, tenant, limits.events()).await? {
@@ -303,58 +309,61 @@ async fn round(projector: &'static Projector, tenant: &str, events: u64) -> lara
     let mut limit = events;
     let mut expected = None;
     let mut failure = None;
+    let mut one_by_one = false;
+    let mut moved = 0;
     loop {
         let mut seen = Seen::default();
         let done = db::transaction(async |_| {
             round_of(projector, tenant, limit, expected, &mut seen).await
         })
         .await;
+        let ended = |end| Round::Ended { events: moved, end };
         let error = match unless_busy(done, Batch::Ended(Ended::Busy)) {
             Ok(Batch::Handled {
                 events: handled,
                 position,
             }) => {
-                let Some(failure) = failure else {
-                    return Ok(Round::Moved {
-                        events: handled,
-                        full: handled == events,
-                    });
-                };
-                let end = record(projector, tenant, position, failure, false).await?;
-                return Ok(Round::Ended {
-                    events: handled,
-                    end,
+                moved += handled;
+                if let Some(failure) = failure {
+                    let end = record(projector, tenant, position, failure, false).await?;
+                    return Ok(Round::Ended { events: moved, end });
+                }
+                if one_by_one && handled == 1 && moved < events {
+                    expected = Some(position);
+                    continue;
+                }
+                return Ok(Round::Moved {
+                    events: moved,
+                    full: moved == events,
                 });
             }
             Ok(Batch::NotInOrder(report)) => {
                 laravel::report(report);
-                return Ok(Round::Ended {
-                    events: 0,
-                    end: Ended::Stopped,
-                });
+                return Ok(ended(Ended::Stopped));
             }
-            Ok(Batch::Ended(end)) => return Ok(Round::Ended { events: 0, end }),
+            Ok(Batch::Ended(end)) => return Ok(ended(end)),
             Err(error) => error,
         };
-        let Some(start) = seen.start.filter(|_| counts(&error)) else {
+        let Some(start) = seen.start.filter(|_| !of_the_environment(&error)) else {
             return Err(error);
         };
         let gap = matches!(error.downcast_ref::<Error>(), Some(Error::Gap { .. }));
         match seen.failed {
-            None if gap => {
-                let end = record(projector, tenant, start, error.to_string(), true).await?;
-                return Ok(Round::Ended { events: 0, end });
-            }
-            Some(0) => {
-                let end = record(projector, tenant, start, error.to_string(), false).await?;
-                return Ok(Round::Ended { events: 0, end });
-            }
-            Some(before) => {
+            Some(before) if before > 0 => {
                 limit = before;
                 expected = Some(start);
                 failure = Some(error.to_string());
             }
-            None => return Err(error),
+            None if !gap && limit > 1 => {
+                limit = 1;
+                expected = Some(start);
+                failure = None;
+                one_by_one = true;
+            }
+            _ => {
+                let end = record(projector, tenant, start, error.to_string(), gap).await?;
+                return Ok(ended(end));
+            }
         }
     }
 }
@@ -432,6 +441,30 @@ async fn move_to(tenant: &str, projector: &str, position: i64, event: Uuid) -> l
 }
 
 async fn handle(projector: &Projector, tenant: &str, ordered: Ordered) -> laravel::Result<()> {
+    let (event, position) = (ordered.event.clone(), ordered.position);
+    let mut handling = Box::pin(handled_by(projector, tenant, ordered));
+    std::future::poll_fn(|context| {
+        std::panic::catch_unwind(AssertUnwindSafe(|| handling.as_mut().poll(context)))
+            .unwrap_or_else(|panic| {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("it panicked")
+                    .to_owned();
+                Poll::Ready(Err(Error::ProjectorPanicked {
+                    projector: projector.name,
+                    event: event.clone(),
+                    position,
+                    message,
+                }
+                .into()))
+            })
+    })
+    .await
+}
+
+async fn handled_by(projector: &Projector, tenant: &str, ordered: Ordered) -> laravel::Result<()> {
     let recorded = Recorded {
         tenant: tenant.to_owned(),
         aggregate: ordered.aggregate,
@@ -586,11 +619,17 @@ fn wait(attempts: u32) -> i64 {
         .min(LONGEST_WAIT_MILLISECONDS)
 }
 
-fn counts(error: &laravel::Error) -> bool {
-    error.downcast_ref::<DatabaseError>().is_none_or(|error| {
-        error
-            .as_server_error()
-            .is_some_and(|server| !server.is_lost_connection())
+fn of_the_environment(error: &laravel::Error) -> bool {
+    error.downcast_ref::<DatabaseError>().is_some_and(|error| {
+        error.is_lost_connection()
+            || matches!(
+                error,
+                DatabaseError::Io(_)
+                    | DatabaseError::Tls(_)
+                    | DatabaseError::PoolTimedOut
+                    | DatabaseError::PoolClosed
+                    | DatabaseError::Password(_)
+            )
     })
 }
 
@@ -630,6 +669,35 @@ mod tests {
         assert!(!waits(Some(1_000), 1_000));
         assert!(!waits(Some(999), 1_000));
         assert!(!waits(None, 1_000));
+    }
+
+    #[test]
+    fn a_lost_or_unreachable_connection_is_of_the_environment_and_every_other_error_counts() {
+        let io = |kind| DatabaseError::Io(std::io::Error::from(kind));
+        for environment in [
+            io(std::io::ErrorKind::ConnectionReset),
+            io(std::io::ErrorKind::ConnectionRefused),
+            DatabaseError::Tls("handshake".to_owned()),
+            DatabaseError::PoolTimedOut,
+            DatabaseError::PoolClosed,
+            DatabaseError::Password(laravel::Error::msg("no password")),
+        ] {
+            let error = laravel::Error::from(environment);
+            assert!(of_the_environment(&error), "{error}");
+        }
+        for counts in [
+            laravel::Error::from(DatabaseError::ColumnNotFound("total".to_owned())),
+            laravel::Error::from(DatabaseError::Encode("a value".to_owned())),
+            laravel::Error::from(DatabaseError::Protocol("a reply".to_owned())),
+            laravel::Error::msg("the handler fails"),
+            Error::Gap {
+                tenant: String::new(),
+                position: 1,
+            }
+            .into(),
+        ] {
+            assert!(!of_the_environment(&counts), "{counts}");
+        }
     }
 
     #[test]

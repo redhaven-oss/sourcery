@@ -146,8 +146,9 @@ pub(crate) async fn add(tenant: &Tenant, events: &[Uuid]) -> laravel::Result<u64
 /// head when the tenant has none. It runs rounds, each in a transaction of its own, while each
 /// round fills `limits.events`, up to the limits. A round skips each row that another transaction
 /// holds: then the call ends, and says so. A round that the database ends in a deadlock, or with
-/// MariaDB's error 1020, changed nothing, and the call ends as busy. On MySQL and MariaDB, a
-/// round waits for the delete of a tenant beside it, as the crate's docs on the order say.
+/// MariaDB's error 1020, changed nothing, and the call ends as busy. So does a deadlock at the
+/// insert of the head. On MySQL and MariaDB, a round waits for the delete of a tenant beside it,
+/// as the crate's docs on the order say.
 ///
 /// # Errors
 ///
@@ -170,7 +171,13 @@ pub async fn position(limits: Limits) -> laravel::Result<Positioned> {
         return Ok(positioned);
     }
     if !exists(tenant).await? {
-        create(tenant).await?;
+        match create(tenant).await {
+            Err(error) if ended_the_round(&error) => {
+                positioned.end = End::Busy;
+                return Ok(positioned);
+            }
+            created => created?,
+        }
     }
     for _ in 0..limits.rounds {
         let done = match db::transaction(async |_| round_of(tenant, limits.events).await).await {

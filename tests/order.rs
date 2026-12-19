@@ -2495,3 +2495,33 @@ async fn the_cost_of_an_execute_and_of_a_step_of_a_full_batch() {
         })
         .await;
 }
+
+#[laravel::test]
+async fn a_deadlock_at_the_insert_of_a_head_ends_the_step_as_busy() {
+    let deployment = Deployment::new("order_head_deadlock");
+    deployment
+        .run(deployment.configure().create(), async || {
+            append("acme", "7", 2).await?;
+            let base = common::unique_violation().await;
+            let deadlock = Mutex::new(Some(common::server_error(
+                &base,
+                laravel::db::ErrorKind::Deadlock,
+                Some(1213),
+            )));
+            db::manager().before_executing(move |query| {
+                let sql = query.sql.to_ascii_lowercase().replace(['`', '"'], "");
+                if !sql.starts_with("insert into sourcery_heads") {
+                    return Ok(());
+                }
+                deadlock.lock().unwrap().take().map_or(Ok(()), Err)
+            });
+
+            let busy = position("acme", LIMITS).await?;
+            assert_eq!((busy.events, busy.end), (0, End::Busy));
+            let done = position("acme", LIMITS).await?;
+            assert_eq!((done.events, done.end), (2, End::Done));
+            assert_eq!(assert_whole("acme").await?, 2);
+            Ok(())
+        })
+        .await;
+}

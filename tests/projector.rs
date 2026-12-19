@@ -1081,43 +1081,6 @@ fn fail_after(next: &Arc<Mutex<Option<usize>>>) {
     });
 }
 
-/// Each row of the checkpoints and of `projected`, as text, in their order.
-async fn state() -> laravel::Result<Vec<String>> {
-    let checkpoints: Vec<(String, String, i64, i32, Option<String>, bool)> =
-        db::table("sourcery_checkpoints")
-            .select([
-                "tenant_id",
-                "projector",
-                "position",
-                "attempts",
-                "last_error",
-                "stopped",
-            ])
-            .order_by("tenant_id")
-            .order_by("projector")
-            .get()
-            .await?;
-    let projected: Vec<(String, String, i64)> = db::table("projected")
-        .select(["tenant_id", "projector", "position"])
-        .order_by("tenant_id")
-        .order_by("projector")
-        .order_by("position")
-        .get()
-        .await?;
-    let mut rows: Vec<String> = checkpoints.iter().map(|row| format!("{row:?}")).collect();
-    rows.extend(projected.iter().map(|row| format!("{row:?}")));
-    Ok(rows)
-}
-
-/// The rows of `after` that `before` doesn't have. Each row of `before` is still in `after`.
-fn added(before: &[String], after: &[String]) -> Vec<String> {
-    for row in before {
-        assert!(after.contains(row), "{row} is gone: {after:#?}");
-    }
-    let rows = after.iter().filter(|row| !before.contains(row));
-    rows.cloned().collect()
-}
-
 #[laravel::test]
 async fn a_run_that_fails_at_any_statement_of_sourcery_changes_nothing_it_did_not_commit() {
     deployed("projector_crash", async || {
@@ -1126,6 +1089,14 @@ async fn a_run_that_fails_at_any_statement_of_sourcery_changes_nothing_it_did_no
         drain("crash").await?;
         drain("crash_2").await?;
         let statements = common::statements();
+        let begun = Arc::new(Mutex::new(0_usize));
+        db::manager().before_starting_transaction({
+            let begun = Arc::clone(&begun);
+            move |_, _| {
+                *begun.lock().unwrap() += 1;
+                Ok(())
+            }
+        });
         fail("crash_2", "sales", 3, 1);
         run("sales", "crash_2", LIMITS).await?;
         let sent = statements.lock().unwrap().split_off(0);
@@ -1134,16 +1105,17 @@ async fn a_run_that_fails_at_any_statement_of_sourcery_changes_nothing_it_did_no
             count, 9,
             "the check and the insert of the checkpoint, 2 rounds, the failure"
         );
+        let begins = std::mem::take(&mut *begun.lock().unwrap());
+        assert_eq!(begins, 3, "2 rounds and the failure");
 
-        let created = vec![r#"("crash", "sales", 0, 0, None, false)"#.to_owned()];
-        let cut = vec![
-            r#"("crash", "sales", 2, 0, None, false)"#.to_owned(),
-            r#"("crash", "sales", 1)"#.to_owned(),
-            r#"("crash", "sales", 2)"#.to_owned(),
-        ];
         let next = Arc::new(Mutex::new(None));
         fail_after(&next);
-        for statement in 0..count {
+        let next_begin = Arc::new(Mutex::new(None));
+        fail_begin_after(&next_begin);
+        let failures = (0..count)
+            .map(|statement| (Some(statement), None))
+            .chain((0..begins).map(|begin| (None, Some(begin))));
+        for (statement, begin) in failures {
             for table in ["sourcery_checkpoints", "projected"] {
                 db::table(table)
                     .filter(col("tenant_id").eq("crash"))
@@ -1151,30 +1123,59 @@ async fn a_run_that_fails_at_any_statement_of_sourcery_changes_nothing_it_did_no
                     .await?;
             }
             fail("crash", "sales", 3, 1);
-            let before = state().await?;
-            *next.lock().unwrap() = Some(statement);
-            let error = run("sales", "crash", LIMITS).await.unwrap_err();
-            assert_eq!(*next.lock().unwrap(), None, "statement {statement}");
-            assert!(error.to_string().starts_with("the test fails"), "{error}");
-
-            let added = added(&before, &state().await?);
-            assert!(
-                [vec![], created.clone(), cut.clone()].contains(&added),
-                "statement {statement}, {:?}: {added:#?}",
-                sent.iter()
-                    .filter(|sql| sql.contains("sourcery_"))
-                    .nth(statement)
+            *next.lock().unwrap() = statement;
+            *next_begin.lock().unwrap() = begin;
+            let done = run("sales", "crash", LIMITS).await;
+            let at = format!("statement {statement:?}, begin {begin:?}: {done:?}");
+            assert_eq!(*next.lock().unwrap(), None, "{at}");
+            assert_eq!(*next_begin.lock().unwrap(), None, "{at}");
+            if let Err(error) = &done {
+                assert!(error.to_string().starts_with("the test fails"), "{at}");
+            }
+            let passed = checkpoint("crash", "sales")
+                .await?
+                .map_or(0, |checkpoint| checkpoint.position);
+            assert_eq!(
+                positions("crash", "sales").await?,
+                from_1(passed),
+                "{at}: each row that the run committed has its checkpoint, and no other"
             );
             fail("crash", "sales", 3, 0);
             time_passes("crash", "sales").await?;
             let done = run("sales", "crash", LIMITS).await?;
-            assert_eq!(done.end, Ended::Done, "statement {statement}");
+            assert_eq!(done.end, Ended::Done, "{at}");
             assert_eq!(positions("crash", "sales").await?, from_1(3));
-            assert_eq!(checkpoint_of("crash", "sales").await?, Checkpoint::at(3));
+            let finished = checkpoint_of("crash", "sales").await?;
+            assert_eq!(
+                (finished.position, finished.attempts, finished.stopped),
+                (3, 0, false),
+                "{at}"
+            );
         }
         Ok(())
     })
     .await;
+}
+
+/// Fails the start of the transaction after `next` more starts, once.
+fn fail_begin_after(next: &Arc<Mutex<Option<usize>>>) {
+    let next = Arc::clone(next);
+    db::manager().before_starting_transaction(move |_, _| {
+        let mut next = next.lock().unwrap();
+        match *next {
+            Some(0) => {
+                *next = None;
+                Err(laravel::Error::msg(
+                    "the test fails the start of a transaction",
+                ))
+            }
+            Some(later) => {
+                *next = Some(later - 1);
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    });
 }
 
 #[laravel::test]
@@ -1382,14 +1383,19 @@ async fn a_failure_whose_checkpoint_another_run_moved_since_is_never_recorded() 
     deployment
         .run(app(deployment), async || {
             create_read_tables().await?;
-            for (tenant, at) in [("moved_first", 1), ("moved_later", 3)] {
+            let cases = [
+                ("moved_before_the_record", 1, 2, 0),
+                ("moved_before_the_cut", 3, 2, 0),
+                ("moved_after_the_cut", 3, 3, 2),
+            ];
+            for (tenant, at, between, cut) in cases {
                 append::<Order>(tenant, "1", 4, false).await?;
                 drain(tenant).await?;
                 fail(tenant, "sales", at, 1);
 
-                let done = run_with_another_between(deployment, tenant, 2).await?;
+                let done = run_with_another_between(deployment, tenant, between).await?;
 
-                assert_eq!(done, ran(0, Ended::Held), "{tenant}");
+                assert_eq!(done, ran(cut, Ended::Held), "{tenant}");
                 assert_eq!(checkpoint_of(tenant, "sales").await?, Checkpoint::at(4));
                 assert_eq!(positions(tenant, "sales").await?, from_1(4));
             }
@@ -1421,6 +1427,209 @@ async fn a_run_works_for_the_tenant_of_its_scope_and_for_no_tenant_outside_one()
         assert_eq!(outside, ran(1, Ended::Done));
         assert_eq!(positions("", "sales").await?, [1]);
         assert_eq!(checkpoint("alpha", "sales").await?, None);
+        Ok(())
+    })
+    .await;
+}
+
+/// Reads the tenant's ID from `counters` as a number, which its text never decodes into.
+#[projector(name = "decodes")]
+async fn decodes(_: Sales, recorded: &Recorded) -> laravel::Result<()> {
+    let _: Option<i64> = db::table("counters")
+        .select(["tenant_id"])
+        .filter(col("tenant_id").eq(recorded.tenant.as_str()))
+        .first()
+        .await?;
+    Ok(())
+}
+
+/// Inserts the tenant's row of `counters` twice, and ignores the error of the second insert.
+#[projector(name = "swallows")]
+async fn swallows(_: Sales, recorded: &Recorded) -> laravel::Result<()> {
+    let row = || values! { tenant_id: recorded.tenant.as_str(), total: recorded.position };
+    let _ = db::table("counters").insert(row()).await;
+    let _ = db::table("counters").insert(row()).await;
+    Ok(())
+}
+
+/// Inserts a row for the event into `checked`, whose key the database checks at the commit: on
+/// PostgreSQL a unique key of the parity of the position, which the second event of one parity
+/// breaks, and on SQLite a foreign key to `allowed`, which holds no row for position 3.
+#[projector(name = "deferred")]
+async fn deferred(_: Sales, recorded: &Recorded) -> laravel::Result<()> {
+    let k = match driver() {
+        Driver::Postgres => recorded.position % 2,
+        _ => recorded.position,
+    };
+    db::table("checked").insert(values! { k: k }).await?;
+    Ok(())
+}
+
+/// Panics at position 2.
+#[projector(name = "panics")]
+async fn panics(_: Sales, recorded: &Recorded) -> laravel::Result<()> {
+    std::future::ready(()).await;
+    assert_ne!(recorded.position, 2, "the handler panics at position 2");
+    Ok(())
+}
+
+/// Runs `projector` for `tenant` 10 times, with its waits passed, and checks that it stops at the
+/// 10th, at the checkpoint `at`, with an error that holds `error`, reported once.
+async fn stops_after_10_attempts(
+    projector: &'static str,
+    tenant: &str,
+    at: i64,
+    error: &str,
+) -> laravel::Result<()> {
+    for attempt in 1..=10 {
+        let done = run(projector, tenant, LIMITS).await?;
+        let end = if attempt < 10 {
+            Ended::Waits
+        } else {
+            Ended::Stopped
+        };
+        assert_eq!(done.end, end, "`{projector}`, attempt {attempt}: {done:?}");
+        time_passes(tenant, projector).await?;
+    }
+    let stopped = checkpoint_of(tenant, projector).await?;
+    assert_eq!(
+        (stopped.position, stopped.attempts, stopped.stopped),
+        (at, 10, true),
+        "`{projector}`: {stopped:?}"
+    );
+    let last_error = stopped.last_error.unwrap_or_default();
+    assert!(last_error.contains(error), "`{projector}`: {last_error}");
+    let reports = reported(tenant);
+    assert_eq!(reports.len(), 1, "`{projector}`: {reports:?}");
+    assert!(reports[0].contains(error), "`{projector}`: {reports:?}");
+    assert_eq!(run(projector, tenant, LIMITS).await?.end, Ended::Stopped);
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_handler_whose_own_query_fails_to_decode_stops_after_10_attempts() {
+    deployed("projector_decodes", async || {
+        append::<Order>("decodes", "1", 2, false).await?;
+        drain("decodes").await?;
+        db::table("counters")
+            .insert(values! { tenant_id: "decodes", total: 0_i64 })
+            .await?;
+        stops_after_10_attempts("decodes", "decodes", 0, "decoding column").await
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn a_handler_that_panics_stops_after_10_attempts_and_its_round_commits_the_events_before() {
+    deployed("projector_panics", async || {
+        append::<Order>("panics", "1", 3, false).await?;
+        drain("panics").await?;
+        stops_after_10_attempts("panics", "panics", 1, "the handler panics at position 2").await?;
+        let report = &reported("panics")[0];
+        assert!(
+            report.contains("panicked at the event `order.placed` at position 2"),
+            "{report}"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn a_handler_that_ignores_a_failed_statement_on_postgresql_stops_after_10_attempts() {
+    deployed("projector_swallows", async || {
+        if driver() != Driver::Postgres {
+            return Ok(());
+        }
+        append::<Order>("swallows", "1", 2, false).await?;
+        drain("swallows").await?;
+        stops_after_10_attempts("swallows", "swallows", 0, "rejects further statements").await
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn a_key_that_fails_at_the_commit_stops_the_projector_at_its_event_on_postgresql_and_sqlite()
+{
+    deployed("projector_deferred", async || {
+        let connection = db::default_connection()?;
+        let failure = match driver() {
+            Driver::Postgres => {
+                connection
+                    .query(
+                        "CREATE TABLE checked (k BIGINT NOT NULL, CONSTRAINT checked_at_commit \
+                         UNIQUE (k) DEFERRABLE INITIALLY DEFERRED)",
+                    )
+                    .statement()
+                    .await?;
+                "checked_at_commit"
+            }
+            Driver::Sqlite => {
+                connection
+                    .query("CREATE TABLE allowed (k BIGINT PRIMARY KEY)")
+                    .statement()
+                    .await?;
+                connection
+                    .query(
+                        "CREATE TABLE checked (k BIGINT NOT NULL REFERENCES allowed (k) \
+                         DEFERRABLE INITIALLY DEFERRED)",
+                    )
+                    .statement()
+                    .await?;
+                for k in [1_i64, 2, 4] {
+                    db::table("allowed").insert(values! { k: k }).await?;
+                }
+                "FOREIGN KEY"
+            }
+            Driver::MySql | Driver::MariaDb => return Ok(()),
+        };
+        append::<Order>("deferred", "1", 4, false).await?;
+        drain("deferred").await?;
+        stops_after_10_attempts("deferred", "deferred", 2, failure).await?;
+        let checked: Vec<(i64,)> = db::table("checked")
+            .select(["k"])
+            .order_by("k")
+            .get()
+            .await?;
+        let committed = if driver() == Driver::Postgres {
+            [(0,), (1,)]
+        } else {
+            [(1,), (2,)]
+        };
+        assert_eq!(
+            checked, committed,
+            "the events before the failing one committed"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn a_deadlock_at_the_insert_of_a_checkpoint_ends_the_run_as_busy() {
+    deployed("projector_create_deadlock", async || {
+        append::<Order>("created_busy", "1", 2, false).await?;
+        drain("created_busy").await?;
+        let base = common::unique_violation().await;
+        let deadlock = Mutex::new(Some(server_error(&base, ErrorKind::Deadlock, Some(1213))));
+        db::manager().before_executing(move |query| {
+            let sql = query.sql.to_ascii_lowercase().replace(['`', '"'], "");
+            if !sql.starts_with("insert into sourcery_checkpoints") {
+                return Ok(());
+            }
+            deadlock.lock().unwrap().take().map_or(Ok(()), Err)
+        });
+
+        assert_eq!(
+            run("sales", "created_busy", LIMITS).await?,
+            ran(0, Ended::Busy)
+        );
+        assert_eq!(checkpoint("created_busy", "sales").await?, None);
+        assert_eq!(
+            run("sales", "created_busy", LIMITS).await?,
+            ran(2, Ended::Done)
+        );
+        assert_eq!(positions("created_busy", "sales").await?, from_1(2));
         Ok(())
     })
     .await;

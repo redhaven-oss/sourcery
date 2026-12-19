@@ -318,6 +318,22 @@ pub enum Error {
         /// The position of the checkpoint.
         position: i64,
     },
+    /// The handler of a projector panicked at an event. The run counts it as a failure of the
+    /// event, and rolls the round back.
+    #[error(
+        "the handler of the projector `{projector}` panicked at the event `{event}` at position \
+         {position}: {message}; fix the handler, and return an error from it where it can fail"
+    )]
+    ProjectorPanicked {
+        /// The stored name of the projector.
+        projector: &'static str,
+        /// The stored name of the event.
+        event: String,
+        /// The position of the event.
+        position: i64,
+        /// The message of the panic.
+        message: String,
+    },
     /// A stored payload doesn't deserialize into the struct of its event.
     #[error(
         "a stream of `{aggregate}` holds an event `{event}` whose payload doesn't deserialize into \
