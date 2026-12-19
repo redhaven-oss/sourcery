@@ -1683,3 +1683,86 @@ async fn an_event_that_another_writer_gave_to_another_aggregate_stops_the_projec
     })
     .await;
 }
+
+/// The handlers of `crossed` that wait for each other once their first row is locked: 2 at first,
+/// then none.
+static CROSSING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static CROSSED: std::sync::LazyLock<tokio::sync::Barrier> =
+    std::sync::LazyLock::new(|| tokio::sync::Barrier::new(2));
+
+/// Adds 1 to the rows `a` and `b` of `crossed`: `a` first in the tenant `left`, `b` first in any
+/// other. The first two handlers wait for each other between the two rows, so their rounds
+/// deadlock.
+#[projector(name = "crossed")]
+async fn crossed(_: Sales, recorded: &Recorded) -> laravel::Result<()> {
+    let keys = if recorded.tenant == "left" {
+        ["a", "b"]
+    } else {
+        ["b", "a"]
+    };
+    for (i, key) in keys.into_iter().enumerate() {
+        if i == 1 && CROSSING.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+            CROSSED.wait().await;
+        }
+        db::table("crossed")
+            .filter(col("k").eq(key))
+            .increment("n", 1)
+            .await?;
+    }
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_deadlock_between_two_rounds_ends_one_run_as_busy_and_counts_no_attempt() {
+    deployed("projector_real_deadlock", async || {
+        if driver() == Driver::Sqlite {
+            return Ok(());
+        }
+        db::default_connection()?
+            .query("CREATE TABLE crossed (k VARCHAR(8) NOT NULL PRIMARY KEY, n BIGINT NOT NULL)")
+            .statement()
+            .await?;
+        for k in ["a", "b"] {
+            db::table("crossed")
+                .insert(values! { k: k, n: 0_i64 })
+                .await?;
+        }
+        for tenant in ["left", "right"] {
+            append::<Order>(tenant, "1", 1, false).await?;
+            drain(tenant).await?;
+        }
+
+        let ends = together(
+            ["left", "right"].map(|tenant| async move { run("crossed", tenant, LIMITS).await }),
+        )
+        .await;
+        let ends: Vec<Ran> = ends.into_iter().collect::<laravel::Result<_>>()?;
+        let busy = usize::from(ends[0].end != Ended::Busy);
+        assert_eq!(
+            [&ends[busy], &ends[1 - busy]],
+            [&ran(0, Ended::Busy), &ran(1, Ended::Done)],
+            "the database ends one round of a deadlock, and the run of that round ends as busy",
+        );
+        let victim = ["left", "right"][busy];
+        let checkpoint = checkpoint_of(victim, "crossed").await?;
+        assert_eq!(
+            (
+                checkpoint.position,
+                checkpoint.attempts,
+                checkpoint.last_error
+            ),
+            (0, 0, None),
+            "a deadlock is the environment's, and counts no attempt",
+        );
+
+        assert_eq!(run("crossed", victim, LIMITS).await?, ran(1, Ended::Done));
+        let rows: Vec<(String, i64)> = db::table("crossed")
+            .select(["k", "n"])
+            .order_by("k")
+            .get()
+            .await?;
+        assert_eq!(rows, [("a".to_owned(), 2), ("b".to_owned(), 2)]);
+        Ok(())
+    })
+    .await;
+}
