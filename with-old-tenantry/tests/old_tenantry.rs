@@ -8,7 +8,8 @@ use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, col};
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
-use redhaven_sourcery::{Aggregate, Event, EventSet, stream};
+use redhaven_sourcery::__private::{LIMITS, position, restart, run, start_over};
+use redhaven_sourcery::{Aggregate, Event, EventSet, Recorded, Work, projector, stream};
 use redhaven_tenantry::{TenantId, TenantryServiceProvider};
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +38,13 @@ impl Aggregate for Order {
     fn apply(&mut self, OrderEvent::Placed(placed): &OrderEvent) {
         self.total += placed.total;
     }
+}
+
+/// A projector, whose runs Sourcery stops before its handler.
+#[projector(name = "sales")]
+async fn sales(_: OrderEvent, _: &Recorded) -> laravel::Result<()> {
+    std::future::ready(()).await;
+    Ok(())
 }
 
 fn place(total: u64) -> impl Fn(&Order) -> laravel::Result<Vec<OrderEvent>> {
@@ -140,6 +148,49 @@ async fn with_the_provider_of_tenantry_0_12_0_each_state_and_execute_stops_befor
             error
                 .to_string()
                 .contains("run `cargo update -p redhaven-tenantry`"),
+            "{error}"
+        );
+    }
+    assert_eq!(*attempts.lock().unwrap(), Vec::<String>::new());
+}
+
+#[laravel::test(app = with_the_provider)]
+async fn with_the_provider_of_tenantry_0_12_0_each_run_restart_start_over_and_step_stops_before_any_sql()
+ {
+    let attempts = attempts();
+
+    let projector = Work::Projector("sales");
+    let done = [
+        (run("sales", LIMITS).await.map(|_| ()), projector),
+        (restart("sales").await, projector),
+        (start_over("sales").await, projector),
+        (position(LIMITS).await.map(|_| ()), Work::Order),
+        (
+            redhaven_tenantry::run(tenant("acme"), || async {
+                run("sales", LIMITS).await.map(|_| ())
+            })
+            .await,
+            projector,
+        ),
+        (
+            redhaven_tenantry::run(tenant("acme"), || async {
+                position(LIMITS).await.map(|_| ())
+            })
+            .await,
+            Work::Order,
+        ),
+    ];
+
+    for (done, work) in done {
+        let error = done.expect_err("Sourcery stops the work");
+        assert!(
+            matches!(
+                error.downcast_ref::<redhaven_sourcery::Error>(),
+                Some(redhaven_sourcery::Error::OldTenantry {
+                    work: stopped,
+                    tenantry: "redhaven-tenantry",
+                }) if *stopped == work
+            ),
             "{error}"
         );
     }

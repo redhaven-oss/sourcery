@@ -314,7 +314,9 @@
 //!   round, and ends as held. Sourcery reports [`Error::UnknownCommit`] through `laravel::report`,
 //!   once.
 //! - A panic of the handler is a failure of its event, with the panic's message. The round rolls
-//!   back.
+//!   back. That holds when a panic unwinds, the default of Cargo's profiles. With
+//!   `panic = "abort"`, the panic ends the process. Its round rolls back, no attempt counts, and
+//!   each later run ends the process again at the event. The projector never stops.
 //! - A lock wait timeout in the handler is a failure, and counts. So is a statement that a timeout
 //!   or another session cancels, as PostgreSQL's 57014, MySQL's 1317 and 3024, and MariaDB's
 //!   1969.
@@ -343,8 +345,9 @@
 //! reads. Sourcery needs Tenantry 0.12.1 or later. An earlier Tenantry says nothing there. Adding a
 //! crate doesn't update the lock file, so an application that already has Tenantry can keep an
 //! earlier one when it adds Sourcery. The provider of an earlier Tenantry sets a section of the
-//! application's config, and Sourcery finds the section. Then each [`state`](Stream::state) and
-//! each [`execute`](Stream::execute) returns [`Error::OldTenantry`], before any SQL.
+//! application's config, and Sourcery finds the section. Then each [`state`](Stream::state), each
+//! [`execute`](Stream::execute), each run of a projector, its restart and its start over, and each
+//! step of the order returns [`Error::OldTenantry`], before any SQL.
 //!
 //! An application can call an earlier Tenantry's `run` and never add its provider. The work still
 //! runs in the tenant. Sourcery sees no tenancy package, so the tenants share each stream, with no
@@ -411,24 +414,18 @@
 //!   SQLite, each writer waits for it.
 //! - Run a projector in its tenant, as with Tenantry's `run`. Then its handler writes on the
 //!   tenant's connection, and the tenancy package checks each query of a tenant table.
-//! - Tenantry 0.12.1 deletes the rows of the application's tables first, then Sourcery's. A round
-//!   whose handler writes a table that the delete already passed waits for the delete, and the
-//!   delete waits for the round's checkpoint. On MySQL, and on MariaDB without
-//!   `innodb_snapshot_isolation`, the database ends the round in a deadlock: the run ends as busy,
-//!   and the delete goes on. That held in each test, as the database ends the transaction that
-//!   changed fewer rows. On MariaDB with `innodb_snapshot_isolation`, the delete fails with error
-//!   1020, as above. On PostgreSQL, nothing waits: the round commits, and the rows that it wrote
-//!   outlive the delete, as the rows of each writer in the tenant during its delete do. Tenantry
-//!   0.12.1 runs jobs in a tenant that is down.
-//! - Tenantry deletes the rows of the tables that the application names in the reverse order of
-//!   the names. So name `sourcery_checkpoints` after the projector's tables, as
+//! - The delete of a tenant can run beside a round of a projector in the tenant. By default,
+//!   Tenantry 0.12.1 deletes the rows of the application's tables first, then Sourcery's. So the
+//!   round can write rows that the delete already passed. On PostgreSQL, those rows outlive the
+//!   delete. On MySQL and MariaDB, the database ends the round or the delete in a deadlock, or
+//!   MariaDB fails the delete with error 1020. Tenantry deletes the rows of the tables that the
+//!   application names in the reverse order of the names. So name `sourcery_checkpoints` after
+//!   the projector's tables, as
 //!   `.tenant_table("daily_sales").tenant_table("sourcery_checkpoints")`. Then the delete deletes
 //!   the checkpoints first, and waits for a round that holds one. Once the round commits, the
 //!   delete deletes the rows that it wrote, on each database. On MariaDB with
-//!   `innodb_snapshot_isolation`, Tenantry 0.12.1 still fails that delete with error 1020.
-//! - On MySQL and MariaDB, the first run of a projector in a tenant inserts its checkpoint. During
-//!   the delete of the tenant, that insert waits for the delete to end. At REPEATABLE READ, it
-//!   waits during the delete of a tenant beside it too.
+//!   `innodb_snapshot_isolation`, Tenantry 0.12.1 can still fail the delete with error 1020. Run
+//!   it again.
 
 #![warn(
     missing_docs,
