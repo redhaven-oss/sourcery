@@ -1737,25 +1737,45 @@ async fn a_deadlock_between_two_rounds_ends_one_run_as_busy_and_counts_no_attemp
         )
         .await;
         let ends: Vec<Ran> = ends.into_iter().collect::<laravel::Result<_>>()?;
-        let busy = usize::from(ends[0].end != Ended::Busy);
-        assert_eq!(
-            [&ends[busy], &ends[1 - busy]],
-            [&ran(0, Ended::Busy), &ran(1, Ended::Done)],
-            "the database ends one round of a deadlock, and the run of that round ends as busy",
-        );
-        let victim = ["left", "right"][busy];
-        let checkpoint = checkpoint_of(victim, "crossed").await?;
-        assert_eq!(
-            (
-                checkpoint.position,
-                checkpoint.attempts,
-                checkpoint.last_error
-            ),
-            (0, 0, None),
-            "a deadlock is the environment's, and counts no attempt",
-        );
-
-        assert_eq!(run("crossed", victim, LIMITS).await?, ran(1, Ended::Done));
+        let busy: Vec<&str> = ["left", "right"]
+            .into_iter()
+            .zip(&ends)
+            .filter(|(_, ran)| ran.end == Ended::Busy)
+            .map(|(tenant, _)| tenant)
+            .collect();
+        for end in &ends {
+            assert!(
+                *end == ran(0, Ended::Busy) || *end == ran(1, Ended::Done),
+                "{ends:?}"
+            );
+        }
+        if snapshot_isolation().await? {
+            assert!(
+                !busy.is_empty(),
+                "on MariaDB with `innodb_snapshot_isolation`, a round that meets the other's lock \
+                 gets error 1020 at once, and its run ends as busy: {ends:?}"
+            );
+        } else {
+            assert_eq!(
+                busy.len(),
+                1,
+                "the database ends one round of a deadlock, and the run of that round ends as \
+                 busy: {ends:?}"
+            );
+        }
+        for victim in busy {
+            let checkpoint = checkpoint_of(victim, "crossed").await?;
+            assert_eq!(
+                (
+                    checkpoint.position,
+                    checkpoint.attempts,
+                    checkpoint.last_error
+                ),
+                (0, 0, None),
+                "a deadlock is the environment's, and counts no attempt",
+            );
+            assert_eq!(run("crossed", victim, LIMITS).await?, ran(1, Ended::Done));
+        }
         let rows: Vec<(String, i64)> = db::table("crossed")
             .select(["k", "n"])
             .order_by("k")

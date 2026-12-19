@@ -496,7 +496,7 @@ async fn a_step_during_the_delete_of_its_tenant_ends_at_once_and_the_delete_neve
             let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
             until_the_delete_waits(&delete).await?;
             let during = tokio::select! {
-                during = central(|| position(LIMITS)) => during?,
+                during = run(tenant_id("acme"), || position(LIMITS)) => during?,
                 () = laravel::task::sleep(Duration::from_secs(5)) => panic!("the step waits"),
             };
             release.notify_one();
