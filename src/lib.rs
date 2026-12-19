@@ -312,8 +312,10 @@
 //! wait shorter or longer, and nothing else.
 //!
 //! On MariaDB with `innodb_snapshot_isolation`, the round's first read gives it a snapshot. A
-//! handler that writes a row that another transaction changed since gets error 1020. The run ends
-//! as busy, and the next one runs the round again.
+//! handler that writes a row that another transaction changed since gets error 1020. So does a
+//! handler that writes a row whose lock another transaction holds, at once and without a wait.
+//! The run ends as busy, and the next one runs the round again. Where MySQL waits for that lock up
+//! to the lock wait timeout, and counts the timeout, MariaDB counts nothing.
 //!
 //! A checkpoint keeps the ID of the event at its position. When the order holds another event
 //! there, or none, the projector stops for the tenant at once. Sourcery reports
