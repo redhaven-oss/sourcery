@@ -61,12 +61,32 @@ const LOCKS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     (
+        "InsertEvents",
+        "on MySQL and MariaDB, waits until the delete of a tenant ends, when that delete runs at \
+         REPEATABLE READ and the new key falls in a gap at the edge of the deleted tenant's rows",
+        &[
+            "tests/order.rs::at_repeatable_read_the_delete_of_a_tenant_makes_an_insert_beside_its_rows_wait_until_it_ends",
+            "tests/order.rs::at_read_committed_the_delete_of_a_tenant_makes_no_other_tenant_wait_and_ends_no_round",
+        ],
+    ),
+    (
         "Add",
-        "locks its new rows alone, and waits for no step: a step locks no gap that a new key \
-         takes",
+        "locks its new rows alone, and waits for no step whose batch is 1 to the most events, \
+         with one tenant or two, with each row of the table in the batch, and with an open append",
         &[
             "tests/order.rs::a_step_of_a_batch_that_is_the_whole_table_locks_its_rows_alone_and_waits_for_no_append",
             "tests/order.rs::no_append_waits_for_a_step_that_is_open_and_a_step_waits_for_no_open_append",
+        ],
+    ),
+    (
+        "Add",
+        "on MySQL and MariaDB, waits until the delete of a tenant ends, when that delete runs at \
+         REPEATABLE READ and the new key falls in a gap at the edge of the deleted tenant's rows, \
+         or the delete's plan scans the table; at READ COMMITTED no append of another tenant waits",
+        &[
+            "tests/order.rs::at_repeatable_read_the_delete_of_a_tenant_makes_an_insert_beside_its_rows_wait_until_it_ends",
+            "tests/order.rs::at_repeatable_read_a_delete_that_scans_the_table_makes_each_append_wait_and_each_step_busy",
+            "tests/order.rs::at_read_committed_the_delete_of_a_tenant_makes_no_other_tenant_wait_and_ends_no_round",
         ],
     ),
     (
@@ -97,6 +117,15 @@ const LOCKS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     (
+        "Create",
+        "on MySQL and MariaDB, waits until the delete of the tenant before it ends, when that \
+         delete runs at REPEATABLE READ",
+        &[
+            "tests/order.rs::at_repeatable_read_the_delete_of_a_tenant_makes_an_insert_beside_its_rows_wait_until_it_ends",
+            "tests/order.rs::at_read_committed_the_delete_of_a_tenant_makes_no_other_tenant_wait_and_ends_no_round",
+        ],
+    ),
+    (
         "Lock",
         "locks the head alone, and skips a head that another transaction holds or deletes",
         &[
@@ -117,11 +146,21 @@ const LOCKS: &[(&str, &str, &[&str])] = &[
     (
         "Claim",
         "locks the rows of the batch alone, by the primary key, and skips each that another \
-         transaction holds; MariaDB fails it with 1020 instead, and the round rolls back",
+         transaction holds; MariaDB fails it with 1020 instead, and the round rolls back, busy",
         &[
             "tests/order.rs::a_round_whose_row_another_writer_holds_changes_nothing_and_waits_for_no_lock",
             "tests/order.rs::a_step_during_the_delete_of_its_tenant_waits_for_no_lock_and_the_delete_never_fails",
             "tests/order.rs::a_step_of_a_batch_that_is_the_whole_table_locks_its_rows_alone_and_waits_for_no_append",
+            "tests/order.rs::at_repeatable_read_a_delete_that_scans_the_table_makes_each_append_wait_and_each_step_busy",
+            "tests/order.rs::a_round_inside_the_caller_s_transaction_returns_the_error_that_ended_that_transaction",
+        ],
+    ),
+    (
+        "Claim",
+        "on MySQL and MariaDB, the lock of a row at the end of a page of the index locks the gap \
+         after it too: an insert of a key in that gap waits for one open round, and no longer",
+        &[
+            "tests/order.rs::an_insert_below_a_key_of_a_round_waits_only_at_the_end_of_a_page_and_only_for_that_round",
         ],
     ),
     (
@@ -131,6 +170,22 @@ const LOCKS: &[(&str, &str, &[&str])] = &[
         &[
             "tests/order.rs::a_step_during_the_delete_of_its_tenant_waits_for_no_lock_and_the_delete_never_fails",
             "tests/order.rs::the_delete_of_a_tenant_waits_for_a_step_that_holds_its_rows_and_then_deletes_them",
+        ],
+    ),
+    (
+        "Insert",
+        "on MySQL and MariaDB, waits until the delete of the tenant after it ends, when that \
+         delete runs at REPEATABLE READ; when the delete then waits for the round's rows, the \
+         database ends the round in a deadlock, the round changes nothing, and the step is busy; \
+         past the lock wait timeout the step returns the database's error, and the round changes \
+         nothing",
+        &[
+            "tests/order.rs::at_repeatable_read_the_delete_of_a_tenant_makes_an_insert_beside_its_rows_wait_until_it_ends",
+            "tests/order.rs::a_deadlock_with_the_delete_of_the_tenant_beside_it_ends_the_round_as_busy_and_changes_nothing",
+            "tests/order.rs::on_postgresql_a_round_that_the_database_ends_in_a_deadlock_is_busy_and_changes_nothing",
+            "tests/order.rs::a_round_that_waits_past_the_lock_timeout_is_the_database_s_error_and_changes_nothing",
+            "tests/order.rs::at_read_committed_the_delete_of_a_tenant_makes_no_other_tenant_wait_and_ends_no_round",
+            "tests/order.rs::appends_and_steps_keep_each_order_whole_while_the_tenants_beside_them_come_and_go",
         ],
     ),
     (
@@ -166,6 +221,17 @@ const LOCKS: &[(&str, &str, &[&str])] = &[
         &[
             "tests/order.rs::the_delete_of_a_tenant_waits_for_a_step_that_holds_its_rows_and_then_deletes_them",
             "with-tenantry/tests/tenantry.rs::the_delete_of_a_tenant_waits_for_a_round_of_its_step_and_then_deletes_its_rows",
+        ],
+    ),
+    (
+        "Deleting",
+        "on MySQL and MariaDB at REPEATABLE READ, locks the gaps at both edges of the tenant's \
+         rows in each index, and each row and gap of a table whose plan scans it, until the delete \
+         ends; at READ COMMITTED it locks the tenant's rows alone; PostgreSQL locks no gap",
+        &[
+            "tests/order.rs::at_repeatable_read_the_delete_of_a_tenant_makes_an_insert_beside_its_rows_wait_until_it_ends",
+            "tests/order.rs::at_repeatable_read_a_delete_that_scans_the_table_makes_each_append_wait_and_each_step_busy",
+            "tests/order.rs::at_read_committed_the_delete_of_a_tenant_makes_no_other_tenant_wait_and_ends_no_round",
         ],
     ),
     (
@@ -278,6 +344,8 @@ const INNODB: [(At, &str); 2] = [
 ];
 
 type Tenant = u8;
+/// A key of an index whose first column is the tenant's ID, as `InnoDB` orders it.
+type IndexKey = (Tenant, u8, u8);
 type Key = u8;
 /// The ID of an event, as its client made it.
 type Id = i8;
@@ -322,6 +390,16 @@ enum Engine {
     InnoDb,
     /// It skips them, as PostgreSQL does.
     Postgres,
+}
+
+/// The isolation of the delete of a tenant on `InnoDB`. PostgreSQL locks no gap at either.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum Isolation {
+    /// `InnoDB` locks the gaps at both edges of the tenant's rows in each index, and each row and
+    /// gap of a table whose plan scans it.
+    RepeatableRead,
+    /// `InnoDB` locks the tenant's rows alone.
+    ReadCommitted,
 }
 
 /// A table of the order, in the order of a delete of a tenant.
@@ -376,11 +454,14 @@ enum Work {
     /// A reader of the tenant's order.
     Reader { tenant: Tenant },
     /// The delete of the tenant: of its rows of each table, in the order of `tables`, in one
-    /// transaction. With `head`, a step gave the tenant its head before.
+    /// transaction. With `head`, a step gave the tenant its head before. With `scan`, its plan
+    /// scans the whole of `sourcery_unpositioned`, as when the tenant holds most of its rows.
     Delete {
         tenant: Tenant,
         tables: [Table; 4],
         head: bool,
+        isolation: Isolation,
+        scan: bool,
     },
     /// The step of the tenant's order that runs after each other task ends, until no event waits.
     Last { tenant: Tenant },
@@ -488,6 +569,9 @@ enum End {
     Failed,
     /// The database stopped the task in a deadlock with a step, and it rolled back.
     FailedWithAStep,
+    /// The database ended the step's round in a deadlock, and the round rolled back: the step is
+    /// busy.
+    Deadlocked,
     Stopped,
 }
 
@@ -584,9 +668,13 @@ struct State {
     heads: Vec<Head>,
     /// The gaps that a delete by a range locks: each key up to the bound, of each tenant.
     ranges: Vec<(TaskId, Key)>,
-    /// The gaps of a tenant's rows in a table, where its new rows go, that the delete of the
-    /// tenant locks on `InnoDB`.
+    /// The gaps at both edges of a tenant's rows in the index of a table, that the delete of the
+    /// tenant locks on `InnoDB` at REPEATABLE READ: from the last key of a tenant before it to the
+    /// first key of a tenant after it.
     gaps: Vec<(TaskId, Tenant, Table)>,
+    /// The deletes that lock each row and each gap of `sourcery_unpositioned`, as a scan of the
+    /// whole table does on `InnoDB` at REPEATABLE READ.
+    scans: Vec<TaskId>,
     /// The next key of each primary.
     keys: [Key; 2],
     /// The clock of the clients: the next ID of an event.
@@ -633,6 +721,19 @@ impl OrderModel {
         self.tasks
             .iter()
             .any(|work| matches!(work, Work::Delete { .. }) && work.tenant() == tenant)
+    }
+
+    /// The isolation of the delete `task`.
+    fn isolation(&self, task: TaskId) -> Isolation {
+        match self.work(task) {
+            Work::Delete { isolation, .. } => isolation,
+            _ => Isolation::RepeatableRead,
+        }
+    }
+
+    /// Whether the plan of the delete `task` scans the whole of `sourcery_unpositioned`.
+    fn scans(&self, task: TaskId) -> bool {
+        matches!(self.work(task), Work::Delete { scan: true, .. })
     }
 
     fn breaks(&self, rule: Rule) -> bool {
@@ -732,12 +833,7 @@ impl State {
                 .find(|&&(holder, bound)| holder != task && key <= bound)
                 .map(|&(holder, _)| holder)
         };
-        let gap = |table: Table| {
-            self.gaps
-                .iter()
-                .find(|&&(holder, of, locked)| holder != task && of == tenant && locked == table)
-                .map(|&(holder, ..)| holder)
-        };
+        let gap = |table: Table, key: IndexKey| self.locked_gap(task, table, key);
         match state.at {
             At::InsertEvents => {
                 let Work::Append { stream, events, .. } = work else {
@@ -752,32 +848,48 @@ impl State {
                             && versions.contains(&row.value.version)
                     })
                     .find_map(|row| row.locked_by(task))
-                    .or_else(|| gap(Table::Events))
+                    .or_else(|| {
+                        versions
+                            .clone()
+                            .find_map(|version| gap(Table::Events, (tenant, stream, version)))
+                    })
             }
             At::Add => {
                 let Work::Append { events, .. } = work else {
                     unreachable!()
                 };
-                self.next_keys(model, task, events)
-                    .into_iter()
+                let keys = self.next_keys(model, task, events);
+                keys.iter()
+                    .copied()
                     .find_map(range)
-                    .or_else(|| gap(Table::Unpositioned))
+                    .or_else(|| {
+                        keys.iter()
+                            .find_map(|&key| gap(Table::Unpositioned, (tenant, key, 0)))
+                    })
+                    .or_else(|| self.scans.iter().copied().find(|&holder| holder != task))
             }
             At::Insert => {
                 let found = state.batch.iter().filter(|&&(.., found)| found);
-                let positions = (state.head + 1..).zip(found);
+                let positions: Vec<(i8, Id)> = (state.head + 1..)
+                    .zip(found)
+                    .map(|(position, &(_, id, _))| (position, id))
+                    .collect();
                 positions
-                    .into_iter()
-                    .find_map(|(position, (_, id, _))| {
+                    .iter()
+                    .find_map(|&(position, id)| {
                         self.positions
                             .iter()
                             .filter(|row| {
                                 row.value.tenant == tenant
-                                    && (row.value.position == position || row.value.id == *id)
+                                    && (row.value.position == position || row.value.id == id)
                             })
                             .find_map(|row| row.locked_by(task))
                     })
-                    .or_else(|| gap(Table::Positions))
+                    .or_else(|| {
+                        positions.iter().find_map(|&(position, _)| {
+                            gap(Table::Positions, (tenant, position.unsigned_abs(), 0))
+                        })
+                    })
             }
             At::Delete if model.breaks(Rule::DeleteByKeys) => {
                 let bound = self.range_bound(state);
@@ -803,7 +915,7 @@ impl State {
                 .head(tenant)
                 .and_then(|head| head.holder)
                 .filter(|&holder| holder != task),
-            At::Create => gap(Table::Heads),
+            At::Create => gap(Table::Heads, (tenant, 0, 0)),
             At::Deleting => {
                 let skips = model.engine == Engine::Postgres;
                 let held = |writer: Option<TaskId>, deleter: Option<TaskId>| {
@@ -818,6 +930,10 @@ impl State {
                         .events
                         .iter()
                         .filter(|row| row.value.tenant == tenant)
+                        .find_map(|row| held(row.writer, row.deleter)),
+                    Table::Unpositioned if model.scans(task) => self
+                        .unpositioned
+                        .iter()
                         .find_map(|row| held(row.writer, row.deleter)),
                     Table::Unpositioned => self
                         .unpositioned
@@ -837,6 +953,45 @@ impl State {
             }
             _ => None,
         }
+    }
+
+    /// The keys of the index of `table` that a delete of a tenant reads: its rows, in the order of
+    /// the index, from the tenant on.
+    fn index_keys(&self, table: Table) -> Vec<IndexKey> {
+        match table {
+            Table::Events => self
+                .events
+                .iter()
+                .map(|row| (row.value.tenant, row.value.stream, row.value.version))
+                .collect(),
+            Table::Unpositioned => self
+                .unpositioned
+                .iter()
+                .map(|row| (row.value.tenant, row.value.key, 0))
+                .collect(),
+            Table::Positions => self
+                .positions
+                .iter()
+                .map(|row| (row.value.tenant, row.value.position.unsigned_abs(), 0))
+                .collect(),
+            Table::Heads => self.heads.iter().map(|head| (head.tenant, 0, 0)).collect(),
+        }
+    }
+
+    /// The delete, other than `task`, that locks the gap of the index of `table` where the key
+    /// `key` goes: between the last key of a tenant before the deleted tenant and the first key of
+    /// a tenant after it.
+    fn locked_gap(&self, task: TaskId, table: Table, key: IndexKey) -> Option<TaskId> {
+        let keys = self.index_keys(table);
+        self.gaps
+            .iter()
+            .filter(|&&(holder, _, locked)| holder != task && locked == table)
+            .find(|&&(_, deleted, _)| {
+                let after = keys.iter().filter(|key| key.0 < deleted).max();
+                let before = keys.iter().filter(|key| key.0 > deleted).min();
+                after.is_none_or(|after| *after < key) && before.is_none_or(|before| key < *before)
+            })
+            .map(|&(holder, ..)| holder)
     }
 
     /// The bound of the gap that a delete by a range locks: the first key after the batch's last
@@ -929,6 +1084,7 @@ impl State {
         }
         self.ranges.retain(|&(holder, _)| holder != task);
         self.gaps.retain(|&(holder, ..)| holder != task);
+        self.scans.retain(|&holder| holder != task);
     }
 
     fn roll_back(&mut self, task: TaskId) {
@@ -954,6 +1110,7 @@ impl State {
         }
         self.ranges.retain(|&(holder, _)| holder != task);
         self.gaps.retain(|&(holder, ..)| holder != task);
+        self.scans.retain(|&holder| holder != task);
     }
 
     /// Runs the next statement of `task`, which waits for no lock.
@@ -1129,13 +1286,15 @@ impl State {
             }
             At::Claim => {
                 let batch = self.task(task).batch.clone();
-                let free = batch.iter().all(|&(key, ..)| {
-                    self.unpositioned.iter().any(|row| {
-                        row.value.key == key
-                            && row.value.tenant == tenant
-                            && row.locked_by(task).is_none()
-                    })
-                });
+                let scanned = self.scans.iter().any(|&holder| holder != task);
+                let free = !scanned
+                    && batch.iter().all(|&(key, ..)| {
+                        self.unpositioned.iter().any(|row| {
+                            row.value.key == key
+                                && row.value.tenant == tenant
+                                && row.locked_by(task).is_none()
+                        })
+                    });
                 if free {
                     for row in &mut self.unpositioned {
                         if batch.iter().any(|&(key, ..)| key == row.value.key) {
@@ -1261,8 +1420,11 @@ impl State {
                         }
                     }
                 }
-                if !skips {
+                if !skips && model.isolation(task) == Isolation::RepeatableRead {
                     self.gaps.push((task, tenant, table));
+                    if table == Table::Unpositioned && model.scans(task) {
+                        self.scans.push(task);
+                    }
                 }
                 let state = self.task_mut(task);
                 state.tables += 1;
@@ -1310,6 +1472,19 @@ impl State {
                 .ids()
                 .filter(|&task| matches!(model.work(task), Work::Reader { .. }))
                 .all(|task| !self.has_more(model, task))
+    }
+}
+
+impl OrderModel {
+    /// Whether the database spares `task` in its deadlock: `InnoDB` rolls back the transaction
+    /// that changed and locked the least, and a delete whose plan scans the table locked more than
+    /// a step or an append.
+    fn spared(&self, state: &State, task: TaskId) -> bool {
+        self.scans(task)
+            && state
+                .in_a_cycle(self, task)
+                .iter()
+                .any(|&other| !matches!(self.work(other), Work::Delete { .. }))
     }
 }
 
@@ -1362,6 +1537,7 @@ impl Model for OrderModel {
                 .collect(),
             ranges: Vec::new(),
             gaps: Vec::new(),
+            scans: Vec::new(),
             keys: match self.keys {
                 Keys::OnePrimary => [1, 0],
                 Keys::TwoPrimaries => [0, 0],
@@ -1382,7 +1558,7 @@ impl Model for OrderModel {
                 actions.push(Action::Stop(task));
             }
             if state.waits_for(self, task).is_some() {
-                if state.in_deadlock(self, task) {
+                if state.in_deadlock(self, task) && !self.spared(state, task) {
                     actions.push(Action::Deadlock(task));
                 }
                 continue;
@@ -1414,7 +1590,9 @@ impl Model for OrderModel {
                 let cycle = state.in_a_cycle(self, task);
                 let with_a_step = cycle.iter().any(|&other| self.work(other).is_step());
                 state.roll_back(task);
-                state.task_mut(task).at = At::Done(if with_a_step {
+                state.task_mut(task).at = At::Done(if self.work(task).is_step() {
+                    End::Deadlocked
+                } else if with_a_step {
                     End::FailedWithAStep
                 } else {
                     End::Failed
@@ -1553,6 +1731,15 @@ impl Model for OrderModel {
                 })
             }),
             Property::<Self>::always(
+                "no task of another tenant waits for the delete of a tenant",
+                |model, state| {
+                    state.waits(model).iter().all(|&(task, holder)| {
+                        !matches!(model.work(holder), Work::Delete { .. })
+                            || model.work(task).tenant() == model.work(holder).tenant()
+                    })
+                },
+            ),
+            Property::<Self>::always(
                 "a task that ends, as a step that stops, holds no row and no lock",
                 |model, state| {
                     model
@@ -1571,6 +1758,7 @@ impl Model for OrderModel {
                                 && !state.events.iter().any(|row| holds(row.deleter))
                                 && !state.positions.iter().any(|row| holds(row.deleter))
                                 && !state.gaps.iter().any(|&(holder, ..)| holder == task)
+                                && !state.scans.contains(&task)
                         })
                 },
             ),
@@ -1615,17 +1803,38 @@ impl Model for OrderModel {
                 },
             ));
         }
-        if self
-            .tasks
-            .iter()
-            .any(|work| matches!(work, Work::Delete { .. }))
-        {
+        if self.tasks.iter().any(|work| {
+            matches!(work, Work::Delete { .. })
+                && self.tasks.iter().any(
+                    |other| matches!(other, Work::Step { tenant, .. } if *tenant == work.tenant()),
+                )
+        }) {
             properties.push(Property::<Self>::sometimes(
                 "a step ends at once during the delete of its tenant",
                 |_, state| {
                     state.tasks.iter().any(|task| {
                         matches!(task.at, At::Done(End::Busy | End::Taken | End::NoHead))
                     })
+                },
+            ));
+        }
+        if self.tasks.iter().any(|work| {
+            matches!(
+                work,
+                Work::Delete {
+                    scan: true,
+                    isolation: Isolation::RepeatableRead,
+                    ..
+                }
+            )
+        }) {
+            properties.push(Property::<Self>::sometimes(
+                "the database ends a round in a deadlock, and its step is busy",
+                |_, state| {
+                    state
+                        .tasks
+                        .iter()
+                        .any(|task| task.at == At::Done(End::Deadlocked))
                 },
             ));
         }
@@ -1705,12 +1914,15 @@ fn reader(tenant: Tenant) -> Work {
     Work::Reader { tenant }
 }
 
-/// The delete of `tenant`, whose head a step made before.
+/// The delete of `tenant`, whose head a step made before, at REPEATABLE READ, as Tenantry runs
+/// it on MySQL and MariaDB.
 fn delete(tenant: Tenant, tables: [Table; 4]) -> Work {
     Work::Delete {
         tenant,
         tables,
         head: true,
+        isolation: Isolation::RepeatableRead,
+        scan: false,
     }
 }
 
@@ -1720,6 +1932,41 @@ fn delete_without_a_head(tenant: Tenant, tables: [Table; 4]) -> Work {
         tenant,
         tables,
         head: false,
+        isolation: Isolation::RepeatableRead,
+        scan: false,
+    }
+}
+
+/// The delete of `tenant` at READ COMMITTED, as a tenancy package can run it.
+fn delete_at_read_committed(tenant: Tenant, tables: [Table; 4]) -> Work {
+    Work::Delete {
+        tenant,
+        tables,
+        head: true,
+        isolation: Isolation::ReadCommitted,
+        scan: false,
+    }
+}
+
+/// The delete of `tenant` at READ COMMITTED, whose plan scans `sourcery_unpositioned`.
+fn delete_at_read_committed_that_scans(tenant: Tenant) -> Work {
+    Work::Delete {
+        tenant,
+        tables: TENANTRY,
+        head: true,
+        isolation: Isolation::ReadCommitted,
+        scan: true,
+    }
+}
+
+/// The delete of `tenant` at REPEATABLE READ, whose plan scans `sourcery_unpositioned`.
+fn delete_that_scans(tenant: Tenant) -> Work {
+    Work::Delete {
+        tenant,
+        tables: TENANTRY,
+        head: true,
+        isolation: Isolation::RepeatableRead,
+        scan: true,
     }
 }
 
@@ -1807,23 +2054,32 @@ scenario!(
 );
 
 scenario!(
-    a_step_and_an_append_during_the_delete_of_the_tenant_in_tenantry_s_order,
+    at_read_committed_a_step_and_an_append_during_the_delete_of_the_tenant_in_tenantry_s_order,
     [
         append(0, 0, 1),
         append(1, 0, 1),
         step(0, 1, 1),
         step(1, 1, 1),
-        delete(0, TENANTRY),
+        delete_at_read_committed(0, TENANTRY),
     ]
 );
 scenario!(
-    a_step_and_an_append_during_the_delete_of_the_tenant_in_the_reverse_order,
+    at_read_committed_a_step_and_an_append_during_the_delete_of_the_tenant_in_the_reverse_order,
     [
         append(0, 0, 1),
         append(1, 0, 1),
         step(0, 1, 1),
         step(1, 1, 1),
-        delete(0, REVERSE),
+        delete_at_read_committed(0, REVERSE),
+    ]
+);
+scenario!(
+    at_read_committed_no_task_of_the_tenant_before_waits_for_a_delete_that_scans,
+    [
+        append(0, 0, 1),
+        append(0, 1, 1),
+        step(0, 1, 1),
+        delete_at_read_committed_that_scans(1),
     ]
 );
 scenario!(
@@ -1847,6 +2103,59 @@ scenario!(
     ]
 );
 
+limit!(
+    at_repeatable_read_the_step_of_the_tenant_after_the_deleted_one_waits_in_tenantry_s_order,
+    Keys::OnePrimary,
+    [
+        append(0, 0, 1),
+        append(1, 0, 1),
+        step(0, 1, 1),
+        step(1, 1, 1),
+        delete(0, TENANTRY),
+    ],
+    [
+        "a step never waits for a lock",
+        "no task of another tenant waits for the delete of a tenant"
+    ]
+);
+limit!(
+    at_repeatable_read_the_step_of_the_tenant_after_the_deleted_one_waits_in_the_reverse_order,
+    Keys::OnePrimary,
+    [
+        append(0, 0, 1),
+        append(1, 0, 1),
+        step(0, 1, 1),
+        step(1, 1, 1),
+        delete(0, REVERSE),
+    ],
+    [
+        "a step never waits for a lock",
+        "no task of another tenant waits for the delete of a tenant"
+    ]
+);
+limit!(
+    at_repeatable_read_the_append_and_the_step_of_the_tenant_before_the_deleted_one_wait,
+    Keys::OnePrimary,
+    [append(0, 0, 1), step(0, 1, 1), delete(1, TENANTRY)],
+    [
+        "a step never waits for a lock",
+        "no task of another tenant waits for the delete of a tenant"
+    ]
+);
+limit!(
+    at_repeatable_read_a_step_beside_a_delete_that_scans_is_busy_after_a_deadlock,
+    Keys::OnePrimary,
+    [
+        append(0, 0, 1),
+        append(0, 1, 1),
+        step(0, 1, 1),
+        delete_that_scans(1),
+    ],
+    [
+        "a step never waits for a lock",
+        "no task of another tenant waits for the delete of a tenant"
+    ]
+);
 limit!(
     on_innodb_the_first_step_of_a_tenant_during_its_delete_waits_to_make_the_head,
     Keys::OnePrimary,

@@ -11,9 +11,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::deployment::{Deployment, driver, innodb_status, lock_waits, signalled, together};
+use common::deployment::{
+    Deployment, driver, innodb_status, lock_waits, signalled, snapshot_isolation, together,
+};
 use common::{Order, OrderEvent, OrderPlaced, attempts, sourcery};
-use laravel::db::{self, Driver, col, values};
+use laravel::config::database::ConnectionConfig;
+use laravel::db::{self, AssertSqlSafe, Driver, col, values};
 use laravel::str::Uuid;
 use redhaven_sourcery::__private::{End, LIMITS, Limits, Positioned, Round, position, read, round};
 use redhaven_sourcery::{Error, stream};
@@ -669,29 +672,35 @@ async fn locks_of(connection: i64) -> laravel::Result<Vec<Held>> {
             })
             .collect());
     }
-    for _ in 0..50 {
+    for _ in 0..500 {
         let held = mariadb_locks_of(connection).await?;
-        if !held.iter().any(|lock| lock.key.starts_with("Record lock")) {
+        if let Some(held) = held
+            && !held.iter().any(|lock| lock.key.starts_with("Record lock"))
+        {
             return Ok(held);
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!(
-        "For 1 s, MariaDB's status left out the fields of a record that the transaction of \
-         connection {connection} locks. MariaDB writes them only when it gets the record's page \
-         without a wait. Find what holds the page."
+        "For 10 s, MariaDB's status left out the transaction of connection {connection}, or the \
+         fields of a record that it locks. MariaDB cuts its status when it grows long, as with the \
+         locks of another test, and writes the fields of a record only when it gets the record's \
+         page without a wait."
     );
 }
 
 /// The record locks of the transaction on the connection `connection`, as one read of MariaDB's
-/// status shows them. A record whose fields the status left out has the key `Record lock, …`.
-async fn mariadb_locks_of(connection: i64) -> laravel::Result<Vec<Held>> {
+/// status shows them, or `None` when the status left out the transaction. A record whose fields
+/// the status left out has the key `Record lock, …`.
+async fn mariadb_locks_of(connection: i64) -> laravel::Result<Option<Vec<Held>>> {
     let status = innodb_status().await?;
     let thread = format!("MariaDB thread id {connection},");
-    let transaction = status
+    let Some(transaction) = status
         .split("---TRANSACTION")
         .find(|transaction| transaction.contains(&thread))
-        .unwrap_or_else(|| panic!("no transaction of {thread} in:\n{status}"));
+    else {
+        return Ok(None);
+    };
     let mut held = Vec::new();
     let mut lock: Option<(String, String, bool)> = None;
     for line in transaction.lines() {
@@ -722,7 +731,63 @@ async fn mariadb_locks_of(connection: i64) -> laravel::Result<Vec<Held>> {
             lock = lock.filter(|_| !line.starts_with("TABLE LOCK"));
         }
     }
-    Ok(held)
+    Ok(Some(held))
+}
+
+/// Fails unless the claim and the delete of a round, as `plans_of` reads them, each read a range
+/// of the primary key alone.
+fn assert_each_reads_a_range_of_the_primary_key(
+    plans: &[(String, Option<String>, Option<String>)],
+    case: &str,
+) {
+    assert_eq!(
+        plans.len(),
+        2,
+        "the claim and the delete of the round: {case}"
+    );
+    for plan in plans {
+        assert_eq!(
+            (plan.0.as_str(), plan.1.as_deref(), plan.2.as_deref()),
+            ("u", Some("range"), Some("PRIMARY")),
+            "\nWith {case}, a statement of the round doesn't read a range of the primary key: \
+             {plans:?}\nMariaDB turns a list of `in_predicate_conversion_threshold` values or more, \
+             1,000 by default, into a join, and then scans and locks the whole table. Keep \
+             `MOST_EVENTS` well below it.\n"
+        );
+    }
+}
+
+/// The plan of the last claim and the last delete of a round of the rows `keys` of acme in `sent`,
+/// on MySQL and MariaDB: the table, the access type and the index of each row of their `EXPLAIN`.
+/// For one key, MySQL's `EXPLAIN` of the delete reads the row with its lock, and waits for the
+/// round.
+async fn plans_of(
+    sent: &[String],
+    keys: &[i64],
+) -> laravel::Result<Vec<(String, Option<String>, Option<String>)>> {
+    let mut plans = Vec::new();
+    for start in ["SELECT `u`.`id` FROM", "DELETE `u` FROM"] {
+        let sql = sent
+            .iter()
+            .rev()
+            .find(|sql| sql.starts_with(start) && sql.matches('?').count() == keys.len() + 1)
+            .unwrap_or_else(|| panic!("the round sends `{start} …` for {} keys", keys.len()));
+        let connection = db::default_connection()?;
+        let explain = keys.iter().fold(
+            connection
+                .query(AssertSqlSafe(format!("EXPLAIN {sql}")))
+                .bind("acme"),
+            |query, key| query.bind(*key),
+        );
+        for row in explain.select().await? {
+            plans.push((
+                row.try_get::<Option<String>>("table")?.unwrap_or_default(),
+                row.try_get::<Option<String>>("type")?,
+                row.try_get::<Option<String>>("key")?,
+            ));
+        }
+    }
+    Ok(plans)
 }
 
 /// The key of a record of `sourcery_unpositioned` with the key `key`, as the lock table of the
@@ -781,35 +846,58 @@ async fn a_step_of_a_batch_that_is_the_whole_table_locks_its_rows_alone_and_wait
                     .statement()
                     .await?;
             }
-            for size in [1, 2, 50, 200] {
-                for tenants in [1, 2] {
-                    let case = format!("{size} rows of acme, of {tenants} tenants");
-                    for of in ["acme", "globex", "initech"] {
-                        drain(of).await?;
-                    }
-                    append("acme", "7", size).await?;
-                    if tenants == 2 {
-                        append("globex", "7", size).await?;
-                    }
-                    let open = hold_append("open").await;
-                    let keys: Vec<i64> = unpositioned("acme").await?.iter().map(|(key, _)| *key).collect();
-                    let held = hold_step("acme", u64::try_from(size)?).await;
-                    let locks = if innodb {
-                        locks_of(held.connection.unwrap()).await?
-                    } else {
-                        Vec::new()
-                    };
-                    for (of, id) in [("acme", "7"), ("acme", "new"), ("globex", "7"), ("initech", "1")] {
-                        at_once(impatient(async || append(of, id, 1).await)).await?;
-                    }
-                    let globex = at_once(position("globex", LIMITS)).await?;
-                    assert_eq!(held.commit().await?, moved(u64::try_from(size)?, true), "{case}");
-                    let after = at_once(position("", LIMITS)).await?;
+            let most = usize::try_from(most_events())?;
+            for (size, tenants, open) in [1, 2, 50, 200, most]
+                .into_iter()
+                .flat_map(|size| [(size, 1, false), (size, 2, false), (size, 1, true), (size, 2, true)])
+            {
+                let case = format!("{size} rows of acme, of {tenants} tenants, an open append: {open}");
+                for of in ["acme", "globex", "initech", ""] {
+                    drain(of).await?;
+                }
+                append("acme", "7", size).await?;
+                if tenants == 2 {
+                    append("globex", "7", size).await?;
+                }
+                let open = if open { Some(hold_append("open").await) } else { None };
+                let keys: Vec<i64> = unpositioned("acme").await?.iter().map(|(key, _)| *key).collect();
+                let rows = db::table("sourcery_unpositioned").count().await?;
+                if tenants == 1 && open.is_none() {
+                    assert_eq!(rows, u64::try_from(size)?, "the batch is each row of the table: {case}");
+                }
+                let sent = attempts();
+                let held = hold_step("acme", u64::try_from(size)?).await;
+                let plans = if innodb && size > 1 {
+                    let sent = sent.lock().unwrap().clone();
+                    plans_of(&sent, &keys).await?
+                } else {
+                    Vec::new()
+                };
+                let locks = if innodb {
+                    locks_of(held.connection.unwrap()).await?
+                } else {
+                    Vec::new()
+                };
+                for (of, id) in [("acme", "7"), ("acme", "new"), ("globex", "7"), ("initech", "1")] {
+                    at_once(impatient(async || append(of, id, 1).await)).await?;
+                }
+                let globex = at_once(position("globex", LIMITS)).await?;
+                assert_eq!(held.commit().await?, moved(u64::try_from(size)?, true), "{case}");
+                let after = at_once(position("", LIMITS)).await?;
+                let opened = open.is_some();
+                if let Some(open) = open {
                     open.commit().await?;
+                }
 
-                    assert_eq!(globex.end, End::Done, "{case}");
-                    assert_eq!(after.events, 0, "the append is open: {case}");
-                    if innodb {
+                assert_eq!(globex.end, End::Done, "{case}");
+                assert_eq!(after.events, 0, "no event of no tenant waits, or one is open: {case}");
+                if innodb && size > 1 {
+                    assert_each_reads_a_range_of_the_primary_key(&plans, &case);
+                }
+                if opened {
+                    drain("").await?;
+                }
+                if innodb {
                         assert!(!locks.is_empty(), "the step holds its locks: {case}");
                     }
                     for lock in &locks {
@@ -824,8 +912,6 @@ async fn a_step_of_a_batch_that_is_the_whole_table_locks_its_rows_alone_and_wait
                              that starts a page. Each lock:\n{locks:#?}\n"
                         );
                     }
-                    drain("").await?;
-                }
             }
             for of in ["acme", "globex", "initech", ""] {
                 drain(of).await?;
@@ -840,6 +926,99 @@ async fn a_step_of_a_batch_that_is_the_whole_table_locks_its_rows_alone_and_wait
                      table sees no such lock:\n{control:#?}\nFix `locks_of` for the server's lock \
                      table.\n"
                 );
+            }
+            Ok(())
+        })
+        .await;
+}
+
+/// Whether the database stopped a statement that waited for a lock longer than its timeout.
+fn waited_for_a_lock(error: &laravel::Error) -> bool {
+    let server = error
+        .downcast_ref::<db::DatabaseError>()
+        .and_then(db::DatabaseError::as_server_error);
+    server.and_then(|server| server.mysql_errno) == Some(1205)
+        || server.and_then(|server| server.code.as_deref()) == Some("55P03")
+}
+
+/// Inserts a row of `sourcery_unpositioned` with the key `key`, of a tenant whose event is gone.
+async fn insert_key(key: i64) -> laravel::Result<u64> {
+    db::table("sourcery_unpositioned")
+        .insert(values! { id: key, tenant_id: "other", event_id: laravel::str::uuid() })
+        .await
+}
+
+#[laravel::test]
+async fn an_insert_below_a_key_of_a_round_waits_only_at_the_end_of_a_page_and_only_for_that_round()
+{
+    let deployment = Deployment::new("order_page_end");
+    deployment
+        .run(deployment.configure().create(), async || {
+            if driver() == Driver::Sqlite {
+                return Ok(());
+            }
+            let innodb = matches!(driver(), Driver::MySql | Driver::MariaDb);
+            if driver() == Driver::MariaDb {
+                db::default_connection()?
+                    .query("SET GLOBAL innodb_status_output_locks = ON")
+                    .statement()
+                    .await?;
+            }
+            let most = i64::try_from(most_events())?;
+            let rows: Vec<_> = (0..most + 200)
+                .map(|row| {
+                    let tenant = if row < most { "acme" } else { "globex" };
+                    values! { id: 2 * row + 1, tenant_id: tenant, event_id: laravel::str::uuid() }
+                })
+                .collect();
+            db::table("sourcery_unpositioned").insert(rows).await?;
+            if driver() == Driver::Postgres {
+                db::default_connection()?
+                    .query("SELECT setval('sourcery_unpositioned_id_seq', 100000)")
+                    .statement()
+                    .await?;
+            }
+            let keys: Vec<i64> = unpositioned("acme")
+                .await?
+                .iter()
+                .map(|(key, _)| *key)
+                .collect();
+            let held = hold_step("acme", most_events()).await;
+            let mut waited = Vec::new();
+            for key in &keys {
+                match impatient(async || insert_key(key - 1).await).await {
+                    Ok(_) => {}
+                    Err(error) if waited_for_a_lock(&error) => waited.push(key - 1),
+                    Err(error) => return Err(error),
+                }
+            }
+            at_once(impatient(async || append("other", "7", 1).await)).await?;
+            for row in (most..most + 200).step_by(20) {
+                at_once(impatient(async || insert_key(2 * row + 2).await)).await?;
+            }
+            let round = held.commit().await?;
+            for key in &waited {
+                at_once(insert_key(*key)).await?;
+            }
+
+            assert_eq!(
+                round,
+                Round::Moved {
+                    events: 0,
+                    removed: most_events(),
+                    full: true
+                }
+            );
+            assert!(
+                waited.len() * 10 < keys.len(),
+                "\nOf {} inserts of a key just below a key of the round, {} waited: {waited:?}. An \
+                 insert waits for the round only at the end of a page, before a key of the round \
+                 that starts the next page.\n",
+                keys.len(),
+                waited.len()
+            );
+            if !innodb {
+                assert!(waited.is_empty(), "PostgreSQL locks no gap: {waited:?}");
             }
             Ok(())
         })
@@ -1058,16 +1237,74 @@ struct TenantDelete {
     release: Arc<Notify>,
 }
 
+/// The isolation of a delete of a tenant: the database's own, which is REPEATABLE READ on MySQL
+/// and MariaDB, or READ COMMITTED.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Isolation {
+    Default,
+    ReadCommitted,
+}
+
 async fn delete_tenant(
     tenant: &'static str,
     order: [&'static str; 4],
     pause: usize,
+) -> TenantDelete {
+    delete_tenant_at(tenant, order, pause, Isolation::Default).await
+}
+
+/// Starts the transaction of the framework again at READ COMMITTED, on its connection. MySQL and
+/// MariaDB take the isolation of a session when its next transaction starts. MySQL takes no
+/// `START TRANSACTION` in a prepared statement, so its next statement starts it, without
+/// autocommit.
+async fn at_read_committed() -> laravel::Result<()> {
+    let connection = db::default_connection()?;
+    if connection.driver() == Driver::Postgres {
+        connection
+            .query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .statement()
+            .await?;
+        return Ok(());
+    }
+    for sql in [
+        "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        "COMMIT",
+        "SET autocommit = 0",
+    ] {
+        connection.query(sql).statement().await?;
+    }
+    Ok(())
+}
+
+/// Commits the transaction of `at_read_committed`, and gives its connection back as it was.
+async fn end_read_committed() -> laravel::Result<()> {
+    let connection = db::default_connection()?;
+    if connection.driver() == Driver::Postgres {
+        return Ok(());
+    }
+    for sql in [
+        "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        "SET autocommit = 1",
+    ] {
+        connection.query(sql).statement().await?;
+    }
+    Ok(())
+}
+
+async fn delete_tenant_at(
+    tenant: &'static str,
+    order: [&'static str; 4],
+    pause: usize,
+    isolation: Isolation,
 ) -> TenantDelete {
     let (paused, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let mut task = laravel::task::spawn({
         let (paused, release) = (Arc::clone(&paused), Arc::clone(&release));
         async move {
             db::transaction(async |_| {
+                if isolation == Isolation::ReadCommitted {
+                    at_read_committed().await?;
+                }
                 for (at, table) in order.into_iter().enumerate() {
                     if at == pause {
                         paused.notify_one();
@@ -1081,6 +1318,9 @@ async fn delete_tenant(
                 if pause == order.len() {
                     paused.notify_one();
                     release.notified().await;
+                }
+                if isolation == Isolation::ReadCommitted {
+                    end_read_committed().await?;
                 }
                 Ok(())
             })
@@ -1096,6 +1336,561 @@ impl TenantDelete {
         self.release.notify_one();
         self.task.await?
     }
+}
+
+/// The tenants of a case of a delete: one that sorts just before the deleted tenant, the deleted
+/// tenant, and one that sorts just after it.
+fn beside(case: &str) -> [&'static str; 3] {
+    ["s", "t", "v"].map(|end| &*Box::leak(format!("{case}{end}").into_boxed_str()))
+}
+
+/// What a tenant beside a deleted tenant does during its delete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Beside {
+    /// The step of the tenant before it, which has positions.
+    StepBefore,
+    /// An append of the tenant before it, to its last stream.
+    AppendBefore,
+    /// The first step of the tenant after it, which has its head.
+    FirstStepAfter,
+    /// The first step of the tenant after it, which has no head yet.
+    FirstStepWithoutAHeadAfter,
+    /// An append of the tenant after it, to a stream before its streams.
+    AppendAfter,
+}
+
+const BESIDE: [Beside; 5] = [
+    Beside::StepBefore,
+    Beside::AppendBefore,
+    Beside::FirstStepAfter,
+    Beside::FirstStepWithoutAHeadAfter,
+    Beside::AppendAfter,
+];
+
+/// Gives the tenant before the deleted tenant `t` 3 events with positions and 2 without, and `t`
+/// 3 events with positions and `rows` without. The tenant after `t` gets what `work` needs.
+async fn prepare(work: Beside, [s, t, v]: [&'static str; 3], rows: usize) -> laravel::Result<()> {
+    for of in [s, t] {
+        append(of, "7", 3).await?;
+        drain(of).await?;
+    }
+    append(s, "7", 2).await?;
+    for rows in (0..rows).step_by(100).map(|start| (rows - start).min(100)) {
+        append(t, "7", rows).await?;
+    }
+    match work {
+        Beside::FirstStepAfter => {
+            create_head(v).await?;
+            append(v, "7", 2).await?;
+        }
+        Beside::FirstStepWithoutAHeadAfter => append(v, "7", 2).await?,
+        Beside::AppendAfter => {
+            append(v, "7", 3).await?;
+            drain(v).await?;
+        }
+        Beside::StepBefore | Beside::AppendBefore => {}
+    }
+    Ok(())
+}
+
+/// The plan of the delete of the rows of `tenant` from `sourcery_unpositioned`, on MySQL and
+/// MariaDB: `ALL` when it scans the whole table.
+async fn delete_plan(tenant: &str) -> laravel::Result<Option<String>> {
+    let rows = db::default_connection()?
+        .query("EXPLAIN DELETE FROM sourcery_unpositioned WHERE tenant_id = ?")
+        .bind(tenant)
+        .select()
+        .await?;
+    rows[0].try_get::<Option<String>>("type")
+}
+
+/// What `work` did during the delete of a tenant.
+enum During {
+    AtOnce,
+    /// It waited for a lock: an append, which the database stopped after a second, or a step,
+    /// which still runs.
+    Waited(Option<JoinHandle<laravel::Result<Positioned>>>),
+}
+
+/// Runs `work` while the delete of the tenant between `s` and `v` holds its locks.
+async fn during(work: Beside, [s, _, v]: [&'static str; 3]) -> laravel::Result<During> {
+    let append_to = match work {
+        Beside::AppendBefore => Some((s, "7")),
+        Beside::AppendAfter => Some((v, "0")),
+        _ => None,
+    };
+    if let Some((of, id)) = append_to {
+        return match impatient(async || append(of, id, 1).await).await {
+            Ok(()) => Ok(During::AtOnce),
+            Err(error) if waited_for_a_lock(&error) => Ok(During::Waited(None)),
+            Err(error) => Err(error),
+        };
+    }
+    let of = if work == Beside::StepBefore { s } else { v };
+    let mut step = laravel::task::spawn(async move { position(of, LIMITS).await });
+    tokio::select! {
+        done = &mut step => {
+            let done = done??;
+            assert_eq!((done.events, done.end), (2, End::Done), "{work:?}");
+            Ok(During::AtOnce)
+        }
+        waited = lock_waits(1) => {
+            waited?;
+            Ok(During::Waited(Some(step)))
+        }
+    }
+}
+
+/// Ends the work of `during` after the delete commits, and returns whether it waited.
+async fn after(done: During, work: Beside, [s, _, v]: [&'static str; 3]) -> laravel::Result<bool> {
+    match done {
+        During::AtOnce => Ok(false),
+        During::Waited(Some(step)) => {
+            let done = step.await??;
+            assert_eq!((done.events, done.end), (2, End::Done), "{work:?}");
+            Ok(true)
+        }
+        During::Waited(None) => {
+            let (of, id) = if work == Beside::AppendBefore {
+                (s, "7")
+            } else {
+                (v, "0")
+            };
+            at_once(append(of, id, 1)).await?;
+            Ok(true)
+        }
+    }
+}
+
+#[laravel::test]
+async fn at_repeatable_read_the_delete_of_a_tenant_makes_an_insert_beside_its_rows_wait_until_it_ends()
+ {
+    let deployment = Deployment::new("order_beside");
+    deployment
+        .run(deployment.configure().create(), async || {
+            if driver() == Driver::Sqlite {
+                return Ok(());
+            }
+            let innodb = matches!(driver(), Driver::MySql | Driver::MariaDb);
+            for (case, work) in BESIDE.into_iter().enumerate() {
+                let tenants = beside(&format!("c{case}"));
+                prepare(work, tenants, 3).await?;
+
+                let delete = delete_tenant(tenants[1], TENANTRY_ORDER, 4).await;
+                let done = during(work, tenants).await?;
+                delete.commit().await?;
+                let waited = after(done, work, tenants).await?;
+
+                assert_eq!(
+                    waited, innodb,
+                    "\n{work:?}: on MySQL and MariaDB at REPEATABLE READ, the delete of a tenant \
+                     locks the gaps at both edges of its rows in each index, and an insert into \
+                     them waits until the delete ends. PostgreSQL locks no gap. The docs of the \
+                     order and `LOCKS` in tests/order_model.rs say so.\n"
+                );
+                for of in [tenants[0], tenants[2]] {
+                    drain(of).await?;
+                    assert_whole(of).await?;
+                }
+                assert_eq!(rows_of(tenants[1]).await?, Vec::<String>::new(), "{work:?}");
+            }
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn at_repeatable_read_a_delete_that_scans_the_table_makes_each_append_wait_and_each_step_busy()
+ {
+    let deployment = Deployment::new("order_scan");
+    deployment
+        .run(deployment.configure().create(), async || {
+            if driver() == Driver::Sqlite {
+                return Ok(());
+            }
+            let innodb = matches!(driver(), Driver::MySql | Driver::MariaDb);
+            prepare(Beside::StepBefore, ["s", "t", "v"], 300).await?;
+            append("zz", "7", 3).await?;
+            drain("zz").await?;
+            append("zz", "7", 2).await?;
+            if innodb {
+                assert_eq!(
+                    delete_plan("t").await?.as_deref(),
+                    Some("ALL"),
+                    "the case scans"
+                );
+            }
+
+            let delete = delete_tenant("t", TENANTRY_ORDER, 4).await;
+            let mut waited = Vec::new();
+            for (of, id) in [("zz", "7"), ("aa", "1")] {
+                match impatient(async || append(of, id, 1).await).await {
+                    Ok(()) => {}
+                    Err(error) if waited_for_a_lock(&error) => waited.push(of),
+                    Err(error) => return Err(error),
+                }
+            }
+            let step = at_once(position("zz", LIMITS)).await?;
+            delete.commit().await?;
+
+            let expected = if innodb { vec!["zz", "aa"] } else { Vec::new() };
+            assert_eq!(
+                waited, expected,
+                "\nOn MySQL and MariaDB at REPEATABLE READ, a delete whose plan scans the table \
+                 locks each row and each gap of it, and each append waits until the delete ends.\n"
+            );
+            let busy = Positioned {
+                events: 0,
+                removed: 0,
+                end: End::Busy,
+            };
+            if innodb {
+                assert_eq!(step, busy, "the delete holds each row of the table");
+            } else {
+                assert_eq!(
+                    (step.events, step.end),
+                    (3, End::Done),
+                    "the append went on"
+                );
+            }
+            for of in ["s", "zz", "aa"] {
+                drain(of).await?;
+                assert_whole(of).await?;
+            }
+            assert_eq!(rows_of("t").await?, Vec::<String>::new());
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_deadlock_with_the_delete_of_the_tenant_beside_it_ends_the_round_as_busy_and_changes_nothing()
+ {
+    let deployment = Deployment::new("order_deadlock");
+    deployment
+        .run(deployment.configure().create(), async || {
+            if driver() == Driver::Sqlite {
+                return Ok(());
+            }
+            let innodb = matches!(driver(), Driver::MySql | Driver::MariaDb);
+            prepare(Beside::StepBefore, ["s", "t", "v"], 300).await?;
+            if innodb {
+                assert_eq!(delete_plan("t").await?.as_deref(), Some("ALL"), "the case scans");
+            }
+            let before = rows_of("s").await?;
+
+            let delete = delete_tenant("t", TENANTRY_ORDER, 3).await;
+            let mut step = laravel::task::spawn(async { position("s", LIMITS).await });
+            if innodb {
+                tokio::select! {
+                    done = &mut step => panic!("the step waits at its positions: {done:?}"),
+                    waited = lock_waits(1) => waited?,
+                }
+            }
+            delete.commit().await?;
+            let done = step.await??;
+            let unchanged = rows_of("s").await?;
+            let after = position("s", LIMITS).await?;
+
+            if innodb {
+                assert_eq!(
+                    done,
+                    Positioned {
+                        events: 0,
+                        removed: 0,
+                        end: End::Busy
+                    },
+                    "\nThe delete's scan waits for the rows that the round claimed, while the round \
+                     waits for the delete's gap before its positions. The database ends the round in \
+                     the deadlock, so the round changed nothing, and the step is busy.\n"
+                );
+                assert_eq!(unchanged, before, "the round changed nothing");
+                assert_eq!((after.events, after.end), (2, End::Done));
+            } else {
+                assert_eq!((done.events, done.end), (2, End::Done), "PostgreSQL locks no gap");
+            }
+            assert_whole("s").await?;
+            assert_eq!(rows_of("t").await?, Vec::<String>::new());
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn on_postgresql_a_round_that_the_database_ends_in_a_deadlock_is_busy_and_changes_nothing() {
+    let deployment = Deployment::new("order_pg_deadlock");
+    deployment
+        .run(deployment.configure().create(), async || {
+            if driver() != Driver::Postgres {
+                // The deadlock of MySQL and MariaDB is the one with the delete of a tenant beside it.
+                return Ok(());
+            }
+            append("s", "7", 3).await?;
+            drain("s").await?;
+            append("s", "7", 2).await?;
+            let before = rows_of("s").await?;
+            let (held, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            let mut writer = laravel::task::spawn({
+                let (held, go) = (Arc::clone(&held), Arc::clone(&go));
+                async move {
+                    db::transaction(async |_| {
+                        let event = laravel::str::uuid();
+                        db::table("sourcery_positions")
+                            .insert(values! { tenant_id: "s", position: 4_i64, event_id: event })
+                            .await?;
+                        held.notify_one();
+                        go.notified().await;
+                        db::table("sourcery_unpositioned")
+                            .select(["id"])
+                            .filter(col("tenant_id").eq("s"))
+                            .lock_for_update()
+                            .get::<(i64,)>()
+                            .await?;
+                        db::table("sourcery_positions")
+                            .filter(col("tenant_id").eq("s") & col("position").eq(4_i64))
+                            .delete()
+                            .await?;
+                        Ok(())
+                    })
+                    .await
+                }
+            });
+            signalled(&held, &mut writer).await;
+
+            let mut step = laravel::task::spawn(async { position("s", LIMITS).await });
+            tokio::select! {
+                done = &mut step => panic!("the round waits for the other writer's position: {done:?}"),
+                waited = lock_waits(1) => waited?,
+            }
+            go.notify_one();
+            let done = step.await??;
+            writer.await??;
+            let unchanged = rows_of("s").await?;
+            let after = position("s", LIMITS).await?;
+
+            assert_eq!(
+                done,
+                Positioned {
+                    events: 0,
+                    removed: 0,
+                    end: End::Busy
+                },
+                "\nPostgreSQL ends the round in the deadlock with 40P01, and rolls it back. So the \
+                 round changed nothing, and the step is busy.\n"
+            );
+            assert_eq!(unchanged, before, "the round changed nothing");
+            assert_eq!((after.events, after.end), (2, End::Done));
+            assert_whole("s").await?;
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_round_that_waits_past_the_lock_timeout_is_the_database_s_error_and_changes_nothing() {
+    let deployment = Deployment::new("order_timeout");
+    let mut app = ConnectionConfig::new(deployment.url(60_000));
+    if deployment
+        .server
+        .as_deref()
+        .is_some_and(|url| url.starts_with("my") || url.starts_with("maria"))
+    {
+        app = app.initialize("SET SESSION innodb_lock_wait_timeout = 1");
+    }
+    app.max_connections = 16;
+    let configured = deployment.configure().with_config(move |config, _| {
+        config.database.add_connection("app", app.clone());
+    });
+    deployment
+        .run(configured.create(), async || {
+            if !matches!(driver(), Driver::MySql | Driver::MariaDb) {
+                // Only MySQL and MariaDB lock the gap before the deleted tenant's positions.
+                return Ok(());
+            }
+            prepare(Beside::StepBefore, ["s", "t", "v"], 3).await?;
+            let before = rows_of("s").await?;
+
+            let delete = delete_tenant("t", TENANTRY_ORDER, 4).await;
+            let error = position("s", LIMITS).await.expect_err("the round waits too long");
+            let unchanged = rows_of("s").await?;
+            delete.commit().await?;
+            let after = position("s", LIMITS).await?;
+
+            assert!(
+                waited_for_a_lock(&error),
+                "\nAfter a lock wait timeout, InnoDB rolls back the statement alone, and the round's \
+                 transaction stays open. So the step returns the error, and the transaction of the \
+                 round rolls back: {error}\n"
+            );
+            assert_eq!(unchanged, before, "the round changed nothing");
+            assert_eq!((after.events, after.end), (2, End::Done));
+            assert_whole("s").await?;
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn at_read_committed_the_delete_of_a_tenant_makes_no_other_tenant_wait_and_ends_no_round() {
+    let deployment = Deployment::new("order_read_committed");
+    deployment
+        .run(deployment.configure().create(), async || {
+            if driver() == Driver::Sqlite {
+                return Ok(());
+            }
+            let innodb = matches!(driver(), Driver::MySql | Driver::MariaDb);
+            for rows in [3, 300] {
+                for (case, work) in BESIDE.into_iter().enumerate() {
+                    let tenants = beside(&format!("r{rows}c{case}"));
+                    prepare(work, tenants, rows).await?;
+                    if innodb {
+                        let plan = delete_plan(tenants[1]).await?;
+                        assert_eq!(plan.as_deref() == Some("ALL"), rows == 300, "{plan:?}");
+                    }
+
+                    let delete =
+                        delete_tenant_at(tenants[1], TENANTRY_ORDER, 4, Isolation::ReadCommitted)
+                            .await;
+                    let done = during(work, tenants).await?;
+                    delete.commit().await?;
+                    let waited = after(done, work, tenants).await?;
+
+                    assert!(
+                        !waited,
+                        "\n{work:?}, with {rows} rows of the deleted tenant: at READ COMMITTED, the \
+                         delete of a tenant locks no gap, and no other tenant waits for it.\n"
+                    );
+                    for of in [tenants[0], tenants[2]] {
+                        drain(of).await?;
+                        assert_whole(of).await?;
+                    }
+                    assert_eq!(rows_of(tenants[1]).await?, Vec::<String>::new());
+                }
+                let [s, t, _] = beside(&format!("d{rows}"));
+                prepare(Beside::StepBefore, [s, t, "-"], rows).await?;
+                let delete = delete_tenant_at(t, TENANTRY_ORDER, 3, Isolation::ReadCommitted).await;
+                let step = at_once(position(s, LIMITS)).await?;
+                delete.commit().await?;
+                assert_eq!((step.events, step.end), (2, End::Done), "no deadlock: {rows} rows");
+                assert_whole(s).await?;
+            }
+            Ok(())
+        })
+        .await;
+}
+
+/// The tenants of `churn` that stay.
+const STEADY: [&str; 3] = ["", "acme", "acme2"];
+
+/// Two steps of each tenant of `STEADY`, and three appenders, for `seconds`, while the tenants
+/// beside them are created and deleted, in Tenantry's order. Then the order of each tenant of
+/// `STEADY` is whole.
+async fn churn(name: &'static str, seconds: u64) {
+    let deployment = Deployment::new(name);
+    deployment
+        .run(deployment.configure().create(), async || {
+            let deadline = Instant::now() + Duration::from_secs(seconds);
+            let writing = Arc::new(AtomicBool::new(true));
+            let mut steps = Vec::new();
+            for (of, limits) in STEADY
+                .into_iter()
+                .flat_map(|of| [(of, LIMITS), (of, limits(3, 5, Duration::from_millis(50)))])
+            {
+                let writing = Arc::clone(&writing);
+                steps.push(laravel::task::spawn(async move {
+                    let mut errors = Vec::new();
+                    while writing.load(Ordering::Acquire) {
+                        if let Err(error) = position(of, limits).await {
+                            errors.push(error.to_string());
+                        }
+                    }
+                    errors
+                }));
+            }
+            let appenders = (0..9).map(|appender| async move {
+                let of = STEADY[appender % 3];
+                let mut errors = Vec::new();
+                for call in (0..).take_while(|_| Instant::now() < deadline) {
+                    let id = format!("s{}", (appender + call) % 5);
+                    match append(of, &id, 1 + call % 3).await {
+                        Err(error) if !matches!(sourcery(&error), Error::Conflict { .. }) => {
+                            errors.push(error.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+                errors
+            });
+            let beside = laravel::task::spawn(async move {
+                let mut errors = Vec::new();
+                for cycle in (0..).take_while(|_| Instant::now() < deadline) {
+                    for of in ["acmd", "acme1", "acmf"] {
+                        for stream in 0..5 {
+                            append(of, &format!("c{stream}"), 3).await?;
+                        }
+                        if cycle % 2 == 0
+                            && let Err(error) = position(of, LIMITS).await
+                        {
+                            errors.push(error.to_string());
+                        }
+                        let deleted = db::transaction(async |_| {
+                            for table in TENANTRY_ORDER {
+                                db::table(table)
+                                    .filter(col("tenant_id").eq(of))
+                                    .delete()
+                                    .await?;
+                            }
+                            Ok(())
+                        })
+                        .await;
+                        if let Err(error) = deleted {
+                            errors.push(format!("the delete of {of}: {error}"));
+                        }
+                    }
+                }
+                Ok::<_, laravel::Error>(errors)
+            });
+            let appended: Vec<String> = together(appenders).await.into_iter().flatten().collect();
+            let beside = beside.await??;
+            writing.store(false, Ordering::Release);
+            let mut stepped = Vec::new();
+            for step in steps {
+                stepped.extend(step.await?);
+            }
+
+            assert_eq!(
+                appended,
+                Vec::<String>::new(),
+                "each append commits, or conflicts"
+            );
+            assert_eq!(
+                stepped,
+                Vec::<String>::new(),
+                "\nA step returns no error: a round that the database ends is busy.\n"
+            );
+            assert_eq!(
+                beside,
+                Vec::<String>::new(),
+                "each delete and each step of them"
+            );
+            for of in STEADY {
+                drain(of).await?;
+                assert!(assert_whole(of).await? > 0, "`{of}` has events");
+            }
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn appends_and_steps_keep_each_order_whole_while_the_tenants_beside_them_come_and_go() {
+    churn("order_churn", 5).await;
+}
+
+#[laravel::test]
+#[ignore = "it runs for a minute: run it with `cargo test --test order -- --ignored`"]
+async fn for_a_minute_appends_and_steps_keep_each_order_whole_while_tenants_come_and_go() {
+    churn("order_churn_minute", 60).await;
 }
 
 /// The rows of `tenant` in the four tables.
@@ -1298,12 +2093,27 @@ async fn a_stream_whose_versions_have_a_gap_is_an_error_and_never_takes_another_
 fn limits_out_of_their_bounds_are_none() {
     let second = Duration::from_secs(1);
     assert_eq!(Limits::of(0, 1, second), None);
-    assert_eq!(Limits::of(1_001, 1, second), None);
+    assert_eq!(Limits::of(501, 1, second), None);
     assert_eq!(Limits::of(1, 0, second), None);
     let least = Limits::of(1, 1, Duration::ZERO).expect("the least limits");
-    let most = Limits::of(1_000, u32::MAX, second).expect("the most events");
-    assert_eq!((least.events(), most.events()), (1, 1_000));
+    let most = Limits::of(500, u32::MAX, second).expect("the most events");
+    assert_eq!((least.events(), most.events()), (1, 500));
+    assert_eq!(most_events(), 500, "the docs of `Limits::of` say 500");
     assert_eq!(LIMITS.events(), 200);
+}
+
+/// The most events of a round that `Limits::of` takes.
+fn most_events() -> u64 {
+    let (mut taken, mut refused) = (1, 1 << 32);
+    while refused - taken > 1 {
+        let middle = u64::midpoint(taken, refused);
+        if Limits::of(middle, 1, Duration::ZERO).is_some() {
+            taken = middle;
+        } else {
+            refused = middle;
+        }
+    }
+    taken
 }
 
 #[laravel::test]
@@ -1311,14 +2121,15 @@ async fn the_most_events_of_a_round_fit_the_binds_of_each_database() {
     let deployment = Deployment::new("order_most");
     deployment
         .run(deployment.configure().create(), async || {
-            append("", "7", 1_001).await?;
+            let most = most_events();
+            append("", "7", usize::try_from(most + 1)?).await?;
 
-            let first = position("", limits(1_000, 1, Duration::from_secs(1))).await?;
-            let rest = position("", limits(1_000, 1, Duration::from_secs(1))).await?;
+            let first = position("", limits(most, 1, Duration::from_secs(1))).await?;
+            let rest = position("", limits(most, 1, Duration::from_secs(1))).await?;
 
-            assert_eq!((first.events, first.end), (1_000, End::Limits));
+            assert_eq!((first.events, first.end), (most, End::Limits));
             assert_eq!((rest.events, rest.end), (1, End::Done));
-            assert_eq!(assert_whole("").await?, 1_001);
+            assert_eq!(assert_whole("").await?, usize::try_from(most + 1)?);
             Ok(())
         })
         .await;
@@ -1337,6 +2148,61 @@ async fn a_round_outside_a_transaction_is_an_error_before_any_sql() -> laravel::
     );
     assert_eq!(*attempts.lock().unwrap(), Vec::<String>::new());
     Ok(())
+}
+
+#[laravel::test]
+async fn a_round_inside_the_caller_s_transaction_returns_the_error_that_ended_that_transaction() {
+    let deployment = Deployment::new("order_caller");
+    deployment
+        .run(deployment.configure().create(), async || {
+            if !snapshot_isolation().await? {
+                // Only MariaDB with snapshot isolation ends a transaction on a row read before.
+                return Ok(());
+            }
+            append("", "old", 2).await?;
+            drain("").await?;
+            append("", "old", 2).await?;
+            let (viewed, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            let said = Arc::new(Mutex::new(None));
+            let mut caller = laravel::task::spawn({
+                let (viewed, go, said) = (Arc::clone(&viewed), Arc::clone(&go), Arc::clone(&said));
+                async move {
+                    db::transaction(async |_| {
+                        db::table("sourcery_heads").count().await?;
+                        viewed.notify_one();
+                        go.notified().await;
+                        append("", "mine", 1).await?;
+                        let done = round("", LIMITS).await;
+                        *said.lock().unwrap() = Some(format!("{done:?}"));
+                        done
+                    })
+                    .await
+                }
+            });
+            signalled(&viewed, &mut caller).await;
+            let other = position("", LIMITS).await?;
+            go.notify_one();
+            let done = caller.await?;
+            let mine = db::table("sourcery_events")
+                .filter(col("stream_id").eq("mine"))
+                .count()
+                .await?;
+
+            let said = said.lock().unwrap().take().expect("the round ran");
+            assert_eq!((other.events, other.end), (2, End::Done));
+            assert!(
+                said.starts_with("Err(") && said.contains("Record has changed since last read"),
+                "\nMariaDB ends the caller's whole transaction with 1020, so the round returns the \
+                 error, and never says busy: {said}\n"
+            );
+            assert!(done.is_err(), "the caller's transaction ended");
+            assert_eq!(
+                mine, 0,
+                "the caller's transaction rolled back, with its append"
+            );
+            Ok(())
+        })
+        .await;
 }
 
 #[laravel::test]

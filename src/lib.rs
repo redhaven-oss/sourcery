@@ -123,10 +123,23 @@
 //! it. A step that runs later gives the events their positions, in the order of those rows: so a
 //! transaction that commits late gets later positions, and no event is ever skipped. One step at
 //! a time runs for each tenant. Each round of a step locks the tenant's head, the row of
-//! `sourcery_heads`, and then the committed rows that it moves, by their keys. It skips a row that
-//! another transaction holds, and never waits for a lock: when another transaction holds what the
-//! round needs, the round changes nothing, and the step ends. So no append waits for a step, and a
-//! step waits for no append.
+//! `sourcery_heads`, and then the committed rows that it moves, by their keys. It skips the lock of
+//! a row that another transaction holds: then the round changes nothing, and the step ends as
+//! busy. A round that the database ends in a deadlock changes nothing, and the step ends as busy
+//! too.
+//!
+//! On PostgreSQL, no append waits for a step, and a step waits for no append. MySQL and MariaDB
+//! lock gaps between the keys of an index at REPEATABLE READ, their default:
+//!
+//! - The lock of a row at the end of a page of an index locks the gap after it too. An append
+//!   whose key falls in that gap waits until the round ends, and no longer.
+//! - The delete of a tenant locks the gaps at both edges of the tenant's rows in each index. An
+//!   append or a step of another tenant whose new key falls in such a gap waits until the delete
+//!   ends.
+//! - When the plan of the delete reads the whole of `sourcery_unpositioned`, as when the tenant
+//!   holds most of its rows, each append waits until the delete ends. Each step of another tenant
+//!   ends as busy.
+//! - A tenancy package that deletes a tenant at READ COMMITTED makes no other tenant wait.
 //!
 //! A row whose event is gone gets no position: the step removes it. The delete of a tenant leaves
 //! such a row when an append to the tenant commits during the delete.
@@ -145,7 +158,8 @@
 //! - On SQLite, one writer at a time writes the database's file. So an append waits for a step,
 //!   and a step for an append, as two appends wait for each other.
 //! - On MySQL and MariaDB, the first step of a tenant inserts the tenant's head. During the delete
-//!   of the tenant, that insert waits for the delete to end.
+//!   of the tenant, that insert waits for the delete to end. At REPEATABLE READ, it waits during
+//!   the delete of a tenant beside it too.
 //! - On MariaDB with `innodb_snapshot_isolation`, Tenantry 0.12.1 reads the tenant's row before
 //!   it deletes the tenant's rows, without a lock. So MariaDB fails its delete with error 1020 when
 //!   a step or an append changed one of those rows since. The delete changes nothing then, and
@@ -204,8 +218,11 @@
 //!   `UPDATE sourcery_events SET tenant_id = 'acme' WHERE tenant_id = '' AND aggregate = 'order' AND stream_id IN ('7', '8')`.
 //!   Then move the rows of their events in `sourcery_unpositioned`, as in
 //!   `UPDATE sourcery_unpositioned SET tenant_id = 'acme' WHERE tenant_id = '' AND event_id IN (SELECT id FROM sourcery_events WHERE tenant_id = 'acme')`.
-//!   That holds while nothing runs the step. With a database for each tenant, copy the rows into
-//!   the tenant's database, with its ID in `tenant_id`.
+//!   With a database for each tenant, copy the rows into the tenant's database, with its ID in
+//!   `tenant_id`.
+//! - An event that a step gave a position keeps it in the order of no tenant. The move above
+//!   leaves the event's row of `sourcery_positions` there, and the tenant's order never gets the
+//!   event. So move each stream before any step runs for no tenant.
 //! - `laravel::db::using_connection` to another database inside a tenant is your own choice.
 //!   Sourcery uses that connection, and writes the tenant's ID there too. The tenancy package
 //!   deletes a tenant's events on the application's connection, or with the tenant's database. So

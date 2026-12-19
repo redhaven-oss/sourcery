@@ -7,7 +7,9 @@ use crate::error::Error;
 use crate::tenant::{COLUMN, EVENTS, HEADS, POSITIONS, Tenant, UNPOSITIONED};
 
 const MARIADB_SNAPSHOT_CONFLICT: u16 = 1020;
-const MOST_EVENTS: u64 = 1_000;
+const INNODB_DEADLOCK: u16 = 1213;
+const POSTGRES_DEADLOCK: &str = "40P01";
+const MOST_EVENTS: u64 = 500;
 
 /// How much one call of [`position`] does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,8 +21,7 @@ pub struct Limits {
 
 impl Limits {
     /// Rounds of `events` events at most, `rounds` rounds at most, and no round that starts after
-    /// `time`. A round is one transaction. `None` when `events` isn't 1 to 1,000, or `rounds` is
-    /// 0.
+    /// `time`. A round is one transaction. `None` when `events` isn't 1 to 500, or `rounds` is 0.
     #[must_use]
     pub const fn of(events: u64, rounds: u32, time: Duration) -> Option<Self> {
         if events == 0 || events > MOST_EVENTS || rounds == 0 {
@@ -68,7 +69,8 @@ pub enum End {
     Limits,
     /// Another transaction held the tenant's head: another step, or the delete of the tenant.
     Held,
-    /// Another transaction held or removed a row of the round, so the round changed nothing.
+    /// Another transaction held or removed a row of the round, or the database ended the round in
+    /// a deadlock. The round changed nothing.
     Busy,
     /// The tenant had no head: the delete of the tenant removed it while the step ran.
     NoHead,
@@ -126,13 +128,15 @@ pub(crate) async fn add(tenant: &Tenant, events: &[Uuid]) -> laravel::Result<u64
 ///
 /// It runs on the default connection, which holds the tenant's tables. It creates the tenant's
 /// head when the tenant has none. It runs rounds, each in a transaction of its own, while each
-/// round fills `limits.events`, up to the limits. A round never waits for a lock: when another
-/// transaction holds what it needs, the call ends, and says so.
+/// round fills `limits.events`, up to the limits. A round skips each row that another transaction
+/// holds: then the call ends, and says so. A round that the database ends in a deadlock, or with
+/// MariaDB's error 1020, changed nothing, and the call ends as busy. On MySQL and MariaDB, a
+/// round waits for the delete of a tenant beside it, as the crate's docs on the order say.
 ///
 /// # Errors
 ///
-/// [`Error::PositionInTransaction`] inside a transaction, or the database's error. Each round that
-/// fails changes nothing.
+/// [`Error::PositionInTransaction`] inside a transaction, or the database's error, as when a round
+/// waits past the lock wait timeout. Each round that fails changes nothing.
 pub async fn position(tenant: &str, limits: Limits) -> laravel::Result<Positioned> {
     if db::in_transaction()? {
         return Err(Error::PositionInTransaction.into());
@@ -150,9 +154,10 @@ pub async fn position(tenant: &str, limits: Limits) -> laravel::Result<Positione
         create(tenant).await?;
     }
     for _ in 0..limits.rounds {
-        let done = busy_when_changed(
-            db::transaction(async |_| round_of(tenant, limits.events).await).await,
-        )?;
+        let done = match db::transaction(async |_| round_of(tenant, limits.events).await).await {
+            Err(error) if ended_the_round(&error) => Round::Busy,
+            done => done?,
+        };
         let full = match done {
             Round::Moved {
                 events,
@@ -188,19 +193,13 @@ pub async fn position(tenant: &str, limits: Limits) -> laravel::Result<Positione
 ///
 /// # Errors
 ///
-/// [`Error::RoundOutsideTransaction`] outside a transaction, or the database's error.
+/// [`Error::RoundOutsideTransaction`] outside a transaction, or the database's error. A deadlock,
+/// and MariaDB's error 1020, end the caller's whole transaction: they are errors here too.
 pub async fn round(tenant: &str, limits: Limits) -> laravel::Result<Round> {
     if !db::in_transaction()? {
         return Err(Error::RoundOutsideTransaction.into());
     }
-    busy_when_changed(db::transaction(async |_| round_of(tenant, limits.events).await).await)
-}
-
-fn busy_when_changed(done: laravel::Result<Round>) -> laravel::Result<Round> {
-    match done {
-        Err(error) if still_open(&error) => Ok(Round::Busy),
-        done => done,
-    }
+    db::transaction(async |_| round_of(tenant, limits.events).await).await
 }
 
 async fn round_of(tenant: &str, events: u64) -> laravel::Result<Round> {
@@ -401,9 +400,43 @@ fn snapshot_conflict(number: Option<u16>) -> bool {
     number == Some(MARIADB_SNAPSHOT_CONFLICT)
 }
 
+fn ended_the_round(error: &laravel::Error) -> bool {
+    let server = error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error);
+    let number = server.and_then(|server| server.mysql_errno);
+    let code = server.and_then(|server| server.code.as_deref());
+    rolls_back_the_transaction(number, code)
+}
+
+fn rolls_back_the_transaction(number: Option<u16>, code: Option<&str>) -> bool {
+    snapshot_conflict(number) || number == Some(INNODB_DEADLOCK) || code == Some(POSTGRES_DEADLOCK)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deadlock_and_the_snapshot_conflict_of_mariadb_end_the_round_and_a_lock_wait_ends_no_round()
+    {
+        assert!(rolls_back_the_transaction(Some(1020), Some("HY000")));
+        assert!(rolls_back_the_transaction(Some(1213), Some("40001")));
+        assert!(rolls_back_the_transaction(None, Some("40P01")));
+        for (number, code) in [
+            (Some(1205), Some("HY000")),
+            (Some(1062), Some("23000")),
+            (None, Some("40001")),
+            (None, Some("55P03")),
+            (None, Some("23505")),
+            (None, None),
+        ] {
+            assert!(
+                !rolls_back_the_transaction(number, code),
+                "{number:?} {code:?}"
+            );
+        }
+    }
 
     #[test]
     fn only_the_snapshot_conflict_of_mariadb_means_the_other_writer_is_still_open() {
