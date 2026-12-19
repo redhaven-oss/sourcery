@@ -131,13 +131,12 @@ pub fn recorded<'a, T: Takes<'a>>(recorded: &'a Recorded) -> T {
     T::from_recorded(recorded)
 }
 
-/// Starts the handler `handler` on the event that `read` holds, as `#[projector]` writes it.
-pub fn handled<'a, E, F, R>(
-    read: Option<Result<E, serde_json::Error>>,
-    handler: impl FnOnce(E) -> F,
-) -> Handled<'a>
+/// Reads the event of the stored name `name` and the payload `payload` into the event set `E`,
+/// and starts the handler `handler` on it, as `#[projector]` writes it.
+pub fn handled<'a, E, H, F, R>(name: &str, payload: serde_json::Value, handler: H) -> Handled<'a>
 where
     E: EventSet,
+    H: FnOnce(E) -> F,
     F: Future<Output = R> + Send + 'a,
     R: Returned,
 {
@@ -149,7 +148,7 @@ where
              each event in the projector's event set the stored name of an aggregate's event"
         );
     }
-    Some(read?.map(|event| -> Handling<'a> {
+    Some(E::from_stored(name, payload)?.map(|event| -> Handling<'a> {
         let handling = handler(event);
         Box::pin(async move { handling.await.result() })
     }))

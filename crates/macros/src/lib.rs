@@ -344,10 +344,7 @@ fn projector_of(attribute: Tokens, item: Tokens) -> syn::Result<Tokens> {
                 payload: #json::Value,
                 recorded: &'a ::redhaven_sourcery::Recorded,
             ) -> #private::Handled<'a> {
-                #start(
-                    <#set as ::redhaven_sourcery::EventSet>::from_stored(name, payload),
-                    #call,
-                )
+                #start::<#set, _, _, _>(name, payload, #call,)
             }
 
             #private::inventory::submit! {
@@ -786,8 +783,9 @@ mod tests {
                     payload: ::redhaven_sourcery::__private::serde_json::Value,
                     recorded: &'a ::redhaven_sourcery::Recorded,
                 ) -> ::redhaven_sourcery::__private::Handled<'a> {
-                    ::redhaven_sourcery::__private::handled(
-                        <Sales as ::redhaven_sourcery::EventSet>::from_stored(name, payload),
+                    ::redhaven_sourcery::__private::handled::<Sales, _, _, _>(
+                        name,
+                        payload,
                         move |event| sales(event, ::redhaven_sourcery::__private::recorded(recorded)),
                     )
                 }

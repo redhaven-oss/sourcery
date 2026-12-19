@@ -92,11 +92,7 @@ fn a_projector_with_self_or_of_one_event_names_the_fix() {
         "the projector `takes_self` takes `self`, and a projector is an `async fn` outside each \
          `impl`",
     );
-    let one_event = messages("one_event");
-    assert!(
-        one_event.contains("`OrderPlaced` isn't an event set"),
-        "{one_event}"
-    );
+    names_the_fix("one_event", "`OrderPlaced` isn't an event set");
 }
 
 #[test]
