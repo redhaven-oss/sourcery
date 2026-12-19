@@ -1478,10 +1478,11 @@ async fn deferred(_: Sales, recorded: &Recorded) -> laravel::Result<()> {
     Ok(())
 }
 
-/// Panics at position 2.
+/// Writes the row of the event in `projected`, then panics at position 2. So the panicking event
+/// has a write that its round rolls back.
 #[projector(name = "panics")]
 async fn panics(_: Sales, recorded: &Recorded) -> laravel::Result<()> {
-    std::future::ready(()).await;
+    project("panics", recorded, 0).await?;
     assert_ne!(recorded.position, 2, "the handler panics at position 2");
     Ok(())
 }
@@ -1533,11 +1534,16 @@ async fn a_handler_whose_own_query_fails_to_decode_stops_after_10_attempts() {
 }
 
 #[laravel::test]
-async fn a_handler_that_panics_stops_after_10_attempts_and_its_round_commits_the_events_before() {
+async fn a_handler_that_panics_stops_after_10_attempts_and_only_the_events_before_it_commit() {
     deployed("projector_panics", async || {
         append::<Order>("panics", "1", 3, false).await?;
         drain("panics").await?;
         stops_after_10_attempts("panics", "panics", 1, "the handler panics at position 2").await?;
+        assert_eq!(
+            positions("panics", "panics").await?,
+            [1],
+            "the round rolled back the write of the event that panicked"
+        );
         let report = &reported("panics")[0];
         assert!(
             report.contains("panicked at the event `order.placed` at position 2"),
