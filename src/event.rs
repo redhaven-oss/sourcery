@@ -26,8 +26,10 @@ use serde::de::DeserializeOwned;
 /// event, and a projector that names an event gets the events of one aggregate. An aggregate's
 /// stored name has no dot, so that `order` and `order.line` can't both own `order.line.added`.
 /// An aggregate with events has a stored name of 126 characters at most, since an event's has 128.
-/// [`stream`](crate::stream) checks the names when the program compiles. An event of one aggregate
-/// in the event set of another doesn't compile:
+/// [`stream`](crate::stream), [`fold`](crate::fold) and [`given`](crate::testing::given) check the
+/// names when the program builds. So `cargo build` and `cargo test` check them, and `cargo check`
+/// doesn't, nor does an editor that runs it, as rust-analyzer does. An event of one aggregate in
+/// the event set of another doesn't build:
 ///
 /// ```compile_fail,E0080
 /// use redhaven_sourcery::{Aggregate, Event, EventSet};

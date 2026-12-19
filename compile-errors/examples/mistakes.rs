@@ -84,11 +84,19 @@ impl Aggregate for Order {
     fn apply(&mut self, _: &Sales) {}
 }
 
-#[cfg(feature = "event_of_another_aggregate")]
+#[cfg(any(
+    feature = "event_of_another_aggregate",
+    feature = "fold_of_another_aggregate",
+    feature = "given_of_another_aggregate"
+))]
 #[derive(Default)]
 struct Customer;
 
-#[cfg(feature = "event_of_another_aggregate")]
+#[cfg(any(
+    feature = "event_of_another_aggregate",
+    feature = "fold_of_another_aggregate",
+    feature = "given_of_another_aggregate"
+))]
 impl Aggregate for Customer {
     const NAME: &'static str = "customer";
     type Event = Sales;
@@ -108,4 +116,8 @@ fn main() {
     let _ = redhaven_sourcery::stream::<Order>("7");
     #[cfg(feature = "event_of_another_aggregate")]
     let _ = redhaven_sourcery::stream::<Customer>("7");
+    #[cfg(feature = "fold_of_another_aggregate")]
+    let _: Customer = redhaven_sourcery::fold(&[]);
+    #[cfg(feature = "given_of_another_aggregate")]
+    let _ = redhaven_sourcery::testing::given::<Customer>([]);
 }

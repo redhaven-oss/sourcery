@@ -1,7 +1,7 @@
 //! Builds each mistake of `examples/mistakes.rs`, and reads the message of the compiler. The
 //! builds have a folder of their own, so they wait for no other build. They build, and don't only
-//! check: the checks of stored names run when the compiler makes the code of `stream` and of a
-//! projector, which `cargo check` never does.
+//! check: the checks of stored names run when the compiler makes the code of `stream`, `fold`,
+//! `testing::given` and a projector, which `cargo check` never does.
 
 use std::path::Path;
 use std::process::Command;
@@ -105,10 +105,16 @@ fn an_event_whose_stored_name_isn_t_its_aggregate_s_names_the_fix() {
         "event_of_no_aggregate",
         "a projector names only events of aggregates",
     );
-    names_the_fix(
+    for mistake in [
         "event_of_another_aggregate",
-        "the stored name of each event of an aggregate starts with the aggregate's stored name",
-    );
+        "fold_of_another_aggregate",
+        "given_of_another_aggregate",
+    ] {
+        names_the_fix(
+            mistake,
+            "the stored name of each event of an aggregate starts with the aggregate's stored name",
+        );
+    }
 }
 
 #[test]

@@ -239,7 +239,7 @@
 //!   struct is a failure of the handler.
 //! - The stored name of an event starts with its aggregate's, as [`Event`] says. So an event that
 //!   the handler names comes from one aggregate. An event set with a name of no aggregate, as
-//!   `created`, doesn't compile:
+//!   `created`, doesn't build. `cargo build` and `cargo test` find it, and `cargo check` doesn't:
 //!
 //! ```compile_fail,E0080
 //! # use redhaven_sourcery::{Event, EventSet, Recorded, projector};

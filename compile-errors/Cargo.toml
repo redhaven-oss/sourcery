@@ -25,6 +25,8 @@ takes_self = ["mistakes"]
 one_event = ["mistakes"]
 event_of_no_aggregate = ["mistakes"]
 event_of_another_aggregate = ["mistakes"]
+fold_of_another_aggregate = ["mistakes"]
+given_of_another_aggregate = ["mistakes"]
 a_lifetime = ["mistakes"]
 
 [[example]]
