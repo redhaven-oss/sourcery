@@ -205,6 +205,13 @@ pub enum Ended {
     Limits,
     /// Another transaction held the checkpoint: another run, a restart, or the delete of the
     /// tenant.
+    ///
+    /// A round whose commit returned an error, though the database committed it, ends so too. The
+    /// run reads the events again one round for each, finds the checkpoint past them, and stops.
+    /// MySQL's error of its binary log, which can come after the tables committed, is one such
+    /// error, and PostgreSQL's 40003 another. Then `laravel::report` gets
+    /// [`Error::UnknownCommit`], once, and the run's `events` leaves out the events of that round.
+    /// No event's writes commit twice.
     Held,
     /// The database ended the round in a deadlock, with a serialization failure, or with MariaDB's
     /// error 1020, or the insert of the checkpoint in a deadlock. The round changed nothing.
@@ -386,7 +393,7 @@ async fn round(projector: &'static Projector, tenant: &str, events: u64) -> lara
     let mut limit = events;
     let mut expected = None;
     let mut failure = None;
-    let mut one_by_one = false;
+    let mut unknown = None;
     let mut moved = 0;
     let driver = db::default_connection()?.driver();
     loop {
@@ -406,7 +413,7 @@ async fn round(projector: &'static Projector, tenant: &str, events: u64) -> lara
                     let end = record(projector, tenant, position, failure, stop).await?;
                     return Ok(Round::Ended { events: moved, end });
                 }
-                if one_by_one && handled == 1 && moved < events {
+                if unknown.is_some() && handled == 1 && moved < events {
                     expected = Some(position);
                     continue;
                 }
@@ -419,7 +426,12 @@ async fn round(projector: &'static Projector, tenant: &str, events: u64) -> lara
                 laravel::report(report);
                 return Ok(ended(Ended::Stopped));
             }
-            Ok(Batch::Ended(end)) => return Ok(ended(end)),
+            Ok(Batch::Ended(end)) => {
+                if let (Ended::Held, Some((position, error))) = (end, unknown) {
+                    unknown_commit(projector, tenant, position, error);
+                }
+                return Ok(ended(end));
+            }
             Err(error) => error,
         };
         let Some(start) = seen.start.filter(|_| !of_the_environment(&error, driver)) else {
@@ -439,10 +451,14 @@ async fn round(projector: &'static Projector, tenant: &str, events: u64) -> lara
                 limit = 1;
                 expected = Some(start);
                 failure = None;
-                one_by_one = true;
+                unknown = Some((start, bounded(&error.to_string())));
             }
             _ => {
-                let end = record(projector, tenant, start, error.to_string(), stop).await?;
+                let error = bounded(&error.to_string());
+                let end = record(projector, tenant, start, error.clone(), stop).await?;
+                if end == Ended::Held && seen.failed.is_none() && !stop {
+                    unknown_commit(projector, tenant, start, error);
+                }
                 return Ok(ended(end));
             }
         }
@@ -693,6 +709,15 @@ async fn create(tenant: &str, projector: &str) -> laravel::Result<()> {
         Err(error) if !db::is_unique_violation(&error) => Err(error),
         _ => Ok(()),
     }
+}
+
+fn unknown_commit(projector: &Projector, tenant: &str, position: i64, error: String) {
+    laravel::report(Error::UnknownCommit {
+        projector: projector.name,
+        tenant: tenant.to_owned(),
+        position,
+        error,
+    });
 }
 
 fn bounded(error: &str) -> String {

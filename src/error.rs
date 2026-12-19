@@ -340,6 +340,29 @@ pub enum Error {
         /// The position of the event.
         position: i64,
     },
+    /// A round of a projector failed after its handler ran on each of its events, as at its
+    /// commit. Then another transaction held the checkpoint, or the checkpoint had moved. So the
+    /// round may have committed, though its commit returned the error. Sourcery reports it once,
+    /// through `laravel::report`, and the run ends as held.
+    ///
+    /// No event's writes commit twice. When the round committed, its checkpoint is past its
+    /// events. When it didn't, another run handled the events, or the next run handles them.
+    #[error(
+        "the round of the projector `{projector}` for the tenant `{tenant}` after position \
+         {position} failed after its handler ran on each event: {error}; then another transaction \
+         held its checkpoint, or the checkpoint had moved, so the round may have committed, and no \
+         event's writes commit twice; fix the database's error, as a full binary log"
+    )]
+    UnknownCommit {
+        /// The stored name of the projector.
+        projector: &'static str,
+        /// The tenant's ID. It is empty for the events of no tenant.
+        tenant: String,
+        /// The checkpoint before the round: the last position before its events.
+        position: i64,
+        /// The error of the round.
+        error: String,
+    },
     /// The handler of a projector panicked at an event. The run counts it as a failure of the
     /// event, and rolls the round back.
     #[error(

@@ -309,6 +309,10 @@
 //!   and SQLite's `SQLITE_FULL`, `SQLITE_IOERR` and `SQLITE_NOMEM`.
 //! - A failure after the handler ran on each event of the round, as at its commit, belongs to no
 //!   event yet. The run runs the events again, one round for each, to find the event.
+//! - A commit can return an error after the database committed, as MySQL's error of its binary
+//!   log, which can come after the tables committed. Then the run finds the checkpoint past the
+//!   round, and ends as held. Sourcery reports [`Error::UnknownCommit`] through `laravel::report`,
+//!   once.
 //! - A panic of the handler is a failure of its event, with the panic's message. The round rolls
 //!   back.
 //! - A lock wait timeout in the handler is a failure, and counts. So is a statement that a timeout

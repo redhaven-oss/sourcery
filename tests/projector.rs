@@ -1756,6 +1756,63 @@ async fn a_key_that_fails_at_the_commit_stops_the_projector_at_its_event_on_post
     .await;
 }
 
+/// The tenants whose next event of `committed` fails the work after the commit of its round.
+static AFTER_COMMIT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Writes the row of each event in `projected`. At the first event of a tenant of
+/// `AFTER_COMMIT`, it adds work after the commit of its round, which fails. So the round commits,
+/// and its transaction returns an error, as a commit that the database made and then failed.
+#[projector(name = "committed")]
+async fn committed(_: Sales, recorded: &Recorded) -> laravel::Result<()> {
+    let fails = {
+        let mut tenants = AFTER_COMMIT.lock().unwrap();
+        let before = tenants.len();
+        tenants.retain(|tenant| *tenant != recorded.tenant);
+        tenants.len() < before
+    };
+    if fails {
+        db::after_commit(|| async { Err(laravel::Error::msg("the test fails after the commit")) })
+            .await?;
+    }
+    project("committed", recorded, 0).await
+}
+
+#[laravel::test]
+async fn a_round_that_committed_and_returned_an_error_ends_as_held_and_is_reported_once() {
+    deployed("projector_committed", async || {
+        for (tenant, limits) in [("committed", LIMITS), ("committed_1", limits(1, 10))] {
+            append::<Order>(tenant, "1", 3, false).await?;
+            drain(tenant).await?;
+            AFTER_COMMIT.lock().unwrap().push(tenant.to_owned());
+
+            let done = run("committed", tenant, limits).await?;
+            assert_eq!(done.end, Ended::Held, "{tenant}: {done:?}");
+            let at = if tenant == "committed" { 3 } else { 1 };
+            assert_eq!(
+                checkpoint_of(tenant, "committed").await?,
+                Checkpoint::at(at),
+                "{tenant}"
+            );
+            let reports = reported(tenant);
+            assert_eq!(reports.len(), 1, "{tenant}: {reports:?}");
+            assert!(
+                reports[0].starts_with(&format!(
+                    "the round of the projector `committed` for the tenant `{tenant}` after \
+                     position 0 failed after its handler ran on each event: "
+                )),
+                "{reports:?}"
+            );
+            assert!(reports[0].contains("after-commit"), "{reports:?}");
+
+            assert_eq!(run("committed", tenant, LIMITS).await?.end, Ended::Done);
+            assert_eq!(positions(tenant, "committed").await?, from_1(3));
+            assert_eq!(reported(tenant).len(), 1, "{tenant}");
+        }
+        Ok(())
+    })
+    .await;
+}
+
 #[laravel::test]
 async fn a_deadlock_at_the_insert_of_a_checkpoint_ends_the_run_as_busy() {
     deployed("projector_create_deadlock", async || {
