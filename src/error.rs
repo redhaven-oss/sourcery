@@ -115,6 +115,23 @@ pub enum Error {
         /// The stored name of the aggregate.
         aggregate: &'static str,
     },
+    /// The application has the provider of a Tenantry older than 0.12.1, which doesn't say through
+    /// `redhaven-tenant` which tenant the work is for. So the tenants would share each stream.
+    ///
+    /// Sourcery tells that Tenantry by the config section that its provider sets. The
+    /// [crate docs](crate#tenants) say what it can't see.
+    #[error(
+        "the application has the Tenantry of `{tenantry}`, older than 0.12.1, which doesn't say \
+         which tenant the work on a stream of `{aggregate}` is for, so the tenants would share \
+         each stream; run `cargo update -p redhaven-tenantry`, or move from `laravel-tenantry` to \
+         `redhaven-tenantry` 0.12.1 or later"
+    )]
+    OldTenantry {
+        /// The stored name of the aggregate.
+        aggregate: &'static str,
+        /// The crate of the older Tenantry: `redhaven-tenantry` or `laravel-tenantry`.
+        tenantry: &'static str,
+    },
     /// A stream holds an event whose stored name no event of the aggregate's event set has.
     #[error(
         "a stream of `{aggregate}` holds an event with the stored name `{event}`, which no event \

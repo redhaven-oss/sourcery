@@ -65,21 +65,32 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          # `with-old-tenantry` is a package outside the workspace, with a build folder of its own.
+          workspaces: |
+            . -> target
+            with-old-tenantry -> target
       - name: Checks, and the tests on SQLite
         run: scripts/check
       - name: PostgreSQL
-        run: cargo test
+        run: |
+          cargo test
+          cargo test --manifest-path with-old-tenantry/Cargo.toml
         env:
           SOURCERY_TEST_DATABASE: postgres://postgres:secret@127.0.0.1:5432/sourcery
       - name: MySQL
-        run: cargo test
+        run: |
+          cargo test
+          cargo test --manifest-path with-old-tenantry/Cargo.toml
         env:
           SOURCERY_TEST_DATABASE: mysql://root:secret@127.0.0.1:3306/sourcery
       # The tests with Tenantry run here too. They run in the `production` environment, on
       # databases of their own, so they need no `refresh_database`, and Tenantry's own advice to
       # turn snapshot isolation off doesn't apply to them.
       - name: MariaDB, with snapshot isolation as production has it
-        run: cargo test
+        run: |
+          cargo test
+          cargo test --manifest-path with-old-tenantry/Cargo.toml
         env:
           SOURCERY_TEST_DATABASE: mariadb://root:secret@127.0.0.1:3307/sourcery
       # Without snapshot isolation, MariaDB's writers wait for each other, as on MySQL, so the tests of many writers run again.

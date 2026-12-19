@@ -91,7 +91,8 @@ macro_rules! create_events_table {
 /// `laravel::str::Ulid`, or an integer names a stream. It has 1 to 255 characters.
 ///
 /// The stream holds no connection. Each read and each append runs on the default connection at
-/// the time of the call, so `laravel::db::using_connection` chooses the database.
+/// the time of the call, so `laravel::db::using_connection` chooses the database. The delete of a
+/// tenant leaves its events on another database, as the [crate docs](crate#tenants) say.
 ///
 /// The stream holds no tenant either. Each read and each append finds the stream's tenant at the
 /// time of the call, as the [crate docs](crate#tenants) say.

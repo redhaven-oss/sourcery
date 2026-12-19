@@ -8,3 +8,9 @@ cargo clippy --all-targets -- -D warnings
 # The library alone, without the dev-dependencies, as `cargo publish` builds it.
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features database-sqlite
 cargo test
+
+# The tests with Tenantry 0.12.0, a package outside the workspace. See its `Cargo.toml`.
+old_tenantry=(--manifest-path with-old-tenantry/Cargo.toml)
+cargo fmt --check "${old_tenantry[@]}"
+cargo clippy "${old_tenantry[@]}" --all-targets -- -D warnings
+cargo test "${old_tenantry[@]}"

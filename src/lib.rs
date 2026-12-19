@@ -116,8 +116,15 @@
 //!
 //! A tenancy package runs each piece of work in a tenant, or in central, which is work for the
 //! platform and for no tenant. It says so through the crate `redhaven-tenant`, which Sourcery
-//! reads. Sourcery needs Tenantry 0.12.1 or later. An earlier Tenantry says nothing there, so
-//! Sourcery sees no tenancy package, and the tenants share each stream.
+//! reads. Sourcery needs Tenantry 0.12.1 or later. An earlier Tenantry says nothing there. Adding a
+//! crate doesn't update the lock file, so an application that already has Tenantry can keep an
+//! earlier one when it adds Sourcery. The provider of an earlier Tenantry sets a section of the
+//! application's config, and Sourcery finds the section. Then each [`state`](Stream::state) and
+//! each [`execute`](Stream::execute) returns [`Error::OldTenantry`], before any SQL.
+//!
+//! An application can call an earlier Tenantry's `run` and never add its provider. The work still
+//! runs in the tenant. Sourcery sees no tenancy package, so the tenants share each stream, with no
+//! error.
 //!
 //! Each [`state`](Stream::state) and each [`execute`](Stream::execute) finds the stream's tenant
 //! before it sends any SQL. It reads where the work is, and the aggregate's
@@ -158,7 +165,20 @@
 //!   With a database for each tenant, copy the rows into the tenant's database, with its ID in
 //!   `tenant_id`.
 //! - `laravel::db::using_connection` to another database inside a tenant is your own choice.
-//!   Sourcery uses that connection, and writes the tenant's ID there too.
+//!   Sourcery uses that connection, and writes the tenant's ID there too. The tenancy package
+//!   deletes a tenant's events on the application's connection, or with the tenant's database. So
+//!   the events on the other database stay. Delete them yourself.
+//! - The rules above hold in a program with a tenancy package. A test is a program of its own,
+//!   and has one only when it uses the tenancy package. A test without it passes work that fails
+//!   in production, such as work outside a tenant. So test an aggregate's work in tenants in a
+//!   test that uses the tenancy package.
+//! - With one database for all tenants, the tenancy package deletes a tenant's events in the
+//!   transaction that removes the tenant. With many events, that transaction is long. On MySQL
+//!   and MariaDB, the delete of a tenant with a large part of the events locks each row of the
+//!   table. Each append of each tenant then waits for the end. That was so in a test with a tenth
+//!   of the events. For a tenant with few events, only a new stream of a tenant whose ID sorts
+//!   next to the deleted one can wait. On PostgreSQL, no append of another tenant waits. On
+//!   SQLite, each writer waits for it.
 
 #![warn(
     missing_docs,

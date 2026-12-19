@@ -115,6 +115,60 @@ async fn without_a_tenancy_package_a_tenant_s_id_still_has_1_to_63_characters()
     Ok(())
 }
 
+/// A section of the application whose type name ends in the name of Tenantry's section.
+mod redhaven_tenantry {
+    pub struct Tenancy;
+}
+
+/// An application that names Tenantry's section in a section of its own and in its values, as no
+/// Tenantry does.
+fn with_tenantry_s_name() -> Application {
+    configure()
+        .refresh_database()
+        .with_config(|config, _| {
+            config.set(redhaven_tenantry::Tenancy);
+            config.app.name = "redhaven_tenantry::Tenancy".into();
+            config.app.url =
+                r#"sections: ["redhaven_tenantry::Tenancy"], section_problems: {}"#.into();
+        })
+        .create()
+}
+
+#[laravel::test(app = with_tenantry_s_name)]
+async fn a_section_or_a_value_that_names_tenantry_is_no_older_tenantry() -> laravel::Result<()> {
+    let config = format!("{:?}", laravel::config());
+
+    stream::<Order>("7").execute(|order| order.place(5)).await?;
+    let order = stream::<Order>("7").state().await?;
+
+    assert!(
+        config.contains(r#""no_tenancy::redhaven_tenantry::Tenancy""#),
+        "{config}"
+    );
+    assert!(
+        config.contains(r#"name: "redhaven_tenantry::Tenancy""#),
+        "{config}"
+    );
+    assert_eq!(order.total, 5);
+    Ok(())
+}
+
+#[tokio::test]
+#[should_panic(expected = "`laravel::db::manager()` can only be used inside the application")]
+async fn outside_an_application_state_stops_where_the_framework_s_database_stops_it() {
+    let state = stream::<Order>("7").state().await;
+
+    panic!("`state` returned: {:?}", state.err());
+}
+
+#[tokio::test]
+#[should_panic(expected = "`laravel::db::manager()` can only be used inside the application")]
+async fn outside_an_application_execute_stops_where_the_framework_s_database_stops_it() {
+    let executed = stream::<Order>("7").execute(|order| order.place(1)).await;
+
+    panic!("`execute` returned: {:?}", executed.err());
+}
+
 /// An application whose SQLite database in memory has Sourcery's table, outside a test's
 /// transaction. So each `execute` owns its transaction, as in a deployment.
 fn in_memory() -> Application {
@@ -166,4 +220,64 @@ async fn the_cost_of_a_state_an_execute_and_the_tenant_alone() -> laravel::Resul
         "state: {state:?}, execute: {execute:?}, the scope and the tenancy package: {tenant:?}"
     );
     Ok(())
+}
+
+/// The time of the first call of `call` in each of `applications` new applications, after their
+/// migrations.
+async fn first(applications: u32, call: impl AsyncFn() -> laravel::Result<()>) -> Duration {
+    let mut took = Duration::ZERO;
+    for _ in 0..applications {
+        took += in_memory()
+            .scope(async || {
+                db::migrate().await?;
+                let started = Instant::now();
+                call().await?;
+                Ok::<_, laravel::Error>(started.elapsed())
+            })
+            .await
+            .unwrap();
+    }
+    took / applications
+}
+
+#[laravel::test]
+#[ignore = "it measures, and asserts nothing: run it with `cargo test --release --test \
+            no_tenancy -- --ignored --nocapture`"]
+async fn the_cost_of_the_first_state_and_the_first_execute_of_an_application() {
+    let applications = 200;
+
+    let state = first(applications, async || {
+        black_box(stream::<Order>("read").state().await?);
+        Ok(())
+    })
+    .await;
+    let execute = first(applications, async || {
+        black_box(
+            stream::<Order>("write")
+                .execute(|order| order.place(1))
+                .await?,
+        );
+        Ok(())
+    })
+    .await;
+    let calls = 10_000_000;
+    let (context, config) = in_memory()
+        .scope(async || {
+            let started = Instant::now();
+            for _ in 0..calls {
+                black_box(laravel::context::Context::current());
+            }
+            let context = started.elapsed() / calls;
+            let started = Instant::now();
+            for _ in 0..calls {
+                black_box(laravel::config());
+            }
+            (context, started.elapsed() / calls)
+        })
+        .await;
+
+    println!(
+        "the first state: {state:?}, the first execute: {execute:?}, the context: {context:?}, \
+         the config: {config:?}"
+    );
 }

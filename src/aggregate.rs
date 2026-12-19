@@ -61,6 +61,11 @@ pub trait Aggregate: Default + Send + Sync + 'static {
     /// in central, and each other aggregate only in a tenant. The [crate docs](crate#tenants) give
     /// the whole rule.
     ///
+    /// Decide it before the aggregate has events. A central aggregate's events have no tenant, and
+    /// the events of each other aggregate have one. So a later change of `CENTRAL` hides the stored
+    /// events. An aggregate of the platform without `CENTRAL`, used only in tenants, has one stream
+    /// in each tenant, with no error.
+    ///
     /// ```
     /// # use redhaven_sourcery::{Aggregate, EventSet};
     /// # #[derive(EventSet)]

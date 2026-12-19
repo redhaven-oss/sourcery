@@ -13,7 +13,7 @@ const LAYERS: [&str; 6] = ["event", "aggregate", "error", "tenant", "store", "te
 
 /// The framework's surfaces and the crates of `crates/`, with the only modules that use each one,
 /// and what the others do instead.
-const SURFACES: [(&str, &[&str], &str); 4] = [
+const SURFACES: [(&str, &[&str], &str); 6] = [
     (
         "redhaven_sourcery_macros",
         &["event"],
@@ -31,6 +31,20 @@ const SURFACES: [(&str, &[&str], &str); 4] = [
         &["tenant"],
         "Only `src/tenant.rs` reads `redhaven-tenant`: where the work is, and whether the program \
          has a tenancy package. Add what you need to it, and give the other modules its `Tenant`.",
+    ),
+    (
+        "laravel::config",
+        &["tenant"],
+        "Only `src/tenant.rs` reads the application's config: it tells a Tenantry older than \
+         0.12.1 by its config section. Sourcery has no config of its own. Give the other modules \
+         what they need as plain values.",
+    ),
+    (
+        "laravel::context",
+        &["tenant"],
+        "Only `src/tenant.rs` reads the framework's context: it looks for an older Tenantry only \
+         inside an application. Other modules call helpers of the framework, which find the \
+         context themselves.",
     ),
     (
         "laravel_database",
@@ -345,6 +359,52 @@ fn each_member_outside_crates_is_never_published() {
          and `cargo publish --workspace` would publish it beside `redhaven-sourcery`. Give its \
          `[package]` the line `publish = false`, or move a library crate to crates/.\n",
         broken.join(", "),
+    );
+}
+
+#[test]
+fn each_package_outside_the_workspace_is_never_published_and_scripts_check_tests_it() {
+    let root = manifest(".");
+    let workspace = root
+        .split("\n[")
+        .find_map(|table| table.strip_prefix("workspace]"))
+        .expect("Cargo.toml has a `[workspace]` table");
+    let excluded = workspace
+        .lines()
+        .find_map(|line| line.strip_prefix("exclude = "))
+        .unwrap_or_default();
+    let check = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/check"))
+        .expect("scripts/check is readable");
+    let mut broken = Vec::new();
+    for package in excluded
+        .trim_matches(['[', ']'])
+        .split(',')
+        .map(|package| package.trim().trim_matches('"'))
+        .filter(|package| !package.is_empty())
+    {
+        if !manifest(package)
+            .lines()
+            .any(|line| line.trim() == "publish = false")
+        {
+            broken.push(format!(
+                "{package}/Cargo.toml can be published. It holds tests, so give its `[package]` the \
+                 line `publish = false`."
+            ));
+        }
+        if !check.contains(&format!("--manifest-path {package}/Cargo.toml")) {
+            broken.push(format!(
+                "scripts/check doesn't run the tests of {package}. `cargo test` of the workspace \
+                 doesn't build a package that the workspace excludes. Run its fmt, clippy, and \
+                 tests in scripts/check with `--manifest-path {package}/Cargo.toml`, as for \
+                 with-old-tenantry, and in each database step of .github/workflows/tests.yml."
+            ));
+        }
+    }
+
+    assert!(
+        broken.is_empty(),
+        "\nA package that `exclude` of `[workspace]` in Cargo.toml names:\n{}\n",
+        broken.join("\n"),
     );
 }
 

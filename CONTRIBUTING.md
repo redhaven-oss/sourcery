@@ -32,6 +32,8 @@ Each rule of this crate is a check, and each failure names its fix. [`AGENTS.md`
    MariaDB runs as production has it, with `innodb_snapshot_isolation` on, its default from 11.6.2. CI also runs `cargo test --test production --test tenants` and `cargo test -p redhaven-sourcery-with-tenantry` after `SET GLOBAL innodb_snapshot_isolation = OFF`, because writers wait for each other without it.
 
    `with-tenantry/` holds the tests of Sourcery with Tenantry, its tenancy package. Tenantry's own tests need snapshot isolation off, for the framework's `refresh_database`. These tests need no `refresh_database`: each one runs an application in the `production` environment, on databases of its own. So they run with the setting on, and off.
+
+   `with-old-tenantry/` holds the tests with Tenantry 0.12.0. It is a package outside the workspace, so `cargo test` there needs `--manifest-path with-old-tenantry/Cargo.toml`, with the same `SOURCERY_TEST_DATABASE`.
 3. Run `scripts/mutants-in-diff --last`. A missed mutant is a changed line that no test checks. Add a test that fails for it. If a line runs only on a server, run the script on that server first, with `SOURCERY_TEST_DATABASE` set.
 
 ## When a check fails
