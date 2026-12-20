@@ -83,6 +83,11 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// seconds means a proxy that shares server sessions between clients, and fails the visit. A slot
 /// runs its visits on a thread of its own, on the application's runtime. Each visit
 /// runs in a new context of the application, so a `laravel::once` of a handler lasts one visit.
+///
+/// It adds two commands. `sourcery:work` polls until it is stopped. `sourcery:restart <projector>
+/// [tenant]` enters the tenant through the tenancy package, clears the failure and the stop of the
+/// projector's checkpoint there, and signals the tenant, so that the next visit runs the projector.
+/// Without a tenant, it restarts the projector for no tenant.
 pub struct SourceryServiceProvider;
 
 impl ServiceProvider for SourceryServiceProvider {
@@ -114,6 +119,7 @@ impl ServiceProvider for SourceryServiceProvider {
                 .name(format!("sourcery:slot:{n}"));
         }
         app.commands().add::<Polling>();
+        app.commands().add::<Restart>();
     }
 }
 
@@ -131,8 +137,66 @@ struct Polling;
 #[laravel::console::command(with_ticks)]
 impl Polling {
     async fn handle(self, console: &mut Console, poller: Inject<Poller>) -> laravel::Result<()> {
-        poller.work(console.shutdown()).await
+        let shutdown = console.trap_shutdown()?;
+        poller.work(async move { shutdown.wait().await }).await
     }
+}
+
+#[derive(clap::Parser)]
+#[command(
+    name = "sourcery:restart",
+    about = "Restarts a projector for a tenant, then signals the tenant so that a visit runs it"
+)]
+struct Restart {
+    #[arg(help = "The stored name of the projector")]
+    projector: String,
+    #[arg(help = "The tenant's ID; without it, the projector restarts for no tenant")]
+    tenant: Option<String>,
+}
+
+#[laravel::console::command]
+impl Restart {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        let tenant = self.tenant.unwrap_or_default();
+        restart(&self.projector, &tenant).await?;
+        console.line(restarted(&self.projector, &tenant));
+        Ok(())
+    }
+}
+
+fn restarted(projector: &str, tenant: &str) -> String {
+    if tenant.is_empty() {
+        format!("Restarted `{projector}` for no tenant; a visit runs it.")
+    } else {
+        format!("Restarted `{projector}` for the tenant `{tenant}`; a visit runs it.")
+    }
+}
+
+async fn restart(projector: &str, tenant: &str) -> laravel::Result<()> {
+    let done = Arc::new(Mutex::new(None));
+    let into = Arc::clone(&done);
+    let name = projector.to_owned();
+    let work = async move {
+        let restarted = projector::restart(&name).await;
+        *into.lock().unwrap_or_else(PoisonError::into_inner) = Some(restarted);
+    };
+    let reached = tenant::visit(tenant, Box::pin(work)).await?;
+    let restarted = done.lock().unwrap_or_else(PoisonError::into_inner).take();
+    match (reached, restarted) {
+        (Reached::Yes, Some(restarted)) => restarted?,
+        (Reached::Gone, _) => {
+            return Err(laravel::Error::msg(format!(
+                "the tenancy package has no tenant `{tenant}`"
+            )));
+        }
+        _ => {
+            return Err(laravel::Error::msg(format!(
+                "the tenancy package couldn't run work in the tenant `{tenant}` now; run \
+                 `sourcery:restart {projector} {tenant}` again"
+            )));
+        }
+    }
+    queue::signal(tenant).await
 }
 
 async fn lease_tick(poller: Inject<Poller>) -> laravel::Result<()> {

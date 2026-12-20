@@ -967,3 +967,107 @@ async fn the_testing_environment_never_checks_the_lease() -> laravel::Result<()>
     );
     Ok(())
 }
+
+#[laravel::test]
+async fn the_command_sourcery_work_takes_the_lease_and_releases_it_at_its_interrupt() {
+    use laravel::console::Signal;
+    use laravel::testing::MakesConsoleRequests;
+
+    let deployment = Deployment::new("poller_command");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            app.command("sourcery:work")
+                .sends_signal(Signal::Interrupt)
+                .await
+                .assert_successful();
+            assert_eq!(
+                lease().await?,
+                (String::new(), 2),
+                "the command took the free lease at once, and released it at its interrupt"
+            );
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn sourcery_restart_clears_a_stop_in_its_tenant_and_signals_the_tenant() {
+    use laravel::testing::MakesConsoleRequests;
+
+    let deployment = Deployment::new("poller_restart");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            for tenant in ["restart", ""] {
+                redhaven_tenant::enter(scope(tenant), async {
+                    stream::<Order>("7").execute(|order| order.place(1)).await
+                })
+                .await?;
+            }
+            take(&app).await;
+            slot(&app, 0).await;
+            slot(&app, 0).await;
+            db::table("sourcery_checkpoints")
+                .filter(col("projector").eq("b_slow"))
+                .update(values! { attempts: 10_i32, last_error: "it failed", stopped: true })
+                .await?;
+
+            app.command("sourcery:restart b_slow restart")
+                .await
+                .assert_successful()
+                .assert_output_contains("Restarted `b_slow` for the tenant `restart`");
+            assert_eq!(
+                stops().await?,
+                [(String::new(), 10, true), ("restart".to_owned(), 0, false)]
+            );
+            assert_eq!(
+                signals("restart").await?,
+                [(0, 0)],
+                "a visit runs it at once"
+            );
+            assert_eq!(signals("").await?, []);
+
+            app.command("sourcery:restart b_slow")
+                .await
+                .assert_successful()
+                .assert_output_contains("Restarted `b_slow` for no tenant");
+            assert_eq!(
+                stops().await?,
+                [(String::new(), 0, false), ("restart".to_owned(), 0, false)]
+            );
+            assert_eq!(signals("").await?, [(0, 0)]);
+
+            app.command("sourcery:restart no_such_projector restart")
+                .await
+                .assert_failed()
+                .assert_error_output_contains("no_such_projector");
+            assert_eq!(
+                signals("restart").await?,
+                [(0, 0)],
+                "a failed restart signals nothing"
+            );
+            Ok(())
+        })
+        .await;
+}
+
+/// The scope of `tenant`: the tenant, or central for `""`.
+fn scope(tenant: &str) -> redhaven_tenant::Current {
+    if tenant.is_empty() {
+        redhaven_tenant::Current::Central
+    } else {
+        redhaven_tenant::Current::Tenant(tenant.into())
+    }
+}
+
+/// The tenant, the attempts and the stop of each checkpoint of `b_slow`, in the order of the
+/// tenants.
+async fn stops() -> laravel::Result<Vec<(String, i32, bool)>> {
+    db::table("sourcery_checkpoints")
+        .select(["tenant_id", "attempts", "stopped"])
+        .filter(col("projector").eq("b_slow"))
+        .order_by("tenant_id")
+        .get()
+        .await
+}

@@ -175,3 +175,29 @@ async fn a_tenant_with_a_database_of_its_own_is_refused_in_every_scope() {
         })
         .await;
 }
+
+#[laravel::test]
+async fn sourcery_restart_of_a_tenant_that_is_held_or_gone_fails_and_signals_nothing() {
+    use laravel::testing::MakesConsoleRequests;
+
+    let deployment = Deployment::new("seam_restart");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            app.command("sourcery:restart sales later")
+                .await
+                .assert_failed()
+                .assert_error_output_contains(
+                    "couldn't run work in the tenant `later` now; run `sourcery:restart sales \
+                     later` again",
+                );
+            app.command("sourcery:restart sales gone")
+                .await
+                .assert_failed()
+                .assert_error_output_contains("the tenancy package has no tenant `gone`");
+            assert_eq!(signals("later").await?, []);
+            assert_eq!(signals("gone").await?, []);
+            Ok(())
+        })
+        .await;
+}
