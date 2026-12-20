@@ -1280,12 +1280,17 @@ async fn the_first_statement_of_each_transaction_of_a_run_is_the_lock_of_its_che
     .await;
 }
 
-/// Fails the statement of Sourcery after the next `next` of them, once: the statements whose SQL
-/// names a table of Sourcery.
+/// Whether `sql` is a statement of a run: it names a table of Sourcery other than the lease's. An
+/// append checks the lease in the background, so that read can come during a run.
+fn of_a_run(sql: &str) -> bool {
+    sql.contains("sourcery_") && !sql.contains("sourcery_poller")
+}
+
+/// Fails the statement of Sourcery after the next `next` of them, once: the statements of a run.
 fn fail_after(next: &Arc<Mutex<Option<usize>>>) {
     let next = Arc::clone(next);
     db::manager().before_executing(move |query| {
-        if !query.sql.contains("sourcery_") {
+        if !of_a_run(&query.sql) {
             return Ok(());
         }
         let mut next = next.lock().unwrap();
@@ -1323,7 +1328,7 @@ async fn a_run_that_fails_at_any_statement_of_sourcery_changes_nothing_it_did_no
         fail("crash_2", "sales", 3, 1);
         run("sales", "crash_2", LIMITS).await?;
         let sent = statements.lock().unwrap().split_off(0);
-        let count = sent.iter().filter(|sql| sql.contains("sourcery_")).count();
+        let count = sent.iter().filter(|sql| of_a_run(sql)).count();
         assert_eq!(
             count, 10,
             "the round that finds no checkpoint, the check and the insert of the checkpoint, 2 \
@@ -1514,7 +1519,7 @@ async fn a_run_or_a_restart_inside_a_transaction_or_of_an_unknown_projector_is_a
         );
         assert!(restart("nobody", "refused").await.is_err());
         let statements = statements.lock().unwrap();
-        let sourcery = statements.iter().filter(|sql| sql.contains("sourcery_"));
+        let sourcery = statements.iter().filter(|sql| of_a_run(sql));
         assert_eq!(sourcery.count(), 0, "{statements:?}");
         Ok(())
     })
