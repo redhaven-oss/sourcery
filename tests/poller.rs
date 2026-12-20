@@ -812,7 +812,7 @@ async fn project_projects_in_the_test_s_transaction_and_rolls_back_with_it() -> 
     redhaven_tenant::enter(scope("project"), async {
         stream::<Order>("7").execute(|order| order.place(1)).await?;
         stream::<Order>("7").execute(Order::ship).await?;
-        redhaven_sourcery::testing::project().await
+        projected().await
     })
     .await?;
     let ran: Vec<_> = ran_for("project")
@@ -1450,7 +1450,18 @@ async fn a_poll_skips_the_signals_of_a_tenant_in_flight_so_a_page_of_them_blocks
 
 /// Runs `testing::project` for `tenant`.
 async fn project_of(tenant: &str) -> laravel::Result<()> {
-    redhaven_tenant::enter(scope(tenant), redhaven_sourcery::testing::project()).await
+    redhaven_tenant::enter(scope(tenant), projected()).await
+}
+
+/// `testing::project`, which a test expects to end within 10 seconds: a run that never reaches
+/// an end fails the test instead of hanging it.
+async fn projected() -> laravel::Result<()> {
+    laravel::task::timeout(
+        Duration::from_secs(10),
+        redhaven_sourcery::testing::project(),
+    )
+    .await
+    .expect("`project` ends within 10 seconds")
 }
 
 #[laravel::test]

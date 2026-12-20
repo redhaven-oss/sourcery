@@ -1087,8 +1087,20 @@ mod tests {
         let short = Duration::from_millis(9_999);
         let slot = "sourcery_visit_0_0";
         let fault = |error, open| fault(&error, Driver::Postgres, slot, open);
+        let broken = || {
+            laravel::Error::from(DatabaseError::Io(std::io::Error::other(
+                "Packets out of sync",
+            )))
+        };
         assert_eq!(fault(reset(), short), Fault::Outage);
         assert_eq!(fault(reset(), IDLE), Fault::Idle);
+        assert_eq!(
+            fault(broken(), IDLE),
+            Fault::Idle,
+            "an Io error of the round's own connection after 10 s is the idle limit, though \
+             `laravel::db` doesn't call it lost, as MySQL's packets out of sync"
+        );
+        assert_eq!(fault(broken(), short), Fault::Outage);
         assert_eq!(fault(full(), IDLE), Fault::Outage);
         assert_eq!(
             fault(reset().context("couldn't connect to database `down`"), IDLE),
