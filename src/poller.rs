@@ -394,13 +394,7 @@ impl Poller {
                     if now >= deadline {
                         return Ok(None);
                     }
-                    let until = self
-                        .queue()
-                        .polled
-                        .map_or(deadline, |polled| (polled + POLL).min(deadline));
-                    let pause = until
-                        .saturating_duration_since(now)
-                        .max(Duration::from_millis(1));
+                    let pause = pause(now, self.queue().polled, deadline);
                     let notified = self.0.filled.notified();
                     let ended = laravel::task::timeout(pause, notified).await;
                     drop(ended);
@@ -816,6 +810,13 @@ async fn parts(tenant: String) -> Outcome {
     outcome
 }
 
+fn pause(now: Instant, polled: Option<Instant>, deadline: Instant) -> Duration {
+    polled
+        .map_or(deadline, |polled| (polled + POLL).min(deadline))
+        .saturating_duration_since(now)
+        .max(Duration::from_millis(1))
+}
+
 fn left(projectors: usize, ran: usize) -> usize {
     (projectors + 1).saturating_sub(ran)
 }
@@ -1030,6 +1031,21 @@ mod tests {
         assert!(!queue.full);
         queue.clear();
         assert!(queue.tenants.is_empty() && queue.queued.is_empty());
+    }
+
+    #[test]
+    fn a_slot_with_nothing_to_do_sleeps_until_the_next_poll_or_its_deadline() {
+        let now = Instant::now();
+        let deadline = now + MS(1_000);
+        assert_eq!(pause(now, Some(now - MS(50)), deadline), MS(150));
+        assert_eq!(pause(now, None, deadline), MS(1_000));
+        assert_eq!(pause(now, Some(now + MS(900)), deadline), MS(1_000));
+        assert_eq!(
+            pause(now, Some(now - MS(500)), deadline),
+            MS(1),
+            "a poll is due"
+        );
+        assert_eq!(pause(deadline, None, deadline), MS(1));
     }
 
     #[test]
