@@ -744,15 +744,13 @@ pub(crate) fn held_back(
 }
 
 fn of_the_database(error: &(dyn std::error::Error + 'static)) -> Option<DatabaseError> {
-    let io = |error: &std::io::Error| std::io::Error::new(error.kind(), error.to_string());
     let Some(database) = error.downcast_ref::<DatabaseError>() else {
         return error
             .downcast_ref::<std::io::Error>()
-            .map(|error| DatabaseError::Io(io(error)));
+            .map(|error| DatabaseError::Io(std::io::Error::new(error.kind(), error.to_string())));
     };
     Some(match database {
         DatabaseError::Database(server) => DatabaseError::Database(server.clone()),
-        DatabaseError::Io(error) => DatabaseError::Io(io(error)),
         DatabaseError::Tls(text) => DatabaseError::Tls(text.clone()),
         DatabaseError::PoolTimedOut => DatabaseError::PoolTimedOut,
         DatabaseError::PoolClosed => DatabaseError::PoolClosed,

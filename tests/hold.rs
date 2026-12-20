@@ -462,7 +462,7 @@ async fn a_step_a_run_and_a_restart_whose_hold_meets_40001_or_1020_end_busy_or_r
             assert_eq!((second.events, second.end), (1, End::Done));
 
             execute(id, 2).await?;
-            gives(id, Gives::SnapshotOnce);
+            gives(id, Gives::SerializationOnce);
             let round = in_tenant(id, position(LIMITS)).await?;
             assert_eq!((round.events, round.end), (0, End::Busy), "a round");
             assert_eq!(head(id).await?, Some(1));
