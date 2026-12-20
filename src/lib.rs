@@ -11,6 +11,8 @@
 //!
 //! The database keeps each stream, in the table `sourcery_events`. A migration of the application
 //! creates Sourcery's tables with [`create_tables!`], on the database that the migration runs on.
+//! Add [`SourceryServiceProvider`] to the application's providers. Its own migration creates the
+//! tables of the poller, and it runs the step and the projectors in the background.
 //! [`stream`] names a stream. Its [`state`](Stream::state) reads the events, and
 //! [`execute`](Stream::execute) runs a command and appends its events:
 //!
@@ -144,8 +146,8 @@
 //! A row whose event is gone gets no position: the step removes it. The delete of a tenant leaves
 //! such a row when an append to the tenant commits during the delete.
 //!
-//! Nothing runs the step yet. A later release runs it in the background, with each projector.
-//! Until then, `sourcery_unpositioned` keeps a row for each event.
+//! The poller of [`SourceryServiceProvider`] runs the step in the background, in a visit of the
+//! tenant, before each projector. In a test, [`testing::project`] runs it.
 //!
 //! Things to know:
 //!
@@ -275,8 +277,8 @@
 //! - An event that a projector adds to its event set later never reaches it for the positions
 //!   that its checkpoints passed. A later release replays a projector from the first event.
 //!
-//! Nothing runs projectors yet. A later release runs each of them for each tenant, in the
-//! background.
+//! The poller of [`SourceryServiceProvider`] runs each projector for each tenant with new events,
+//! in the background. In a test, [`testing::project`] runs them.
 //!
 //! `sourcery_checkpoints` holds the checkpoint of each projector in each tenant: the last position
 //! that it passed, from 0. A run of a projector for a tenant creates the checkpoint when there is
@@ -400,7 +402,9 @@
 //! - `laravel::db::using_connection` to another database inside a tenant is your own choice.
 //!   Sourcery uses that connection, and writes the tenant's ID there too. The tenancy package
 //!   deletes a tenant's events on the application's connection, or with the tenant's database. So
-//!   the events on the other database stay. Delete them yourself.
+//!   the events on the other database stay. Delete them yourself. The poller reads the signals of
+//!   the application's connection alone, so an append on another connection writes no signal,
+//!   and no visit projects it.
 //! - The rules above hold in a program with a tenancy package. A test is a program of its own,
 //!   and has one only when it uses the tenancy package. A test without it passes work that fails
 //!   in production, such as work outside a tenant. So test an aggregate's work in tenants in a
