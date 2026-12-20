@@ -927,14 +927,21 @@ async fn an_append_checks_the_lease_and_a_beat_that_stood_still_60_seconds_repor
             });
             let start = Instant::now();
             redhaven_tenant::enter(redhaven_tenant::Current::Tenant("watch".into()), async {
-                stream::<Order>("7").execute(|order| order.place(1)).await?;
-                stream::<Order>("7").execute(Order::ship).await
+                stream::<Order>("7").execute(|order| order.place(1)).await
             })
             .await?;
             while reads.load(Ordering::Relaxed) == 0 {
-                assert!(start.elapsed() < SECOND * 5, "the append checks the lease");
+                assert!(
+                    start.elapsed() < SECOND * 5,
+                    "the first append checks the lease"
+                );
                 laravel::task::sleep(Duration::from_millis(10)).await;
             }
+            redhaven_tenant::enter(redhaven_tenant::Current::Tenant("watch".into()), async {
+                stream::<Order>("7").execute(Order::ship).await
+            })
+            .await?;
+            laravel::task::sleep(Duration::from_millis(200)).await;
             assert_eq!(
                 reads.load(Ordering::Relaxed),
                 1,
