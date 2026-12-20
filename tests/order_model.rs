@@ -271,7 +271,7 @@ const LOCKS: &[(&str, &str, &[&str])] = &[
 const AWAITS: &[(&str, &[&str])] = &[
     ("order::add", &["insert"]),
     ("order::claim", &["select_as", "get"]),
-    ("order::create", &["insert"]),
+    ("order::create", &["transaction(insert)", "insert", "last"]),
     ("order::exists", &["exists"]),
     ("order::has_work", &["exists"]),
     (
@@ -298,6 +298,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "insert",
             "remove",
             "update",
+            "last",
         ],
     ),
     (
@@ -306,7 +307,7 @@ const AWAITS: &[(&str, &[&str])] = &[
     ),
     (
         "store::Stream::execute",
-        &["watch", "transaction(decide)", "decide", "sleep"],
+        &["watch", "transaction(decide)", "decide", "last", "sleep"],
     ),
     ("store::Stream::load", &["get"]),
 ];

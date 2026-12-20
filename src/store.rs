@@ -6,9 +6,9 @@ use std::time::Duration;
 use laravel::db::{self, DatabaseError, ErrorKind, col, values};
 
 use crate::aggregate::{Aggregate, Named, fold};
-use crate::error::Error;
+use crate::error::{Error, Work};
 use crate::event::EventSet;
-use crate::order::{self, still_open};
+use crate::order::{self, Hold, still_open};
 use crate::tenant::{COLUMN, EVENTS, Tenant};
 use crate::{lease, queue};
 
@@ -291,10 +291,17 @@ impl<A: Aggregate> Stream<A> {
     /// Events appended in a transaction that rolls back are gone, and no other connection sees
     /// them before the commit.
     ///
+    /// The last statement of an append is the tenancy package's hold, through `redhaven-tenant`. It
+    /// lets the append commit while the tenant is there and no delete or create holds it. Then a
+    /// delete of the tenant removes what commits. Else `execute` rolls back, or rolls back its
+    /// savepoint inside a transaction of the caller, and returns [`Error::TenantUnreachable`] at
+    /// once. In central work, and without a tenancy package, the hold sends no SQL.
+    ///
     /// # Errors
     ///
     /// The command's own error, in a [`laravel::Error`] that keeps its type and its status. Else
-    /// [`Error::Conflict`], [`Error::NoProvider`], [`Error::InvalidName`], [`Error::InvalidId`],
+    /// [`Error::Conflict`], [`Error::TenantUnreachable`], [`Error::NoProvider`],
+    /// [`Error::InvalidName`], [`Error::InvalidId`],
     /// an error of the tenant, such as [`Error::Outside`] or [`Error::OtherConnection`],
     /// [`Error::UnknownEvent`], [`Error::InvalidEvent`], [`Error::InvalidPayload`], or the
     /// database's error.
@@ -320,7 +327,16 @@ impl<A: Aggregate> Stream<A> {
         let mut attempt = 1;
         loop {
             let added = AtomicBool::new(false);
-            match db::transaction(async |_| self.decide(&command, &tenant, &added).await).await {
+            let mut hold = Hold::default();
+            let done = db::transaction(async |_| {
+                if self.decide(&command, &tenant, &added).await? {
+                    hold.last(tenant.as_str(), Work::Stream(A::NAME), !owned)
+                        .await?;
+                }
+                Ok(Executed {})
+            })
+            .await;
+            match hold.after(done)? {
                 Err(error) if added.load(Ordering::Relaxed) && db::is_unique_violation(&error) => {
                     return Err(error);
                 }
@@ -409,14 +425,14 @@ impl<A: Aggregate> Stream<A> {
         command: &impl Fn(&A) -> Result<Vec<A::Event>, E>,
         tenant: &Tenant,
         added: &AtomicBool,
-    ) -> laravel::Result<Executed>
+    ) -> laravel::Result<bool>
     where
         E: Into<laravel::Error>,
     {
         let loaded = self.load(tenant).await?;
         let events = command(&loaded.state).map_err(Into::into)?;
         if events.is_empty() {
-            return Ok(Executed {});
+            return Ok(false);
         }
         let appended_at = laravel::now().timestamp();
         let mut rows = Vec::with_capacity(events.len());
@@ -446,7 +462,7 @@ impl<A: Aggregate> Stream<A> {
         added.store(false, Ordering::Relaxed);
         queue::signal(tenant.as_str()).await?;
 
-        Ok(Executed {})
+        Ok(true)
     }
 }
 

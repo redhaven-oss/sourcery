@@ -1,11 +1,11 @@
 use std::time::{Duration, Instant};
 
-use laravel::db::{self, AssertSqlSafe, DatabaseError, Driver, col, values};
+use laravel::db::{self, AssertSqlSafe, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
 
-use crate::error::{Error, Work};
-use crate::tenant::{COLUMN, EVENTS, HEADS, POSITIONS, Tenant, UNPOSITIONED};
+use crate::error::{Error, Reach, Work};
+use crate::tenant::{self, COLUMN, EVENTS, HEADS, POSITIONS, Reached, Tenant, UNPOSITIONED};
 
 const MARIADB_SNAPSHOT_CONFLICT: u16 = 1020;
 const INNODB_DEADLOCK: u16 = 1213;
@@ -153,8 +153,9 @@ pub(crate) async fn add(tenant: &Tenant, events: &[Uuid]) -> laravel::Result<u64
 /// [`Error::Outside`] with one.
 ///
 /// It runs on the default connection, which holds the tenant's tables. It creates the tenant's
-/// head when the tenant has none. It runs rounds, each in a transaction of its own, while each
-/// round fills `limits.events`, up to the limits. A round skips each row that another transaction
+/// head when the tenant has none. Each transaction that writes ends with the tenancy package's
+/// hold, and commits only when it gives `Yes`. It runs rounds, each in a transaction of its own,
+/// while each round fills `limits.events`, up to the limits. A round skips each row that another transaction
 /// holds: then the call ends, and says so. A round that the database ends in a deadlock, or with
 /// MariaDB's error 1020, changed nothing, and the call ends as busy. So does a deadlock at the
 /// insert of the head. On MySQL and MariaDB, a round waits for the delete of a tenant beside it,
@@ -163,8 +164,9 @@ pub(crate) async fn add(tenant: &Tenant, events: &[Uuid]) -> laravel::Result<u64
 /// # Errors
 ///
 /// [`Error::PositionInTransaction`] inside a transaction, an error of the scope, as
-/// [`Error::Outside`], or the database's error, as when a round waits past the lock wait timeout.
-/// Each round that fails changes nothing.
+/// [`Error::Outside`], [`Error::TenantUnreachable`] when the tenancy package's hold doesn't let a
+/// round commit, or the database's error, as when a round waits past the lock wait timeout. Each
+/// round that fails changes nothing.
 pub async fn position(limits: Limits) -> laravel::Result<Positioned> {
     if db::in_transaction()? {
         return Err(Error::PositionInTransaction.into());
@@ -190,7 +192,11 @@ pub async fn position(limits: Limits) -> laravel::Result<Positioned> {
         }
     }
     for _ in 0..limits.rounds {
-        let done = match db::transaction(async |_| round_of(tenant, limits.events).await).await {
+        let mut hold = Hold::default();
+        let done =
+            db::transaction(async |_| round_of(tenant, limits.events, &mut hold, false).await)
+                .await;
+        let done = match hold.after(done)? {
             Err(error) if ended_the_round(&error) => Round::Busy,
             done => done?,
         };
@@ -229,8 +235,9 @@ pub async fn position(limits: Limits) -> laravel::Result<Positioned> {
 ///
 /// # Errors
 ///
-/// [`Error::RoundOutsideTransaction`] outside a transaction, an error of the scope, or the
-/// database's error. A deadlock, and MariaDB's error 1020, end the caller's whole transaction:
+/// [`Error::RoundOutsideTransaction`] outside a transaction, an error of the scope,
+/// [`Error::TenantUnreachable`] when the tenancy package's hold doesn't let the round commit, or
+/// the database's error. A deadlock, and MariaDB's error 1020, end the caller's whole transaction:
 /// they are errors here too.
 pub async fn round(limits: Limits) -> laravel::Result<Round> {
     if !db::in_transaction()? {
@@ -238,7 +245,10 @@ pub async fn round(limits: Limits) -> laravel::Result<Round> {
     }
     let tenant = Tenant::current(Work::Order)?;
     let tenant = tenant.as_str();
-    db::transaction(async |_| round_of(tenant, limits.events).await).await
+    let mut hold = Hold::default();
+    let done =
+        db::transaction(async |_| round_of(tenant, limits.events, &mut hold, true).await).await;
+    hold.after(done)?
 }
 
 pub(crate) async fn first_on_slot() -> laravel::Result<()> {
@@ -288,7 +298,12 @@ fn shared_session(connection: &str, timeout: i64) -> String {
     )
 }
 
-async fn round_of(tenant: &str, events: u64) -> laravel::Result<Round> {
+async fn round_of(
+    tenant: &str,
+    events: u64,
+    hold: &mut Hold,
+    joined: bool,
+) -> laravel::Result<Round> {
     first_of_round().await?;
     let head: Option<i64> = db::table(HEADS)
         .select(["position"])
@@ -340,6 +355,7 @@ async fn round_of(tenant: &str, events: u64) -> laravel::Result<Round> {
         .filter(col(COLUMN).eq(tenant))
         .update(values! { position: head + i64::try_from(moved)? })
         .await?;
+    hold.last(tenant, Work::Order, joined).await?;
     Ok(Round::Moved {
         events: moved,
         removed: u64::try_from(keys.len() - found.len())?,
@@ -417,8 +433,14 @@ async fn exists(tenant: &str) -> laravel::Result<bool> {
 }
 
 async fn create(tenant: &str) -> laravel::Result<()> {
-    let head = values! { tenant_id: tenant, position: 0_i64 };
-    match db::table(HEADS).insert(head).await {
+    let mut hold = Hold::default();
+    let done = db::transaction(async |_| {
+        let head = values! { tenant_id: tenant, position: 0_i64 };
+        db::table(HEADS).insert(head).await?;
+        hold.last(tenant, Work::Order, false).await
+    })
+    .await;
+    match hold.after(done)? {
         Err(error) if !db::is_unique_violation(&error) => Err(error),
         _ => Ok(()),
     }
@@ -565,4 +587,76 @@ mod tests {
             assert!(!snapshot_conflict(number), "{number:?}");
         }
     }
+}
+
+#[derive(Default)]
+pub(crate) struct Hold(Option<laravel::Error>);
+
+impl Hold {
+    pub(crate) async fn last(
+        &mut self,
+        tenant: &str,
+        work: Work,
+        joined: bool,
+    ) -> laravel::Result<()> {
+        let reach = match tenant::hold().await {
+            Ok(Reached::Yes) => return Ok(()),
+            Ok(Reached::Later) => Reach::Later,
+            Ok(Reached::Gone) => Reach::Gone,
+            Err(error) => {
+                let (in_transaction, failed) = held_back(tenant, work, joined, error);
+                self.0 = Some(failed);
+                return Err(in_transaction);
+            }
+        };
+        let failed: laravel::Error = Error::TenantUnreachable {
+            tenant: tenant.to_owned(),
+            reach,
+            work,
+            rolled_back: false,
+            source: None,
+        }
+        .into();
+        self.0 = Some(failed.clone());
+        Err(failed)
+    }
+
+    pub(crate) fn after<T>(
+        &mut self,
+        done: laravel::Result<T>,
+    ) -> laravel::Result<laravel::Result<T>> {
+        self.0.take().map_or(Ok(done), Err)
+    }
+}
+
+fn held_back(
+    tenant: &str,
+    work: Work,
+    joined: bool,
+    error: Box<dyn std::error::Error + Send + Sync>,
+) -> (laravel::Error, laravel::Error) {
+    let server = std::iter::successors(
+        Some(&*error as &(dyn std::error::Error + 'static)),
+        |error| error.source(),
+    )
+    .find_map(|error| error.downcast_ref::<DatabaseError>()?.as_server_error())
+    .cloned();
+    let Some(server) = server else {
+        let failed = laravel::Error::msg(error.to_string());
+        return (failed.clone(), failed);
+    };
+    let snapshot_conflict = server.mysql_errno == Some(MARIADB_SNAPSHOT_CONFLICT);
+    let older_snapshot = server.kind == ErrorKind::SerializationFailure || snapshot_conflict;
+    let in_transaction = laravel::Error::from(DatabaseError::Database(server));
+    if !older_snapshot {
+        return (in_transaction.clone(), in_transaction);
+    }
+    let failed = Error::TenantUnreachable {
+        tenant: tenant.to_owned(),
+        reach: Reach::Gone,
+        work,
+        rolled_back: joined && snapshot_conflict,
+        source: Some(error),
+    };
+    (in_transaction, failed.into())
 }

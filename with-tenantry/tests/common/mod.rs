@@ -234,6 +234,30 @@ impl Deployment {
         configure(builder).create()
     }
 
+    /// The application, as `app` gives it, whose sessions on the application's database start at
+    /// `level`.
+    pub fn app_at(&self, level: Level) -> Application {
+        let statements = level.statements(self.driver());
+        self.app(move |app| {
+            app.with_config(move |config, _| {
+                let app = config.database.connections.get_mut("app").unwrap();
+                for statement in &statements {
+                    *app = app.clone().initialize(*statement);
+                }
+            })
+        })
+    }
+
+    /// The server's driver: SQLite without a server.
+    pub fn driver(&self) -> Driver {
+        match self.server.as_deref().and_then(|url| url.split(':').next()) {
+            Some("postgres") => Driver::Postgres,
+            Some("mysql") => Driver::MySql,
+            Some("mariadb") => Driver::MariaDb,
+            _ => Driver::Sqlite,
+        }
+    }
+
     /// Runs `test` in `app`, on new databases, after the application's migrations.
     pub async fn run(&self, app: Application, test: impl AsyncFnOnce() -> laravel::Result<()>) {
         app.clone()
@@ -309,5 +333,73 @@ impl Deployment {
         tenant.close().await;
 
         Ok(has)
+    }
+}
+
+/// The isolation of the application's sessions, and of their transactions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    /// SQLite's one level.
+    Serializable,
+    ReadCommitted,
+    RepeatableRead,
+    /// MariaDB at REPEATABLE READ with `innodb_snapshot_isolation`: a write of a row that another
+    /// transaction changed after the read view fails with error 1020.
+    Snapshot,
+}
+
+impl Level {
+    /// Each level of `driver`.
+    pub fn each(driver: Driver) -> &'static [Self] {
+        match driver {
+            Driver::Sqlite => &[Self::Serializable],
+            Driver::MariaDb => &[Self::ReadCommitted, Self::RepeatableRead, Self::Snapshot],
+            _ => &[Self::ReadCommitted, Self::RepeatableRead],
+        }
+    }
+
+    /// The statements that start a session at the level. Each lock wait ends after 5 seconds, so a
+    /// test whose writer waits for the delete fails at once.
+    fn statements(self, driver: Driver) -> Vec<&'static str> {
+        let read_committed = self == Self::ReadCommitted;
+        match driver {
+            Driver::Sqlite => Vec::new(),
+            Driver::Postgres => vec![
+                if read_committed {
+                    "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED"
+                } else {
+                    "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+                },
+                "SET lock_timeout = '5s'",
+            ],
+            Driver::MySql | Driver::MariaDb => {
+                let mut statements = vec![
+                    if read_committed {
+                        "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"
+                    } else {
+                        "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+                    },
+                    "SET SESSION innodb_lock_wait_timeout = 5",
+                ];
+                if driver == Driver::MariaDb {
+                    statements.push(if self == Self::Snapshot {
+                        "SET SESSION innodb_snapshot_isolation = ON"
+                    } else {
+                        "SET SESSION innodb_snapshot_isolation = OFF"
+                    });
+                }
+                statements
+            }
+        }
+    }
+
+    /// A name for the databases of a test at the level.
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Serializable => "sqlite",
+            Self::ReadCommitted => "rc",
+            Self::RepeatableRead => "rr",
+            Self::Snapshot => "snapshot",
+        }
     }
 }

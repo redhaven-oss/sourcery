@@ -12,10 +12,29 @@ use common::*;
 use laravel::db::{self, Driver};
 use laravel::http::StatusCode;
 use redhaven_sourcery::{Aggregate, Error, Executed, stream};
-use redhaven_tenant::{Current, Id, Tenancy};
+use redhaven_tenant::{Current, Id, Listing, Reach, Reaching, Tenancy, Work};
 use tokio::sync::Notify;
 
-redhaven_tenant::tenancy!(Tenancy::new("sourcery-tests"));
+fn run(current: Current, work: Work) -> Reaching {
+    Box::pin(async move {
+        redhaven_tenant::enter(current, work).await;
+        Ok(Reach::Yes)
+    })
+}
+
+fn hold() -> Reaching {
+    Box::pin(async { Ok(Reach::Yes) })
+}
+
+fn connection() -> Option<String> {
+    None
+}
+
+fn list(_: Option<Id>, _: u32) -> Listing {
+    Box::pin(async { Ok(Vec::new()) })
+}
+
+redhaven_tenant::tenancy!(Tenancy::new("sourcery-tests").visits(run, hold, connection, list));
 
 fn tenant(id: &str) -> Current {
     Current::Tenant(Id::from(id))
