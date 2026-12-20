@@ -4,9 +4,9 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::task::Poll;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use laravel::db::{self, DatabaseError, Driver, ErrorKind, Raw, col, values};
+use laravel::db::{self, DatabaseError, Driver, ErrorKind, QueryError, Raw, col, values};
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
 
@@ -16,6 +16,7 @@ use crate::order::{self, Limits, Ordered};
 use crate::tenant::{CHECKPOINTS, COLUMN, Tenant};
 
 const MOST_ATTEMPTS: u32 = 10;
+const IDLE: Duration = Duration::from_secs(10);
 const FIRST_WAIT_MILLISECONDS: i64 = 1_000;
 const LONGEST_WAIT_MILLISECONDS: i64 = 300_000;
 const LONGEST_ERROR: usize = 1_000;
@@ -443,9 +444,11 @@ async fn round(
     let mut failure: Option<(laravel::Error, Stops)> = None;
     let mut unknown = None;
     let mut moved = 0;
-    let driver = db::default_connection()?.driver();
+    let connection = db::default_connection()?;
+    let (driver, connection) = (connection.driver(), connection.name().to_owned());
     loop {
         let mut seen = Seen::default();
+        let opened = Instant::now();
         let done = db::transaction(async |_| {
             round_of(projector, tenant, limit, expected, waits, &mut seen).await
         })
@@ -501,9 +504,10 @@ async fn round(
             }
             Err(error) => error,
         };
-        let Some(start) = seen.start.filter(|_| !of_the_environment(&error, driver)) else {
+        let Some(start) = seen.start else {
             return Err(error);
         };
+        let error = counted(error, driver, &connection, opened.elapsed())?;
         let stops = stops(&error, driver);
         let stop = stops == Stops::Now;
         match seen.failed {
@@ -720,6 +724,55 @@ async fn record(
         laravel::report(report);
     }
     Ok(end)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    Outage,
+    Idle,
+    Handler,
+}
+
+fn fault(error: &laravel::Error, driver: Driver, connection: &str, open: Duration) -> Fault {
+    if !of_the_environment(error, driver) {
+        return Fault::Handler;
+    }
+    let ours = match error.downcast_ref::<QueryError>() {
+        Some(failed) => failed.query.connection == connection,
+        None => error
+            .chain()
+            .next()
+            .is_some_and(<dyn std::error::Error>::is::<DatabaseError>),
+    };
+    let lost = error
+        .downcast_ref::<DatabaseError>()
+        .is_some_and(|error| matches!(error, DatabaseError::Io(_)) || error.is_lost_connection());
+    match (ours, open >= IDLE && lost) {
+        (false, _) => Fault::Handler,
+        (true, true) => Fault::Idle,
+        (true, false) => Fault::Outage,
+    }
+}
+
+fn counted(
+    error: laravel::Error,
+    driver: Driver,
+    connection: &str,
+    open: Duration,
+) -> laravel::Result<laravel::Error> {
+    match fault(&error, driver, connection, open) {
+        Fault::Outage => Err(error),
+        Fault::Idle => Ok(laravel::Error::msg(idle(&error))),
+        Fault::Handler => Ok(error),
+    }
+}
+
+fn idle(error: &laravel::Error) -> String {
+    format!(
+        "the round sat {} s between statements, and the database ended its session: the handler \
+         awaited other work for that long inside the round; {error}",
+        IDLE.as_secs()
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -992,6 +1045,46 @@ mod tests {
         assert_eq!(wait_left(Some(999), 1_000), 0);
         assert_eq!(wait_left(None, 1_000), 0);
         assert_eq!(wait_left(Some(i64::MIN), i64::MAX), 0);
+    }
+
+    #[test]
+    fn only_a_failure_of_the_round_s_own_connection_is_an_outage_and_one_after_10_s_is_an_idle_round()
+     {
+        let reset = || {
+            laravel::Error::from(DatabaseError::Io(std::io::Error::from(
+                std::io::ErrorKind::ConnectionReset,
+            )))
+        };
+        let full = || laravel::Error::from(DatabaseError::PoolClosed);
+        let short = Duration::from_millis(9_999);
+        let slot = "sourcery_visit_0_0";
+        let fault = |error, open| fault(&error, Driver::Postgres, slot, open);
+        assert_eq!(fault(reset(), short), Fault::Outage);
+        assert_eq!(fault(reset(), IDLE), Fault::Idle);
+        assert_eq!(fault(full(), IDLE), Fault::Outage);
+        assert_eq!(
+            fault(reset().context("couldn't connect to database `down`"), IDLE),
+            Fault::Handler
+        );
+        assert_eq!(
+            fault(laravel::Error::msg("the handler fails"), short),
+            Fault::Handler
+        );
+        assert_eq!(
+            counted(full(), Driver::Postgres, slot, IDLE)
+                .expect_err("an outage")
+                .to_string(),
+            "the database pool is closed"
+        );
+        let idle = counted(reset(), Driver::Postgres, slot, IDLE).expect("counts");
+        assert!(
+            idle.to_string()
+                .starts_with("the round sat 10 s between statements"),
+            "{idle}"
+        );
+        let other =
+            counted(full().context("elsewhere"), Driver::Postgres, slot, short).expect("counts");
+        assert_eq!(other.to_string(), "elsewhere: the database pool is closed");
     }
 
     const DRIVERS: [Driver; 4] = [

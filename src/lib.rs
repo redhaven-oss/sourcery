@@ -309,6 +309,11 @@
 //!   class 08, and MariaDB's error 1927 of a killed connection. A full disk and a server out of
 //!   memory are PostgreSQL's classes 53 and 58, MySQL's and MariaDB's errors 1021, 1041 and 1114,
 //!   and SQLite's `SQLITE_FULL`, `SQLITE_IOERR` and `SQLITE_NOMEM`.
+//! - Such a failure counts no attempt only on the round's own connection. A handler's failure on
+//!   another connection, as a database that it can't reach, counts on its event.
+//! - A round that sat 10 seconds between statements loses its session on a slot: the database
+//!   ends it. That counts on its event too, with the text "sat 10 s between statements". The
+//!   next round runs on a fresh connection.
 //! - A failure after the handler ran on each event of the round, as at its commit, belongs to no
 //!   event yet. The run runs the events again, one round for each, to find the event.
 //! - A commit can return an error after the database committed, as MySQL's error of its binary

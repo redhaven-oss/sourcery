@@ -70,8 +70,31 @@ fn fastrand_u64() -> u64 {
 
 #[projector(name = "a_first")]
 async fn first(_: Placed, recorded: &Recorded) -> laravel::Result<()> {
+    match recorded.tenant.as_str() {
+        "idle" => {
+            laravel::task::sleep(IDLE).await;
+            db::default_connection()?
+                .query("SELECT 1")
+                .scalar::<i64>()
+                .await?;
+        }
+        "elsewhere" => {
+            db::using_connection("down", async {
+                db::default_connection()?
+                    .query("SELECT 1")
+                    .scalar::<i64>()
+                    .await
+            })
+            .await?;
+        }
+        _ => {}
+    }
     ran("a_first", recorded).await
 }
+
+/// How long `first` waits inside its round for the tenant `idle`: past the 10 seconds after which
+/// the server ends a session that sits in a transaction.
+const IDLE: Duration = Duration::from_secs(11);
 
 #[projector(name = "b_slow")]
 async fn slow(_: Placed, recorded: &Recorded) -> laravel::Result<()> {
@@ -1520,6 +1543,135 @@ async fn project_of_a_stopped_projector_returns_its_own_stop() {
                     }) if tenant == "stopped_one" && error == "it failed"
                 ),
                 "{error:?}"
+            );
+            Ok(())
+        })
+        .await;
+}
+
+/// The application of `deployment`, with a connection `down` to a server that isn't there, and
+/// each error that Sourcery reports in `REPORTED`.
+fn with_a_connection_down(deployment: &Deployment) -> Application {
+    deployment
+        .configure()
+        .with_config(|config, _| {
+            let url = match std::env::var("SOURCERY_TEST_DATABASE") {
+                Ok(url) if url.starts_with("postgres") => "postgres://x:y@127.0.0.1:1/x",
+                Ok(url) if url.starts_with("mariadb") => "mariadb://x:y@127.0.0.1:1/x",
+                Ok(url) if url.starts_with("mysql") => "mysql://x:y@127.0.0.1:1/x",
+                _ => "sqlite:///nonexistent/directory/x.sqlite?mode=ro",
+            };
+            let mut down = laravel::config::database::ConnectionConfig::new(url);
+            down.acquire_timeout = Duration::from_secs(2).into();
+            config.database.add_connection("down", down);
+        })
+        .with_errors(|errors, _| {
+            errors.report::<redhaven_sourcery::Error>(|error| {
+                REPORTED.lock().unwrap().push(error.to_string());
+            });
+        })
+        .create()
+}
+
+/// The attempts and the last error of the checkpoint of each projector of `tenant`, in the order
+/// of their names.
+async fn failures(tenant: &str) -> laravel::Result<Vec<(i32, Option<String>)>> {
+    db::table("sourcery_checkpoints")
+        .select(["attempts", "last_error"])
+        .filter(col("tenant_id").eq(tenant))
+        .order_by("projector")
+        .get()
+        .await
+}
+
+#[laravel::test]
+async fn a_handler_that_fails_on_another_connection_counts_and_the_visit_runs_the_next_parts() {
+    let deployment = Deployment::new("poller_elsewhere");
+    let app = with_a_connection_down(&deployment);
+    deployment
+        .run(app.clone(), async || {
+            redhaven_tenant::enter(scope("elsewhere"), async {
+                stream::<Order>("7").execute(|order| order.place(1)).await
+            })
+            .await?;
+            take(&app).await;
+            slot(&app, 0).await;
+
+            let found = failures("elsewhere").await?;
+            assert_eq!(found.len(), 3, "{found:?}");
+            assert_eq!(found[0].0, 1, "the failure of `a_first` counts: {found:?}");
+            assert!(
+                found[0]
+                    .1
+                    .as_deref()
+                    .is_some_and(|error| error.contains("`down`")),
+                "{found:?}"
+            );
+            assert_eq!(found[1..], [(0, None), (0, None)]);
+            let ran: Vec<_> = ran_for("elsewhere")
+                .into_iter()
+                .map(|(projector, _, _)| projector)
+                .collect();
+            assert_eq!(
+                ran,
+                ["b_slow", "c_second"],
+                "the visit went on to the next projectors"
+            );
+            let rows = signals("elsewhere").await?;
+            let [(not_before, 0)] = rows[..] else {
+                panic!(
+                    "the failed projector waits a second, and the signal keeps no attempt: {rows:?}"
+                );
+            };
+            assert!(not_before > 0);
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_round_that_sat_10_seconds_counts_on_its_checkpoint_and_the_tenant_is_visited_again_at_once()
+ {
+    let deployment = Deployment::new("poller_idle");
+    let app = with_a_connection_down(&deployment);
+    deployment
+        .run(app.clone(), async || {
+            if driver() == Driver::Sqlite {
+                return Ok(());
+            }
+            redhaven_tenant::enter(scope("idle"), async {
+                stream::<Order>("7").execute(|order| order.place(1)).await
+            })
+            .await?;
+            take(&app).await;
+            slot(&app, 0).await;
+
+            let found = failures("idle").await?;
+            assert_eq!(found.len(), 1, "the visit spent its 2 seconds: {found:?}");
+            assert_eq!(found[0].0, 1, "the idle round counts: {found:?}");
+            assert!(
+                found[0]
+                    .1
+                    .as_deref()
+                    .is_some_and(|error| error.contains("sat 10 s between statements")),
+                "{found:?}"
+            );
+            assert_eq!(
+                signals("idle").await?,
+                [(0, 0)],
+                "the parts left want a visit now, and the signal keeps no attempt"
+            );
+
+            take(&app).await;
+            slot(&app, 0).await;
+            let ran: Vec<_> = ran_for("idle")
+                .into_iter()
+                .map(|(projector, _, _)| projector)
+                .collect();
+            assert_eq!(
+                ran,
+                ["b_slow", "c_second"],
+                "the next visit, on a fresh connection, runs the next projectors"
             );
             Ok(())
         })
