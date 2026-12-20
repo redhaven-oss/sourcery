@@ -11,7 +11,9 @@ use common::deployment::{Deployment, driver};
 use common::{Order, OrderEvent, sourcery};
 use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::foundation::Application;
-use redhaven_sourcery::__private::{Ended, LIMITS, Poller, position, restart, run, start_over};
+use redhaven_sourcery::__private::{
+    End, Ended, LIMITS, Poller, position, restart, run, start_over,
+};
 use redhaven_sourcery::{Error, Reach, Recorded, Work, projector, stream};
 use redhaven_tenant::{Current, Id, Listing, Reaching, Tenancy};
 
@@ -29,6 +31,12 @@ enum Gives {
     Serialization,
     /// As `Serialization`, but MariaDB's 1020 on SQLite.
     Snapshot,
+    /// `Serialization` once, and then `Yes`.
+    SerializationOnce,
+    /// `Snapshot` once, and then `Yes`.
+    SnapshotOnce,
+    /// `Serialization` once, and then `Gone`: a hold that met a delete.
+    SerializationThenGone,
 }
 
 /// What the hold gives for each tenant that a test set.
@@ -61,13 +69,23 @@ fn hold() -> Reaching {
             .rev()
             .find(|(of, _)| *of == tenant)
             .map_or(Gives::Yes, |(_, gives)| *gives);
+        let then = match gives {
+            Gives::SerializationOnce | Gives::SnapshotOnce => Some(Gives::Yes),
+            Gives::SerializationThenGone => Some(Gives::Gone),
+            _ => None,
+        };
+        if let Some(then) = then {
+            GIVES.lock().unwrap().push((tenant.clone(), then));
+        }
         match gives {
             Gives::Yes => Ok(redhaven_tenant::Reach::Yes),
             Gives::Later => Ok(redhaven_tenant::Reach::Later),
             Gives::Gone => Ok(redhaven_tenant::Reach::Gone),
             Gives::Fails => Err("the package couldn't read the gate".into()),
-            Gives::Serialization => Err(conflict(None).await.into()),
-            Gives::Snapshot => Err(conflict(Some(1020)).await.into()),
+            Gives::Serialization | Gives::SerializationOnce | Gives::SerializationThenGone => {
+                Err(conflict(None).await.into())
+            }
+            Gives::Snapshot | Gives::SnapshotOnce => Err(conflict(Some(1020)).await.into()),
         }
     })
 }
@@ -321,118 +339,180 @@ async fn an_append_whose_hold_fails_rolls_back_and_returns_the_package_s_error_o
         .await;
 }
 
-/// The server's error in the source of `error`.
-fn server_error(error: &Error) -> (ErrorKind, Option<u16>) {
-    let mut source = std::error::Error::source(error);
-    while let Some(error) = source {
-        if let Some(server) = error
-            .downcast_ref::<DatabaseError>()
-            .and_then(DatabaseError::as_server_error)
-        {
-            return (server.kind, server.mysql_errno);
-        }
-        source = error.source();
+/// The kind and the number of the database's error in `error`, which must be one.
+fn server_error(error: &laravel::Error) -> (ErrorKind, Option<u16>) {
+    let server = error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error)
+        .unwrap_or_else(|| panic!("the database's own error, not: {error:?}"));
+    (server.kind, server.mysql_errno)
+}
+
+/// The kind and the number of the error that `Gives::Serialization` gives, or with `snapshot`,
+/// `Gives::Snapshot`.
+fn conflict_of(snapshot: bool) -> (ErrorKind, Option<u16>) {
+    match driver() {
+        Driver::Postgres => (ErrorKind::SerializationFailure, None),
+        Driver::Sqlite if !snapshot => (ErrorKind::SerializationFailure, None),
+        Driver::Sqlite | Driver::MySql | Driver::MariaDb => (ErrorKind::Other, Some(1020)),
     }
-    panic!("no server error in the source of: {error:?}");
 }
 
 #[laravel::test]
-async fn a_serialization_failure_or_a_snapshot_conflict_in_the_hold_is_gone_with_the_server_s_error()
- {
+async fn an_append_whose_hold_meets_40001_or_1020_runs_again_and_the_next_hold_answers() {
     let deployment = Deployment::new("hold_conflict");
     let app = deployment.configure().create();
     deployment
         .run(app, async || {
-            let postgres = driver() == Driver::Postgres;
-            gives("conflict_owned", Gives::Serialization);
-            let error = execute("conflict_owned", 1)
-                .await
-                .expect_err("the append is held back");
-
-            let found = unreachable(&error, "conflict_owned", Reach::Gone, Work::Stream("order"));
-            assert_eq!(
-                found.to_string(),
-                "the tenant `conflict_owned` was deleted, or its ID now names another tenant; \
-                 nothing was appended"
-            );
-            match driver() {
-                Driver::MySql | Driver::MariaDb => assert_eq!(server_error(found).1, Some(1020)),
-                _ => assert_eq!(server_error(found), (ErrorKind::SerializationFailure, None)),
+            for (id, given) in [
+                ("again_serialization", Gives::SerializationOnce),
+                ("again_snapshot", Gives::SnapshotOnce),
+            ] {
+                gives(id, given);
+                execute(id, 1).await?;
+                assert_eq!(
+                    held(id),
+                    2,
+                    "the server ended the append's transaction, as at SERIALIZABLE for a write \
+                     skew of other work, and gave no answer: the append runs again"
+                );
+                assert_eq!(rows(id).await?, counted([0, 1, 0, 0, 1]), "{id}");
+                assert_eq!(signals(id).await?.len(), 1, "{id}");
             }
-            assert!(matches!(
-                found,
-                Error::TenantUnreachable {
-                    rolled_back: false,
-                    ..
-                }
-            ));
-            assert_eq!(
-                held("conflict_owned"),
-                1,
-                "the append doesn't run again as for another writer"
-            );
-            assert_eq!(rows("conflict_owned").await?, counted([0; 5]));
 
-            gives("conflict_owned_snapshot", Gives::Snapshot);
-            let error = execute("conflict_owned_snapshot", 1)
+            gives("again_and_again", Gives::Serialization);
+            let error = execute("again_and_again", 1)
+                .await
+                .expect_err("the append ends");
+            assert!(
+                matches!(sourcery(&error), Error::Conflict { .. }),
+                "as for 40001 in any statement of an append, 3 times: {error:?}"
+            );
+            assert_eq!(held("again_and_again"), 3);
+            assert_eq!(rows("again_and_again").await?, counted([0; 5]));
+
+            gives("gone_after_it", Gives::SerializationThenGone);
+            let error = execute("gone_after_it", 1)
                 .await
                 .expect_err("the append is held back");
-            let found = unreachable(
-                &error,
-                "conflict_owned_snapshot",
-                Reach::Gone,
-                Work::Stream("order"),
-            );
-            assert!(
-                matches!(
-                    found,
-                    Error::TenantUnreachable {
-                        rolled_back: false,
-                        ..
-                    }
-                ),
-                "error 1020 in an append's own transaction rolls back no transaction of the \
-                 application: {found:?}"
-            );
-            assert_eq!(
-                found.to_string(),
-                "the tenant `conflict_owned_snapshot` was deleted, or its ID now names another \
-                 tenant; nothing was appended"
-            );
-            assert_eq!(rows("conflict_owned_snapshot").await?, counted([0; 5]));
+            unreachable(&error, "gone_after_it", Reach::Gone, Work::Stream("order"));
+            assert_eq!(held("gone_after_it"), 2);
+            assert_eq!(rows("gone_after_it").await?, counted([0; 5]));
+            Ok(())
+        })
+        .await;
+}
 
-            gives("conflict_joined", Gives::Snapshot);
-            let joined = db::transaction(async |_| {
-                execute("conflict_joined_yes", 1).await?;
-                execute("conflict_joined", 1).await
-            })
-            .await
-            .expect_err("the append is held back");
-            let found = unreachable(
-                &joined,
-                "conflict_joined",
-                Reach::Gone,
-                Work::Stream("order"),
-            );
-            assert_eq!(server_error(found).1, (!postgres).then_some(1020));
-            let rolled_back = if postgres {
-                ""
-            } else {
-                "; the server has rolled the application's transaction back"
-            };
+#[laravel::test]
+async fn a_joined_append_whose_hold_meets_40001_or_1020_returns_the_server_s_error_as_itself() {
+    let deployment = Deployment::new("hold_conflict_joined");
+    let app = deployment.configure().create();
+    deployment
+        .run(app, async || {
+            for (id, given, snapshot) in [
+                ("joined_serialization", Gives::Serialization, false),
+                ("joined_snapshot", Gives::Snapshot, true),
+            ] {
+                gives(id, given);
+                let yes = format!("{id}_yes");
+                let error = db::transaction(async |_| {
+                    execute(&yes, 1).await?;
+                    execute(id, 1).await
+                })
+                .await
+                .expect_err("the append is held back");
+
+                assert_eq!(server_error(&error), conflict_of(snapshot), "{error:?}");
+                assert!(
+                    error.downcast_ref::<Error>().is_none(),
+                    "the application's own retry of a serialization failure reads the \
+                     database's error: {error:?}"
+                );
+                let rolled_back = conflict_of(snapshot).1 == Some(1020);
+                assert_eq!(
+                    error.to_string().contains(&format!(
+                        "the tenancy package's hold in the tenant `{id}` failed, and the \
+                         server has rolled the application's transaction back"
+                    )),
+                    rolled_back,
+                    "{error}"
+                );
+                assert_eq!(held(id), 1, "{id}: the caller runs its transaction again");
+                assert_eq!(rows(id).await?, counted([0; 5]));
+                assert_eq!(rows(&yes).await?, counted([0; 5]));
+            }
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_step_a_run_and_a_restart_whose_hold_meets_40001_or_1020_end_busy_or_run_again() {
+    let deployment = Deployment::new("hold_conflict_rounds");
+    let app = deployment.configure().create();
+    deployment
+        .run(app, async || {
+            let id = "busy";
+            execute(id, 1).await?;
+            gives(id, Gives::SerializationOnce);
+            let first = in_tenant(id, position(LIMITS)).await?;
+            assert_eq!(first.end, End::Busy, "the create of the head: {first:?}");
+            assert_eq!(head(id).await?, None);
+            let second = in_tenant(id, position(LIMITS)).await?;
+            assert_eq!((second.events, second.end), (1, End::Done));
+
+            execute(id, 2).await?;
+            gives(id, Gives::SnapshotOnce);
+            let round = in_tenant(id, position(LIMITS)).await?;
+            assert_eq!((round.events, round.end), (0, End::Busy), "a round");
+            assert_eq!(head(id).await?, Some(1));
+            in_tenant(id, position(LIMITS)).await?;
+            assert_eq!(head(id).await?, Some(2));
+
+            gives(id, Gives::SerializationOnce);
+            let created = in_tenant(id, run("totals", LIMITS)).await?;
+            assert_eq!(created.end, Ended::Busy, "the create of the checkpoint");
+            assert_eq!(checkpoint(id).await?, None);
+            in_tenant(id, run("totals", LIMITS)).await?;
+            assert_eq!(checkpoint(id).await?, Some((2, 0, false)));
+
+            execute(id, 3).await?;
+            in_tenant(id, position(LIMITS)).await?;
+            gives(id, Gives::SnapshotOnce);
+            let moved = in_tenant(id, run("totals", LIMITS)).await?;
             assert_eq!(
-                found.to_string(),
-                format!(
-                    "the tenant `conflict_joined` was deleted, or its ID now names another \
-                     tenant; nothing was appended{rolled_back}"
-                )
+                moved.end,
+                Ended::Busy,
+                "a round of the projector: {moved:?}"
             );
-            let Error::TenantUnreachable { rolled_back, .. } = found else {
-                panic!("{found:?}");
-            };
-            assert_eq!(*rolled_back, !postgres);
-            assert_eq!(rows("conflict_joined").await?, counted([0; 5]));
-            assert_eq!(rows("conflict_joined_yes").await?, counted([0; 5]));
+            assert_eq!(checkpoint(id).await?, Some((2, 0, false)));
+
+            FAILING.lock().unwrap().push(id.into());
+            gives(id, Gives::SerializationOnce);
+            let recorded = in_tenant(id, run("totals", LIMITS)).await?;
+            assert_eq!(
+                recorded.end,
+                Ended::Busy,
+                "the record of a failure: {recorded:?}"
+            );
+            assert_eq!(checkpoint(id).await?, Some((2, 0, false)));
+            in_tenant(id, run("totals", LIMITS)).await?;
+            assert_eq!(checkpoint(id).await?, Some((2, 1, false)));
+
+            let before = held(id);
+            gives(id, Gives::SnapshotOnce);
+            in_tenant(id, restart("totals")).await?;
+            assert_eq!(held(id), before + 2, "the restart runs again");
+            assert_eq!(checkpoint(id).await?, Some((2, 0, false)));
+
+            gives(id, Gives::Serialization);
+            let before = held(id);
+            let error = in_tenant(id, start_over("totals"))
+                .await
+                .expect_err("the hold fails each time");
+            assert_eq!(server_error(&error), conflict_of(false));
+            assert_eq!(held(id) - before, 3, "3 runs in all");
+            assert_eq!(checkpoint(id).await?, Some((2, 0, false)));
             Ok(())
         })
         .await;

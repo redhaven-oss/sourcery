@@ -16,6 +16,7 @@ use crate::order::{self, Hold, Limits, Ordered};
 use crate::tenant::{CHECKPOINTS, COLUMN, HEADS, Tenant};
 
 const MOST_ATTEMPTS: u32 = 10;
+const CLEAR_ATTEMPTS: u32 = 3;
 const IDLE: Duration = Duration::from_secs(10);
 const FIRST_WAIT_MILLISECONDS: i64 = 1_000;
 const LONGEST_WAIT_MILLISECONDS: i64 = 300_000;
@@ -376,7 +377,8 @@ pub(crate) async fn run_in(projector: &str, limits: Limits, waits: Waits) -> lar
 ///
 /// It updates the checkpoint, so it waits for a round that holds the checkpoint to end. When it
 /// updated the checkpoint, the tenancy package's hold is the last statement of its transaction,
-/// and it commits only when the hold gives `Yes`.
+/// and it commits only when the hold gives `Yes`. A hold that fails with a serialization failure
+/// or MariaDB's error 1020 runs the transaction again, 3 times in all.
 ///
 /// It works for the tenant of the scope that it runs in: the tenant's ID in a tenant's scope, and
 /// no tenant in central. Outside both, it is no tenant without a tenancy package, and
@@ -398,7 +400,8 @@ pub async fn restart(projector: &str) -> laravel::Result<()> {
 ///
 /// It updates the checkpoint, so it waits for a round that holds the checkpoint to end. When it
 /// updated the checkpoint, the tenancy package's hold is the last statement of its transaction,
-/// and it commits only when the hold gives `Yes`.
+/// and it commits only when the hold gives `Yes`. A hold that fails with a serialization failure
+/// or MariaDB's error 1020 runs the transaction again, 3 times in all.
 ///
 /// It works for the tenant of the scope that it runs in: the tenant's ID in a tenant's scope, and
 /// no tenant in central. Outside both, it is no tenant without a tenancy package, and
@@ -420,8 +423,29 @@ async fn clear(projector: &str, from_0: bool) -> laravel::Result<()> {
     let projector = find(projector)?;
     let tenant = Tenant::current(Work::Projector(projector.name))?;
     let tenant = tenant.as_str();
-    let mut hold = Hold::default();
-    let done = db::transaction(async |_| {
+    let mut attempt = 1;
+    loop {
+        let mut hold = Hold::default();
+        let done = cleared(projector, tenant, from_0, &mut hold).await;
+        match hold.after(done) {
+            Err(error)
+                if (hold.conflict() || ended_the_transaction(&error))
+                    && attempt < CLEAR_ATTEMPTS =>
+            {
+                attempt += 1;
+            }
+            done => return done,
+        }
+    }
+}
+
+async fn cleared(
+    projector: &Projector,
+    tenant: &str,
+    from_0: bool,
+    hold: &mut Hold,
+) -> laravel::Result<()> {
+    db::transaction(async |_| {
         let checkpoint = db::table(CHECKPOINTS)
             .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name));
         let updated = if from_0 {
@@ -451,8 +475,7 @@ async fn clear(projector: &str, from_0: bool) -> laravel::Result<()> {
         }
         Ok(())
     })
-    .await;
-    hold.after(done)?
+    .await
 }
 
 async fn first_round(
@@ -512,7 +535,7 @@ async fn round(
             wait: 0,
             failure: None,
         };
-        let error = match unless_busy(seen.hold.after(done)?, Batch::Ended(Ended::Busy)) {
+        let error = match unless_busy(seen.hold.after(done), Batch::Ended(Ended::Busy)) {
             Ok(Batch::Handled {
                 events: handled,
                 position,
@@ -781,7 +804,7 @@ async fn record(
         Ok(((Ended::Stopped, 0), Some(report)))
     })
     .await;
-    let (end, report) = unless_busy(hold.after(done)?, ((Ended::Busy, 0), None))?;
+    let (end, report) = unless_busy(hold.after(done), ((Ended::Busy, 0), None))?;
     if let Some(report) = report {
         laravel::report(report);
     }
@@ -984,7 +1007,7 @@ async fn create(tenant: &str, projector: &'static str) -> laravel::Result<Create
         Ok(Created::Yes)
     })
     .await;
-    match hold.after(done)? {
+    match hold.after(done) {
         Err(error) if db::is_unique_violation(&error) => Ok(Created::Yes),
         done => done,
     }
@@ -1071,6 +1094,32 @@ fn ends_the_transaction(kind: ErrorKind, number: Option<u16>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_a_lost_connection_in_the_hold_is_an_outage() {
+        let reset = || {
+            DatabaseError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset",
+            ))
+        };
+        let plain = of_the_environment(&laravel::Error::from(reset()), Driver::Postgres);
+        let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(reset());
+        let through_the_hold = order::held_back("acme", false, &*boxed);
+        let wrapped: Box<dyn std::error::Error + Send + Sync> =
+            laravel::Error::from(reset()).into();
+        let wrapped_hold = order::held_back("acme", false, &*wrapped);
+        assert_eq!(
+            (
+                plain,
+                of_the_environment(&through_the_hold, Driver::Postgres),
+                of_the_environment(&wrapped_hold, Driver::Postgres),
+            ),
+            (true, true, true),
+            "the same reset is an outage in any other statement; through the hold it is \
+             {through_the_hold:?}"
+        );
+    }
 
     #[test]
     fn a_lock_wait_timeout_is_55p03_1205_or_sqlite_s_busy() {

@@ -339,7 +339,7 @@ impl Deployment {
 /// The isolation of the application's sessions, and of their transactions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
-    /// SQLite's one level.
+    /// SQLite's one level, and PostgreSQL's SERIALIZABLE.
     Serializable,
     ReadCommitted,
     RepeatableRead,
@@ -365,10 +365,16 @@ impl Level {
         match driver {
             Driver::Sqlite => Vec::new(),
             Driver::Postgres => vec![
-                if read_committed {
-                    "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED"
-                } else {
-                    "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+                match self {
+                    Self::ReadCommitted => {
+                        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED"
+                    }
+                    Self::Serializable => {
+                        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+                    }
+                    Self::RepeatableRead | Self::Snapshot => {
+                        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+                    }
                 },
                 "SET lock_timeout = '5s'",
             ],

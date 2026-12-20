@@ -155,11 +155,12 @@ pub(crate) async fn add(tenant: &Tenant, events: &[Uuid]) -> laravel::Result<u64
 /// It runs on the default connection, which holds the tenant's tables. It creates the tenant's
 /// head when the tenant has none. Each transaction that writes ends with the tenancy package's
 /// hold, and commits only when it gives `Yes`. It runs rounds, each in a transaction of its own,
-/// while each round fills `limits.events`, up to the limits. A round skips each row that another transaction
-/// holds: then the call ends, and says so. A round that the database ends in a deadlock, or with
-/// MariaDB's error 1020, changed nothing, and the call ends as busy. So does a deadlock at the
-/// insert of the head. On MySQL and MariaDB, a round waits for the delete of a tenant beside it,
-/// as the crate's docs on the order say.
+/// while each round fills `limits.events`, up to the limits. A round skips each row that another
+/// transaction holds: then the call ends, and says so. A round that the database ends in a
+/// deadlock, or with MariaDB's error 1020, changed nothing, and the call ends as busy. So does a
+/// deadlock at the insert of the head, and a hold that fails with a serialization failure or
+/// with error 1020. On MySQL and MariaDB, a round waits for the delete of a tenant beside it, as
+/// the crate's docs on the order say.
 ///
 /// # Errors
 ///
@@ -182,22 +183,17 @@ pub async fn position(limits: Limits) -> laravel::Result<Positioned> {
     if !has_work(tenant).await? {
         return Ok(positioned);
     }
-    if !exists(tenant).await? {
-        match create(tenant).await {
-            Err(error) if ended_the_round(&error) => {
-                positioned.end = End::Busy;
-                return Ok(positioned);
-            }
-            created => created?,
-        }
+    if !exists(tenant).await? && !create(tenant).await? {
+        positioned.end = End::Busy;
+        return Ok(positioned);
     }
     for _ in 0..limits.rounds {
         let mut hold = Hold::default();
         let done =
             db::transaction(async |_| round_of(tenant, limits.events, &mut hold, false).await)
                 .await;
-        let done = match hold.after(done)? {
-            Err(error) if ended_the_round(&error) => Round::Busy,
+        let done = match hold.after(done) {
+            Err(error) if ended_the_round(&error) || hold.conflict() => Round::Busy,
             done => done?,
         };
         let full = match done {
@@ -238,7 +234,8 @@ pub async fn position(limits: Limits) -> laravel::Result<Positioned> {
 /// [`Error::RoundOutsideTransaction`] outside a transaction, an error of the scope,
 /// [`Error::TenantUnreachable`] when the tenancy package's hold doesn't let the round commit, or
 /// the database's error. A deadlock, and MariaDB's error 1020, end the caller's whole transaction:
-/// they are errors here too.
+/// they are errors here too. So is a hold that fails with a serialization failure or with error
+/// 1020: the call returns the database's own error.
 pub async fn round(limits: Limits) -> laravel::Result<Round> {
     if !db::in_transaction()? {
         return Err(Error::RoundOutsideTransaction.into());
@@ -248,7 +245,7 @@ pub async fn round(limits: Limits) -> laravel::Result<Round> {
     let mut hold = Hold::default();
     let done =
         db::transaction(async |_| round_of(tenant, limits.events, &mut hold, true).await).await;
-    hold.after(done)?
+    hold.after(done)
 }
 
 pub(crate) async fn first_on_slot() -> laravel::Result<()> {
@@ -432,7 +429,7 @@ async fn exists(tenant: &str) -> laravel::Result<bool> {
         .await
 }
 
-async fn create(tenant: &str) -> laravel::Result<()> {
+async fn create(tenant: &str) -> laravel::Result<bool> {
     let mut hold = Hold::default();
     let done = db::transaction(async |_| {
         let head = values! { tenant_id: tenant, position: 0_i64 };
@@ -440,9 +437,10 @@ async fn create(tenant: &str) -> laravel::Result<()> {
         hold.last(tenant, Work::Order, false).await
     })
     .await;
-    match hold.after(done)? {
+    match hold.after(done) {
+        Err(error) if ended_the_round(&error) || hold.conflict() => Ok(false),
         Err(error) if !db::is_unique_violation(&error) => Err(error),
-        _ => Ok(()),
+        _ => Ok(true),
     }
 }
 
@@ -559,6 +557,70 @@ fn rolls_back_the_transaction(number: Option<u16>, code: Option<&str>) -> bool {
 mod tests {
     use super::*;
 
+    #[derive(Debug)]
+    struct InTheErrorOfItsQuery(DatabaseError);
+
+    impl std::fmt::Display for InTheErrorOfItsQuery {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "{} (SQL: the query of the gate)", self.0)
+        }
+    }
+
+    impl std::error::Error for InTheErrorOfItsQuery {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn a_hold_that_fails_in_the_database_returns_the_database_s_error_as_itself() {
+        let password: laravel::Error = laravel::Error::msg("no password");
+        let errors = [
+            DatabaseError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken",
+            )),
+            DatabaseError::Tls("handshake".to_owned()),
+            DatabaseError::PoolTimedOut,
+            DatabaseError::PoolClosed,
+            DatabaseError::Encode("bad".to_owned()),
+            DatabaseError::ColumnDecode {
+                index: "generation".to_owned(),
+                source: "not text".into(),
+            },
+            DatabaseError::ColumnNotFound("generation".to_owned()),
+            DatabaseError::Protocol("out of sync".to_owned()),
+            DatabaseError::Password(password),
+        ];
+        for error in errors {
+            let expected = format!("{error:?}");
+            let in_a_query: Box<dyn std::error::Error + Send + Sync> =
+                laravel::Error::from(InTheErrorOfItsQuery(error)).into();
+            let held = held_back("acme", true, &*in_a_query);
+            let found = held
+                .downcast_ref::<DatabaseError>()
+                .map(|found| format!("{found:?}"));
+            assert_eq!(found.as_deref(), Some(expected.as_str()), "{held:?}");
+            assert!(!older_snapshot(&held));
+        }
+
+        let other: Box<dyn std::error::Error + Send + Sync> = "the package's own error".into();
+        let held = held_back("acme", false, &*other);
+        assert!(held.downcast_ref::<DatabaseError>().is_none());
+        assert_eq!(held.to_string(), "the package's own error");
+    }
+
+    #[test]
+    fn a_serialization_failure_and_the_snapshot_conflict_of_mariadb_are_of_an_older_snapshot() {
+        use ErrorKind::{Deadlock, Other, SerializationFailure};
+        assert!(of_an_older_snapshot(SerializationFailure, None));
+        assert!(of_an_older_snapshot(Other, Some(1020)));
+        assert!(of_an_older_snapshot(SerializationFailure, Some(1213)));
+        assert!(!of_an_older_snapshot(Deadlock, Some(1213)));
+        assert!(!of_an_older_snapshot(Other, Some(1205)));
+        assert!(!of_an_older_snapshot(Other, None));
+    }
+
     #[test]
     fn a_deadlock_and_the_snapshot_conflict_of_mariadb_end_the_round_and_a_lock_wait_ends_no_round()
     {
@@ -590,7 +652,10 @@ mod tests {
 }
 
 #[derive(Default)]
-pub(crate) struct Hold(Option<laravel::Error>);
+pub(crate) struct Hold {
+    failed: Option<laravel::Error>,
+    conflict: bool,
+}
 
 impl Hold {
     pub(crate) async fn last(
@@ -599,64 +664,96 @@ impl Hold {
         work: Work,
         joined: bool,
     ) -> laravel::Result<()> {
-        let reach = match tenant::hold().await {
+        let failed = match tenant::hold().await {
             Ok(Reached::Yes) => return Ok(()),
-            Ok(Reached::Later) => Reach::Later,
-            Ok(Reached::Gone) => Reach::Gone,
+            Ok(Reached::Later) => unreachable(tenant, Reach::Later, work),
+            Ok(Reached::Gone) => unreachable(tenant, Reach::Gone, work),
             Err(error) => {
-                let (in_transaction, failed) = held_back(tenant, work, joined, error);
-                self.0 = Some(failed);
-                return Err(in_transaction);
+                let failed = held_back(tenant, joined, &*error);
+                self.conflict = older_snapshot(&failed);
+                failed
             }
         };
-        let failed: laravel::Error = Error::TenantUnreachable {
-            tenant: tenant.to_owned(),
-            reach,
-            work,
-            rolled_back: false,
-            source: None,
-        }
-        .into();
-        self.0 = Some(failed.clone());
+        self.failed = Some(failed.clone());
         Err(failed)
     }
 
-    pub(crate) fn after<T>(
-        &mut self,
-        done: laravel::Result<T>,
-    ) -> laravel::Result<laravel::Result<T>> {
-        self.0.take().map_or(Ok(done), Err)
+    pub(crate) fn conflict(&self) -> bool {
+        self.conflict
+    }
+
+    pub(crate) fn after<T>(&mut self, done: laravel::Result<T>) -> laravel::Result<T> {
+        self.failed.take().map_or(done, Err)
     }
 }
 
-fn held_back(
-    tenant: &str,
-    work: Work,
-    joined: bool,
-    error: Box<dyn std::error::Error + Send + Sync>,
-) -> (laravel::Error, laravel::Error) {
-    let server = std::iter::successors(
-        Some(&*error as &(dyn std::error::Error + 'static)),
-        |error| error.source(),
-    )
-    .find_map(|error| error.downcast_ref::<DatabaseError>()?.as_server_error())
-    .cloned();
-    let Some(server) = server else {
-        let failed = laravel::Error::msg(error.to_string());
-        return (failed.clone(), failed);
-    };
-    let snapshot_conflict = server.mysql_errno == Some(MARIADB_SNAPSHOT_CONFLICT);
-    let older_snapshot = server.kind == ErrorKind::SerializationFailure || snapshot_conflict;
-    let in_transaction = laravel::Error::from(DatabaseError::Database(server));
-    if !older_snapshot {
-        return (in_transaction.clone(), in_transaction);
-    }
-    let failed = Error::TenantUnreachable {
+fn unreachable(tenant: &str, reach: Reach, work: Work) -> laravel::Error {
+    Error::TenantUnreachable {
         tenant: tenant.to_owned(),
-        reach: Reach::Gone,
+        reach,
         work,
-        rolled_back: joined && snapshot_conflict,
-        source: Some(error),
+    }
+    .into()
+}
+
+fn older_snapshot(error: &laravel::Error) -> bool {
+    error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error)
+        .is_some_and(|server| of_an_older_snapshot(server.kind, server.mysql_errno))
+}
+
+fn of_an_older_snapshot(kind: ErrorKind, number: Option<u16>) -> bool {
+    kind == ErrorKind::SerializationFailure || snapshot_conflict(number)
+}
+
+pub(crate) fn held_back(
+    tenant: &str,
+    joined: bool,
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+) -> laravel::Error {
+    let found = std::iter::successors(Some(error as &(dyn std::error::Error + 'static)), |error| {
+        error.source()
+    })
+    .find_map(of_the_database);
+    let Some(database) = found else {
+        return laravel::Error::msg(error.to_string());
     };
-    (in_transaction, failed.into())
+    let rolled_back = joined
+        && database
+            .as_server_error()
+            .is_some_and(|server| snapshot_conflict(server.mysql_errno));
+    let failed = laravel::Error::from(database);
+    if rolled_back {
+        return failed.context(format!(
+            "the tenancy package's hold in the tenant `{tenant}` failed, and the server has \
+             rolled the application's transaction back"
+        ));
+    }
+    failed
+}
+
+fn of_the_database(error: &(dyn std::error::Error + 'static)) -> Option<DatabaseError> {
+    let io = |error: &std::io::Error| std::io::Error::new(error.kind(), error.to_string());
+    let Some(database) = error.downcast_ref::<DatabaseError>() else {
+        return error
+            .downcast_ref::<std::io::Error>()
+            .map(|error| DatabaseError::Io(io(error)));
+    };
+    Some(match database {
+        DatabaseError::Database(server) => DatabaseError::Database(server.clone()),
+        DatabaseError::Io(error) => DatabaseError::Io(io(error)),
+        DatabaseError::Tls(text) => DatabaseError::Tls(text.clone()),
+        DatabaseError::PoolTimedOut => DatabaseError::PoolTimedOut,
+        DatabaseError::PoolClosed => DatabaseError::PoolClosed,
+        DatabaseError::Encode(text) => DatabaseError::Encode(text.clone()),
+        DatabaseError::ColumnDecode { index, source } => DatabaseError::ColumnDecode {
+            index: index.clone(),
+            source: source.to_string().into(),
+        },
+        DatabaseError::ColumnNotFound(name) => DatabaseError::ColumnNotFound(name.clone()),
+        DatabaseError::Protocol(text) => DatabaseError::Protocol(text.clone()),
+        DatabaseError::Password(error) => DatabaseError::Password(error.clone()),
+        _ => return None,
+    })
 }

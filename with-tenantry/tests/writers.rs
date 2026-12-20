@@ -7,11 +7,13 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use common::*;
-use laravel::db::{self, Driver, col, values};
+use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
+use laravel::foundation::Application;
 use redhaven_sourcery::__private::{LIMITS, position, restart, round, run as project, start_over};
 use redhaven_sourcery::{Error, Reach, Recorded, Work, projector, stream};
 use redhaven_tenantry::{central, run, tenants};
@@ -427,8 +429,17 @@ async fn the_delete_waits_for_a_joined_writer_that_held_and_then_deletes_its_row
     }
 }
 
+/// The kind and the number of the database's error that `error` is.
+fn server_error(error: &laravel::Error) -> Option<(ErrorKind, Option<u16>)> {
+    error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error)
+        .map(|server| (server.kind, server.mysql_errno))
+}
+
 #[laravel::test]
-async fn a_joined_append_whose_snapshot_is_older_than_the_delete_gives_gone_and_leaves_no_row() {
+async fn a_joined_append_whose_snapshot_is_older_than_the_delete_returns_the_server_s_error_or_gone()
+ {
     let driver = Deployment::new("snapshot", Mode::OneDatabase).driver();
     if driver == Driver::Sqlite {
         return;
@@ -459,35 +470,265 @@ async fn a_joined_append_whose_snapshot_is_older_than_the_delete_gives_gone_and_
                 deleted.notify_one();
                 let error = writer.await?.expect_err("the append is held back");
 
-                let found = sourcery(&error);
-                let Error::TenantUnreachable {
-                    reach, rolled_back, ..
-                } = found
-                else {
-                    panic!("{found:?}");
-                };
-                assert_eq!(*reach, Reach::Gone, "{level:?}: {found}");
-                let server = std::error::Error::source(found).map(ToString::to_string);
                 match level {
-                    Level::RepeatableRead if driver == Driver::Postgres => {
-                        let server = server.expect("PostgreSQL's error");
-                        assert!(server.contains("could not serialize access"), "{server}");
-                    }
+                    Level::RepeatableRead if driver == Driver::Postgres => assert_eq!(
+                        server_error(&error),
+                        Some((ErrorKind::SerializationFailure, None)),
+                        "the application's retry of a serialization failure runs it again: \
+                         {error:?}"
+                    ),
                     Level::Snapshot => {
-                        let server = server.expect("MariaDB's error");
+                        assert_eq!(server_error(&error), Some((ErrorKind::Other, Some(1020))));
                         assert!(
-                            server.contains("Record has changed since last read"),
-                            "{server}"
+                            error.to_string().starts_with(
+                                "the tenancy package's hold in the tenant `acme` failed, and the \
+                                 server has rolled the application's transaction back"
+                            ),
+                            "{error}"
                         );
-                        assert!(*rolled_back);
-                        assert!(found.to_string().ends_with(
-                            "nothing was appended; the server has rolled the application's \
-                             transaction back"
-                        ));
                     }
-                    _ => assert!(!*rolled_back, "{level:?}: {found}"),
+                    _ => {
+                        let found = sourcery(&error);
+                        assert!(
+                            matches!(
+                                found,
+                                Error::TenantUnreachable {
+                                    reach: Reach::Gone,
+                                    ..
+                                }
+                            ),
+                            "{level:?}: {found:?}"
+                        );
+                    }
                 }
                 assert_eq!(rows("acme").await?, none(), "{level:?}");
+                Ok(())
+            })
+            .await;
+    }
+}
+
+/// Runs `work` in `app`, on a thread of its own with a runtime of its own, and waits for it. A
+/// test calls it from a statement of a writer, which runs no other task while it waits.
+fn on_another_thread(
+    app: &Application,
+    work: impl AsyncFnOnce() -> laravel::Result<()> + Send + 'static,
+) -> laravel::Result<()> {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(app.scope(work))
+    })
+    .join()
+    .expect("the thread ends")
+}
+
+#[laravel::test]
+async fn an_append_whose_snapshot_is_older_than_the_delete_runs_again_and_gives_gone() {
+    let driver = Deployment::new("owned_snapshot", Mode::OneDatabase).driver();
+    if driver == Driver::Sqlite {
+        return;
+    }
+    for &level in Level::each(driver) {
+        let name = format!("owned_snapshot_{}", level.suffix());
+        let deployment = Deployment::new(&name, Mode::OneDatabase);
+        let other = deployment.app_at(level);
+        deployment
+            .run(deployment.app_at(level), async || {
+                central(create_projected).await?;
+                create("acme").await?;
+                append("acme", 1).await?;
+                let commands = Arc::new(AtomicUsize::new(0));
+                let command = {
+                    let commands = Arc::clone(&commands);
+                    move |order: &Order| {
+                        if commands.fetch_add(1, Ordering::Relaxed) == 0 {
+                            on_another_thread(&other, async || {
+                                tenants::delete(tenant_id("acme")).await
+                            })?;
+                        }
+                        placed(2)(order)
+                    }
+                };
+                let error = run(tenant_id("acme"), || async {
+                    stream::<Order>("7").execute(&command).await.map(drop)
+                })
+                .await
+                .expect_err("the append is held back");
+
+                let found = sourcery(&error);
+                assert!(
+                    matches!(
+                        found,
+                        Error::TenantUnreachable {
+                            reach: Reach::Gone,
+                            ..
+                        }
+                    ),
+                    "{level:?}: {found:?}"
+                );
+                let again = matches!(level, Level::Snapshot)
+                    || (level == Level::RepeatableRead && driver == Driver::Postgres);
+                assert_eq!(
+                    commands.load(Ordering::Relaxed),
+                    if again { 2 } else { 1 },
+                    "{level:?}: a hold at an older snapshot than the delete gives no answer, and \
+                     the append runs again"
+                );
+                assert_eq!(rows("acme").await?, none(), "{level:?}");
+                Ok(())
+            })
+            .await;
+    }
+}
+
+/// A transaction of central at SERIALIZABLE, on a thread of its own in an application of its own.
+/// It runs each statement that `run` sends it, and commits at `commit`.
+struct Beside {
+    statements: mpsc::Sender<&'static str>,
+    ran: mpsc::Receiver<laravel::Result<()>>,
+}
+
+impl Beside {
+    fn start(app: Application) -> Self {
+        let (statements, to_run) = mpsc::channel::<&'static str>();
+        let (done, ran) = mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(app.scope(async move || {
+                let ended = db::transaction(async |_| {
+                    while let Ok(sql) = to_run.recv() {
+                        if sql.is_empty() {
+                            break;
+                        }
+                        let statement = db::default_connection()?
+                            .query(db::AssertSqlSafe(sql.to_owned()))
+                            .statement()
+                            .await
+                            .map(drop);
+                        let failed = statement.as_ref().err().map(ToString::to_string);
+                        done.send(statement).unwrap();
+                        if let Some(failed) = failed {
+                            return Err(laravel::Error::msg(failed));
+                        }
+                    }
+                    Ok(())
+                })
+                .await;
+                let _ = done.send(ended);
+            }));
+        });
+        Self { statements, ran }
+    }
+
+    /// Runs `sql`, and waits for it.
+    fn run(&self, sql: &'static str) -> laravel::Result<()> {
+        self.statements.send(sql).unwrap();
+        self.ran.recv().unwrap()
+    }
+
+    /// Commits, and waits for the commit.
+    fn commit(&self) -> laravel::Result<()> {
+        self.run("")
+    }
+}
+
+/// Runs the write skew of `Beside` against an append of `acme`, at SERIALIZABLE: `beside` reads
+/// the rows of acme in `sourcery_unpositioned`, which the append inserts, and updates its row of
+/// `sourcery_events`, which the append read, and commits before the append's hold. So PostgreSQL
+/// ends the append's transaction at its hold, though no delete touched the tenant's gate. Returns
+/// how many holds ran and how many of them ran without an error.
+fn write_skew(beside: Beside) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let (holds, held) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    beside
+        .run("SELECT COUNT(*) FROM sourcery_unpositioned WHERE tenant_id = 'acme'")
+        .unwrap();
+    let beside = Mutex::new(Some(beside));
+    let manager = db::manager();
+    manager.before_executing({
+        let holds = Arc::clone(&holds);
+        move |query| {
+            let insert = query.sql.to_ascii_uppercase().starts_with("INSERT");
+            if insert
+                && query.sql.contains("sourcery_events")
+                && let Some(beside) = &*beside.lock().unwrap()
+            {
+                beside.run(
+                    "UPDATE sourcery_events SET payload = payload \
+                     WHERE tenant_id = 'acme' AND stream_id = '7'",
+                )?;
+            }
+            if query.sql.contains("pg_try_advisory_xact_lock_shared") {
+                holds.fetch_add(1, Ordering::Relaxed);
+                if let Some(beside) = beside.lock().unwrap().take() {
+                    beside.commit()?;
+                }
+            }
+            Ok(())
+        }
+    });
+    manager.listen({
+        let held = Arc::clone(&held);
+        move |query| {
+            if query.sql.contains("pg_try_advisory_xact_lock_shared") {
+                held.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+    (holds, held)
+}
+
+#[laravel::test]
+async fn a_hold_that_a_write_skew_ends_at_serializable_runs_the_append_again_or_returns_40001() {
+    let deployment = Deployment::new("write_skew", Mode::OneDatabase);
+    if deployment.driver() != Driver::Postgres {
+        // PostgreSQL alone ends a transaction for a write skew of other rows, at SERIALIZABLE.
+        return;
+    }
+    for joined in [false, true] {
+        let name = format!("write_skew_{joined}");
+        let deployment = Deployment::new(&name, Mode::OneDatabase);
+        let beside = deployment.app_at(Level::Serializable);
+        deployment
+            .run(deployment.app_at(Level::Serializable), async || {
+                central(create_projected).await?;
+                create("acme").await?;
+                append("acme", 1).await?;
+                let (holds, held) = write_skew(Beside::start(beside));
+
+                let appended = run(tenant_id("acme"), || async {
+                    if joined {
+                        db::transaction(async |_| {
+                            stream::<Order>("7").execute(placed(2)).await.map(drop)
+                        })
+                        .await
+                    } else {
+                        stream::<Order>("7").execute(placed(2)).await.map(drop)
+                    }
+                })
+                .await;
+
+                let held = (holds.load(Ordering::Relaxed), held.load(Ordering::Relaxed));
+                if joined {
+                    let error = appended.expect_err("the server ended the transaction");
+                    assert_eq!(
+                        server_error(&error),
+                        Some((ErrorKind::SerializationFailure, None)),
+                        "the application's own retry of a serialization failure reads the \
+                         database's error: {error:?}"
+                    );
+                    assert_eq!(held, (1, 0), "the hold failed");
+                    assert_eq!(rows("acme").await?[1], ("sourcery_events", 1));
+                } else {
+                    appended.expect("the append runs again, and the next hold gives `Yes`");
+                    assert_eq!(held, (2, 1), "the first hold failed, and the second held");
+                    assert_eq!(rows("acme").await?[1], ("sourcery_events", 2));
+                }
                 Ok(())
             })
             .await;

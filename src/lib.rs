@@ -165,7 +165,10 @@
 //!   hold, through `redhaven-tenant`. It commits only when the hold gives `Yes`. During the delete
 //!   or the create of the tenant, the hold gives `Later`, and once the tenant is gone, `Gone`. Then
 //!   the transaction rolls back, and the call returns [`Error::TenantUnreachable`]. So the delete
-//!   removes each row that such a transaction committed, and none commits after.
+//!   removes each row that such a transaction committed, and none commits after. A hold that fails
+//!   with a serialization failure or MariaDB's error 1020 gives no answer: Sourcery runs its own
+//!   transaction again, and inside a transaction of the caller, the call returns the database's
+//!   own error.
 //!
 //! # Projectors
 //!

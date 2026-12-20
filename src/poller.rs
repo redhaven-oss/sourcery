@@ -1242,8 +1242,6 @@ mod tests {
             tenant: "acme".into(),
             reach,
             work,
-            rolled_back: false,
-            source: None,
         }
         .into()
     }

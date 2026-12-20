@@ -295,7 +295,11 @@ impl<A: Aggregate> Stream<A> {
     /// lets the append commit while the tenant is there and no delete or create holds it. Then a
     /// delete of the tenant removes what commits. Else `execute` rolls back, or rolls back its
     /// savepoint inside a transaction of the caller, and returns [`Error::TenantUnreachable`] at
-    /// once. In central work, and without a tenancy package, the hold sends no SQL.
+    /// once. In central work, and without a tenancy package, the hold sends no SQL. A hold that
+    /// fails with a serialization failure or MariaDB's error 1020 runs the append again, as such a
+    /// failure of any of its statements does. Inside a transaction of the caller, `execute`
+    /// returns that error, as the database's own error. On MariaDB, its message says that the
+    /// server has rolled the caller's transaction back.
     ///
     /// # Errors
     ///
@@ -336,10 +340,11 @@ impl<A: Aggregate> Stream<A> {
                 Ok(Executed {})
             })
             .await;
-            match hold.after(done)? {
+            match hold.after(done) {
                 Err(error) if added.load(Ordering::Relaxed) && db::is_unique_violation(&error) => {
                     return Err(error);
                 }
+                Err(error) if !owned && hold.conflict() => return Err(error),
                 Err(error) if owned && attempt < ATTEMPTS && another_writer_won(&error) => {
                     if still_open(&error) {
                         laravel::task::sleep(pause(attempt, random())).await;

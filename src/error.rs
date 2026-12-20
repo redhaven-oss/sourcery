@@ -452,15 +452,15 @@ pub enum Error {
     /// commits only when the hold gives `Yes`.
     ///
     /// `reach` is [`Reach::Later`] while a delete or a create holds the tenant, and
-    /// [`Reach::Gone`] when the tenant is gone, or its ID names another tenant. A delete ends with the tenant gone, so `execute` doesn't run the
-    /// work again.
+    /// [`Reach::Gone`] when the tenant is gone, or its ID names another tenant. A delete ends with
+    /// the tenant gone, so `execute` doesn't run the work again.
     ///
-    /// On PostgreSQL at REPEATABLE READ, and on MariaDB with `innodb_snapshot_isolation`, the hold
-    /// of a transaction whose snapshot is older than the delete fails with the server's error 40001
-    /// or 1020. Sourcery takes it as `Gone`, with the server's error as the source. On MariaDB the
-    /// server has rolled the whole transaction back, so inside a transaction of the caller,
-    /// `rolled_back` is true.
-    #[error("{}", unreachable(tenant, *reach, *work, *rolled_back))]
+    /// A hold that fails with a serialization failure, 40001, or MariaDB's error 1020 gives no
+    /// answer. The server ended the transaction, as it can for other work than a delete, such as a
+    /// write skew at SERIALIZABLE. So Sourcery runs its own transaction again, and the next hold
+    /// gives the answer. Inside a transaction of the caller, the call returns the database's own
+    /// error.
+    #[error("{}", unreachable(tenant, *reach, *work))]
     #[status(409)]
     TenantUnreachable {
         /// The tenant's ID.
@@ -469,11 +469,6 @@ pub enum Error {
         reach: Reach,
         /// The work that wrote nothing.
         work: Work,
-        /// Whether the server rolled back the caller's transaction too.
-        rolled_back: bool,
-        /// The server's error, when the hold failed with 40001 or 1020.
-        #[source]
-        source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
     /// The visits of a tenant failed 5 times in a row, outside the projectors' own failures.
     /// Sourcery reports it through `laravel::report` at the 5th failure, then at every 12th.
@@ -509,7 +504,7 @@ pub enum Error {
     },
 }
 
-fn unreachable(tenant: &str, reach: Reach, work: Work, rolled_back: bool) -> String {
+fn unreachable(tenant: &str, reach: Reach, work: Work) -> String {
     let held = if reach == Reach::Gone {
         "was deleted, or its ID now names another tenant"
     } else {
@@ -519,12 +514,7 @@ fn unreachable(tenant: &str, reach: Reach, work: Work, rolled_back: bool) -> Str
         Work::Stream(_) => "nothing was appended".to_owned(),
         work => format!("{work} changed nothing"),
     };
-    let rolled_back = if rolled_back {
-        "; the server has rolled the application's transaction back"
-    } else {
-        ""
-    };
-    format!("the tenant `{tenant}` {held}; {nothing}{rolled_back}")
+    format!("the tenant `{tenant}` {held}; {nothing}")
 }
 
 fn other_connection(tenant: &str, found: &str, expected: &str, own_database: bool) -> String {
@@ -556,30 +546,27 @@ mod tests {
 
     #[test]
     fn tenant_unreachable_says_what_held_the_tenant_and_what_changed_nothing() {
-        let text = |reach, work, rolled_back| {
+        let text = |reach, work| {
             Error::TenantUnreachable {
                 tenant: "acme".to_owned(),
                 reach,
                 work,
-                rolled_back,
-                source: None,
             }
             .to_string()
         };
         assert_eq!(
-            text(Reach::Later, Work::Stream("order"), false),
+            text(Reach::Later, Work::Stream("order")),
             "the tenant `acme` is being deleted or created; nothing was appended"
         );
         assert_eq!(
-            text(Reach::Gone, Work::Order, false),
+            text(Reach::Gone, Work::Order),
             "the tenant `acme` was deleted, or its ID now names another tenant; the step of the \
              order changed nothing"
         );
         assert_eq!(
-            text(Reach::Gone, Work::Projector("sales"), true),
+            text(Reach::Gone, Work::Projector("sales")),
             "the tenant `acme` was deleted, or its ID now names another tenant; the run of the \
-             projector `sales` changed nothing; the server has rolled the application's \
-             transaction back"
+             projector `sales` changed nothing"
         );
     }
 
