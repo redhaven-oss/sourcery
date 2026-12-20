@@ -281,8 +281,8 @@
 //! in the background. In a test, [`testing::project`] runs them.
 //!
 //! `sourcery_checkpoints` holds the checkpoint of each projector in each tenant: the last position
-//! that it passed, from 0. A run of a projector for a tenant creates the checkpoint when there is
-//! none, then runs rounds. Each round is a transaction of its own. Its first statement locks the
+//! that it passed, from 0. A run of a projector for a tenant runs rounds. When its first round finds
+//! no checkpoint, the run creates it, and runs the round again. Each round is a transaction of its own. Its first statement locks the
 //! checkpoint. It skips the lock that another transaction holds: then the run ends at once. Then
 //! the round reads the next events of the order, runs the handler on each, moves the checkpoint
 //! to the last, and commits. A round locks no row of the order. So on PostgreSQL, MySQL, and

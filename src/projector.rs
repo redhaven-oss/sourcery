@@ -324,15 +324,17 @@ pub(crate) async fn run_in(projector: &str, limits: Limits, waits: Waits) -> lar
         wait: 0,
         failure: None,
     };
-    if !exists(tenant, projector.name).await? {
-        let created = create(tenant, projector.name).await.map(|()| true);
-        if !unless_busy(created, false)? {
+    for n in 0..limits.rounds() {
+        let round = if n == 0 {
+            first_round(projector, tenant, limits.events(), waits).await?
+        } else {
+            Some(round(projector, tenant, limits.events(), waits).await?)
+        };
+        let Some(round) = round else {
             part.ran.end = Ended::Busy;
             return Ok(part);
-        }
-    }
-    for _ in 0..limits.rounds() {
-        match round(projector, tenant, limits.events(), waits).await? {
+        };
+        match round {
             Round::Moved { events, full } => {
                 part.ran.events += events;
                 if !full {
@@ -431,6 +433,32 @@ async fn clear(projector: &str, from_0: bool) -> laravel::Result<()> {
             .await?;
     }
     Ok(())
+}
+
+async fn first_round(
+    projector: &'static Projector,
+    tenant: &str,
+    events: u64,
+    waits: Waits,
+) -> laravel::Result<Option<Round>> {
+    let first = round(projector, tenant, events, waits).await?;
+    let none = matches!(
+        first,
+        Round::Ended {
+            events: 0,
+            end: Ended::Held,
+            wait: 0,
+            failure: None,
+        }
+    );
+    if !none || exists(tenant, projector.name).await? {
+        return Ok(Some(first));
+    }
+    let created = create(tenant, projector.name).await.map(|()| true);
+    if !unless_busy(created, false)? {
+        return Ok(None);
+    }
+    Ok(Some(round(projector, tenant, events, waits).await?))
 }
 
 async fn round(

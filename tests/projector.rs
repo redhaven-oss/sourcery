@@ -1245,7 +1245,11 @@ async fn the_first_statement_of_each_transaction_of_a_run_is_the_lock_of_its_che
         let transactions: Vec<usize> = (0..normalized.len())
             .filter(|at| normalized[*at].starts_with("a transaction of"))
             .collect();
-        assert_eq!(transactions.len(), 3, "the round, its cut, the failure: {sent:#?}");
+        assert_eq!(
+            transactions.len(),
+            4,
+            "the round that finds no checkpoint, the round, its cut, the failure: {sent:#?}"
+        );
         for at in transactions {
             assert_eq!(normalized[at + 1], lock, "{sent:#?}");
         }
@@ -1254,6 +1258,23 @@ async fn the_first_statement_of_each_transaction_of_a_run_is_the_lock_of_its_che
             sql.contains("for update") && !sql.contains("from sourcery_checkpoints")
         });
         assert_eq!(order_locks.count(), 0, "{sent:#?}");
+
+        attempts.lock().unwrap().clear();
+        run("sales", "statements", LIMITS).await?;
+        let again = attempts.lock().unwrap().clone();
+        assert!(
+            !again.iter().any(|sql| sql.contains("exists")),
+            "a run whose checkpoint exists reads no `exists` before its round: {again:#?}"
+        );
+        assert_eq!(
+            again
+                .iter()
+                .map(|sql| sql.to_ascii_lowercase().replace(['`', '"'], ""))
+                .nth(1)
+                .as_deref(),
+            Some(lock),
+            "{again:#?}"
+        );
         Ok(())
     })
     .await;
@@ -1304,11 +1325,12 @@ async fn a_run_that_fails_at_any_statement_of_sourcery_changes_nothing_it_did_no
         let sent = statements.lock().unwrap().split_off(0);
         let count = sent.iter().filter(|sql| sql.contains("sourcery_")).count();
         assert_eq!(
-            count, 9,
-            "the check and the insert of the checkpoint, 2 rounds, the failure"
+            count, 10,
+            "the round that finds no checkpoint, the check and the insert of the checkpoint, 2 \
+             rounds, the failure"
         );
         let begins = std::mem::take(&mut *begun.lock().unwrap());
-        assert_eq!(begins, 3, "2 rounds and the failure");
+        assert_eq!(begins, 4, "3 rounds and the failure");
 
         let next = Arc::new(Mutex::new(None));
         fail_after(&next);
@@ -1675,9 +1697,9 @@ async fn a_failure_whose_checkpoint_another_run_moved_since_is_never_recorded() 
         .run(app(deployment), async || {
             create_read_tables().await?;
             let cases = [
-                ("moved_before_the_record", 1, 2, 0),
-                ("moved_before_the_cut", 3, 2, 0),
-                ("moved_after_the_cut", 3, 3, 2),
+                ("moved_before_the_record", 1, 3, 0),
+                ("moved_before_the_cut", 3, 3, 0),
+                ("moved_after_the_cut", 3, 4, 2),
             ];
             for (tenant, at, between, cut) in cases {
                 append::<Order>(tenant, "1", 4, false).await?;
