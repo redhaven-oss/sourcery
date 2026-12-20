@@ -756,7 +756,7 @@ async fn a_signal_that_waits_is_not_due_until_its_time_and_one_past_5_minutes_is
 }
 
 #[laravel::test]
-async fn sourcery_work_takes_a_free_lease_at_once_visits_and_releases_it_at_shutdown() {
+async fn sourcery_work_takes_a_free_lease_at_once_visits_and_leaves_the_release_to_the_shutdown() {
     let deployment = Deployment::new("poller_work");
     let app = deployment.configure().create();
     let worker = deployment.configure().create();
@@ -788,12 +788,13 @@ async fn sourcery_work_takes_a_free_lease_at_once_visits_and_releases_it_at_shut
                 Some(((true, true), 3, vec![])),
                 "sourcery:work held the lease at once, and its slot visited the tenant"
             );
-            assert!(!work.holds());
-            assert_eq!(
-                lease().await?,
-                (String::new(), 2),
-                "the shutdown released the lease"
+            assert!(
+                work.holds(),
+                "the lease tick of the shutdown releases the lease, once the visits in progress end"
             );
+            work.release().await?;
+            assert!(!work.holds());
+            assert_eq!(lease().await?, (String::new(), 2));
             standby.lease_at(start + SECOND * 4, SECOND * 3).await?;
             standby.lease_at(start + SECOND * 7, SECOND * 3).await?;
             assert!(
@@ -1057,7 +1058,7 @@ async fn the_testing_environment_never_checks_the_lease() -> laravel::Result<()>
 }
 
 #[laravel::test]
-async fn the_command_sourcery_work_takes_the_lease_and_releases_it_at_its_interrupt() {
+async fn the_command_sourcery_work_takes_the_lease_and_ends_at_its_interrupt() {
     use laravel::console::Signal;
     use laravel::testing::MakesConsoleRequests;
 
@@ -1069,10 +1070,12 @@ async fn the_command_sourcery_work_takes_the_lease_and_releases_it_at_its_interr
                 .sends_signal(Signal::Interrupt)
                 .await
                 .assert_successful();
+            let (holder, beat) = lease().await?;
             assert_eq!(
-                lease().await?,
-                (String::new(), 2),
-                "the command took the free lease at once, and released it at its interrupt"
+                (holder == poller(&app).await.me(), beat),
+                (true, 1),
+                "the command took the free lease at once; a test runs no shutdown, whose lease \
+                 tick releases it (tests/shutdown.rs)"
             );
             Ok(())
         })

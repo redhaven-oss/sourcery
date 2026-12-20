@@ -65,8 +65,8 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// Each append adds a signal to `sourcery_signals`, in its own transaction: a row that says that
 /// the tenant has work. One process at a time polls the signals: the holder of the lease, the one
 /// row of `sourcery_poller`. The holder renews the lease each second. A lease that no holder
-/// renewed for 20 seconds goes to another process. A process that stops releases its lease, and
-/// the next takes it within a few seconds. The server waits 6 seconds for a free lease, a queue
+/// renewed for 20 seconds goes to another process. A process that stops waits for its visits in
+/// progress, then releases its lease, and the next takes it within a few seconds. The server waits 6 seconds for a free lease, a queue
 /// worker 3, and `sourcery:work` none, so the first that is up takes it. Other commands never
 /// poll. An append checks the lease in the background, once a minute at most, and reports
 /// [`Error::NoPoller`] when no process renewed it for 60 seconds.
@@ -347,8 +347,9 @@ impl Poller {
     }
 
     /// The body of `sourcery:work`: it takes a free lease at once, as a process that waits for none,
-    /// and releases it when `shutdown` is done. The ticks renew the lease and run the visits in
-    /// between.
+    /// and returns when `shutdown` is done. The ticks renew the lease and run the visits in
+    /// between. The process then waits for the visits in progress, and the lease tick of its
+    /// shutdown releases the lease.
     ///
     /// # Errors
     ///
@@ -356,7 +357,7 @@ impl Poller {
     pub async fn work(&self, shutdown: impl Future<Output = ()>) -> laravel::Result<()> {
         self.lease_at(Instant::now(), Duration::ZERO).await?;
         shutdown.await;
-        self.release().await
+        Ok(())
     }
 
     /// Releases the lease, if this poller holds it.

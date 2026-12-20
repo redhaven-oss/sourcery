@@ -95,6 +95,12 @@ syn = { version = "2", features = ["full", "visit"] }
 # Tokio's barrier, notifications, and `select!`. The framework already runs on Tokio.
 tokio = { version = "1", features = ["macros", "sync"] }
 
+# `tests/shutdown.rs` runs `sourcery:work` in a child process of its own binary, from its own
+# `main`.
+[[test]]
+name = "shutdown"
+harness = false
+
 # Each target: the library and the tests. The rules for the library alone are at the top of
 # `src/lib.rs`. `clippy.toml` holds what a test may do, and the banned functions and types.
 [lints]
