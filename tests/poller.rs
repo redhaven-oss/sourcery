@@ -1677,3 +1677,72 @@ async fn a_round_that_sat_10_seconds_counts_on_its_checkpoint_and_the_tenant_is_
         })
         .await;
 }
+
+#[laravel::test]
+async fn on_postgresql_a_poll_reads_the_scheduled_signals_up_to_the_clock_as_an_index_range() {
+    let deployment = Deployment::new("poller_plan");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            if driver() != Driver::Postgres {
+                return Ok(());
+            }
+            let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+            db::listen({
+                let sent = Arc::clone(&sent);
+                move |query| {
+                    if query
+                        .sql
+                        .starts_with(r#"select "id", "tenant_id", "not_before" from"#)
+                    {
+                        sent.lock().unwrap().push(query.sql.clone());
+                    }
+                }
+            });
+            take(&app).await;
+            slot(&app, 0).await;
+            slot(&app, 0).await;
+            let sent = sent.lock().unwrap().clone();
+            assert!(
+                sent.iter().any(|sql| !sql.contains(" or ")),
+                "the second poll reads from its mark: {sent:?}"
+            );
+            let plans = db::transaction(async |_| {
+                db::default_connection()?
+                    .query("SET LOCAL enable_seqscan = off")
+                    .statement()
+                    .await?;
+                let mut plans = Vec::new();
+                for sql in &sent {
+                    let sql = (1..=9)
+                        .rev()
+                        .fold(sql.clone(), |sql, n| sql.replace(&format!("${n}"), "0"));
+                    let plan: Vec<(String,)> = db::default_connection()?
+                        .query(laravel::db::AssertSqlSafe(format!(
+                            "EXPLAIN (COSTS OFF) {sql}"
+                        )))
+                        .select_as()
+                        .await?;
+                    plans.push(plan.into_iter().map(|(line,)| line).collect::<Vec<_>>());
+                }
+                Ok::<_, laravel::Error>(plans)
+            })
+            .await?;
+            for plan in plans {
+                assert!(
+                    plan.iter()
+                        .any(|line| line.contains("Index Cond") && line.contains("InitPlan")),
+                    "the clock bounds the range of the index: {plan:#?}"
+                );
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|line| line.contains("Filter") && line.contains("not_before")),
+                    "a volatile clock is a filter on every scheduled row; read it in a scalar \
+                     subquery, which runs once: {plan:#?}"
+                );
+            }
+            Ok(())
+        })
+        .await;
+}

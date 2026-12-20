@@ -75,11 +75,10 @@ pub(crate) async fn due_later(
 ) -> laravel::Result<Vec<Due>> {
     let driver = db::default_connection()?.driver();
     let due = if reset {
-        col("not_before").gt(0_i64)
-            & (col("not_before").le(clock(driver))
-                | col("not_before").gt(clock_plus(driver, CLAMP_MILLISECONDS)))
+        (col("not_before").gt(0_i64) & col("not_before").le(bound(driver, 0)))
+            | col("not_before").gt(bound(driver, CLAMP_MILLISECONDS))
     } else {
-        col("not_before").gt(after) & col("not_before").le(clock(driver))
+        col("not_before").gt(after) & col("not_before").le(bound(driver, 0))
     };
     let rows: Vec<(i64, String, i64)> = db::table(SIGNALS)
         .select(["id", "tenant_id", "not_before"])
@@ -101,6 +100,15 @@ pub(crate) async fn due_later(
             not_before,
         })
         .collect())
+}
+
+fn bound(driver: Driver, milliseconds: i64) -> Raw {
+    match driver {
+        Driver::Postgres => db::raw!(
+            "(SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) + {milliseconds})"
+        ),
+        Driver::MySql | Driver::MariaDb | Driver::Sqlite => clock_plus(driver, milliseconds),
+    }
 }
 
 fn clock_plus(driver: Driver, milliseconds: i64) -> Raw {
