@@ -29,6 +29,9 @@ enum Placed {
 /// visit's context. The handlers write nothing else.
 static RAN: Mutex<Vec<(&str, String, i64, u64)>> = Mutex::new(Vec::new());
 
+/// How long `slow` takes for each event of the tenant `in_flight`.
+const IN_FLIGHT: Duration = Duration::from_secs(3);
+
 /// How long `slow` takes for each event of the tenant `budget`.
 static SLOW: Mutex<Duration> = Mutex::new(Duration::ZERO);
 
@@ -63,6 +66,9 @@ async fn slow(_: Placed, recorded: &Recorded) -> laravel::Result<()> {
     if recorded.tenant == "budget" {
         let pause = *SLOW.lock().unwrap();
         laravel::task::sleep(pause).await;
+    }
+    if recorded.tenant == "in_flight" {
+        laravel::task::sleep(IN_FLIGHT).await;
     }
     ran("b_slow", recorded).await
 }
@@ -1285,6 +1291,61 @@ async fn a_claim_that_fails_returns_the_database_s_error_and_claims_nothing() {
                 "{error}"
             );
             assert_eq!(signals("claim_error").await?, [(0, 0)]);
+            Ok(())
+        })
+        .await;
+}
+
+/// Adds `rows` signals of `tenant`, each not before `not_before`.
+async fn add_signals(tenant: &str, rows: usize, not_before: i64) -> laravel::Result<()> {
+    let rows: Vec<_> = (0..rows)
+        .map(|_| values! { tenant_id: tenant, not_before: not_before })
+        .collect();
+    db::table("sourcery_signals").insert(rows).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_poll_skips_the_signals_of_a_tenant_in_flight_so_a_page_of_them_blocks_no_other() {
+    let deployment = Deployment::new("poller_in_flight");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            if driver() == Driver::Sqlite {
+                return Ok(());
+            }
+            redhaven_tenant::enter(scope("in_flight"), async {
+                stream::<Order>("7").execute(|order| order.place(1)).await
+            })
+            .await?;
+            take(&app).await;
+            let visit = laravel::task::spawn({
+                let app = app.clone();
+                async move { app.tick("sourcery:slot:0").await }
+            });
+            while !ran_for("in_flight")
+                .iter()
+                .any(|(projector, _, _)| *projector == "a_first")
+            {
+                laravel::task::sleep(Duration::from_millis(10)).await;
+            }
+            add_signals("in_flight", 500, 0).await?;
+            add_signals("in_flight", 500, 1).await?;
+            add_signals("free_now", 1, 0).await?;
+            add_signals("free_later", 1, 2).await?;
+
+            slot(&app, 1).await;
+            slot(&app, 1).await;
+            assert_eq!(
+                (signals("free_now").await?, signals("free_later").await?),
+                (vec![], vec![]),
+                "slot 1 visited both, past the 1000 signals of the tenant in flight"
+            );
+            assert!(
+                !visit.is_finished(),
+                "the visit of `in_flight` was in flight all along"
+            );
+            visit.await??;
             Ok(())
         })
         .await;
