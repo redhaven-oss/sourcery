@@ -206,6 +206,30 @@ fn private_items_have_no_docs() {
 }
 
 #[test]
+fn each_switch_of_connection_runs_an_async_block() {
+    let mut switches = Switches::default();
+    for (file, text) in library_files() {
+        switches.file = file;
+        switches.visit_file(&syn::parse_file(&text).expect("a file of the library parses"));
+    }
+
+    assert!(
+        switches.found > 0,
+        "src/ has no call of `using_connection`, so this check checks nothing. A visit switches \
+         to its slot with one. Delete this check if that changed."
+    );
+    assert!(
+        switches.broken.is_empty(),
+        "\nCalls of `using_connection` whose work isn't an `async` block:\n{}\nThe framework \
+         resolves the connection of `db::transaction(f)` when the expression is evaluated, before \
+         `using_connection` switches. So `using_connection(slot, db::transaction(f))` runs on the \
+         default connection. An `async` block starts its work after the switch. Write \
+         `using_connection(slot, async move {{ db::transaction(f).await }})`.\n",
+        switches.broken.join("\n"),
+    );
+}
+
+#[test]
 fn a_function_that_cargo_mutants_skips_holds_no_logic() {
     let mut found = Vec::new();
     for (file, text) in library_files() {
@@ -992,6 +1016,29 @@ impl PrivateDocs {
         for field in fields {
             self.docs(&field.attrs, visibility.unwrap_or(&field.vis));
         }
+    }
+}
+
+/// The calls of `using_connection` in the library, and those whose work isn't an `async` block.
+#[derive(Default)]
+struct Switches {
+    file: String,
+    found: usize,
+    broken: Vec<String>,
+}
+
+impl Visit<'_> for Switches {
+    fn visit_expr_call(&mut self, call: &syn::ExprCall) {
+        if let syn::Expr::Path(path) = &*call.func
+            && last(&path.path) == "using_connection"
+        {
+            self.found += 1;
+            if !matches!(call.args.iter().nth(1), Some(syn::Expr::Async(_))) {
+                let line = call.span().start().line;
+                self.broken.push(format!("{}:{line}", self.file));
+            }
+        }
+        visit::visit_expr_call(self, call);
     }
 }
 
