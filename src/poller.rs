@@ -572,15 +572,27 @@ impl Queue {
         self.marks.due.add(now, mark);
         let claimed = self.enqueue(later);
         if !reset {
-            let mark = candidate(
-                later.iter().map(|row| row.not_before).zip(claimed),
-                later_after,
-            );
-            self.marks.later.add(now, mark);
+            self.marks
+                .later
+                .add(now, later_mark(later, &claimed, later_after));
         }
         self.full = due.len() == PAGE || later.len() == PAGE;
         self.stamp = Some(now);
     }
+}
+
+fn later_mark(later: &[Due], claimed: &[bool], bound: i64) -> i64 {
+    let mark = candidate(
+        later
+            .iter()
+            .map(|row| row.not_before)
+            .zip(claimed.iter().copied()),
+        bound,
+    );
+    if later.len() == PAGE && claimed.iter().all(|claimed| *claimed) {
+        return mark.saturating_sub(1).max(bound);
+    }
+    mark
 }
 
 fn candidate(rows: impl Iterator<Item = (i64, bool)>, bound: i64) -> i64 {
@@ -1053,6 +1065,49 @@ mod tests {
         );
         assert_eq!(left(0, 0), 1, "a visit of no projector has the step");
         assert_eq!(left(2, 5), 0);
+    }
+
+    #[test]
+    fn a_full_page_of_later_signals_each_queued_marks_below_its_last_millisecond() {
+        let start = Instant::now();
+        let later = |n: usize| -> Vec<Due> {
+            (0..n)
+                .map(|n| Due {
+                    key: i64::try_from(n).unwrap(),
+                    tenant: format!("t{n}"),
+                    not_before: 70,
+                })
+                .collect()
+        };
+        let mut queue = Queue::default();
+        queue.filled(start, &[], &later(PAGE), (0, 10, false));
+        assert_eq!(
+            queue.marks.later.0.back(),
+            Some(&(start, 69)),
+            "a 501st signal of the millisecond 70 is read by the next poll"
+        );
+        assert_eq!(queue.marks.later.bound(start + TRAIL), 69);
+
+        let mut queue = Queue::default();
+        queue.filled(start, &[], &later(PAGE - 1), (0, 10, false));
+        assert_eq!(queue.marks.later.0.back(), Some(&(start, 70)));
+
+        let mut queue = Queue::default();
+        queue.filled(start, &[], &later(PAGE), (0, 70, false));
+        assert_eq!(
+            queue.marks.later.0.back(),
+            Some(&(start, 70)),
+            "the mark never goes below the bound of its read"
+        );
+
+        let mut queue = Queue::default();
+        queue.in_flight.insert("t3".to_owned());
+        queue.filled(start, &[], &later(PAGE), (0, 10, false));
+        assert_eq!(
+            queue.marks.later.0.back(),
+            Some(&(start, 69)),
+            "a page with a signal left out marks below that signal, once"
+        );
     }
 
     #[test]
