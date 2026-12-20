@@ -446,6 +446,28 @@ async fn a_joined_append_whose_hold_meets_40001_or_1020_returns_the_server_s_err
         .await;
 }
 
+/// Waits until the server has ended each transaction that holds the head or a checkpoint of
+/// `tenant`. After an error that ends the transaction, the framework sends no rollback and closes
+/// the connection. The server rolls back a real 1020 itself, but not the `SIGNAL` of `conflict`:
+/// so that transaction keeps its locks until the server sees the connection close.
+async fn settled(tenant: &str) -> laravel::Result<()> {
+    if driver() == Driver::Sqlite {
+        return Ok(());
+    }
+    db::transaction(async |_| {
+        for table in ["sourcery_heads", "sourcery_checkpoints"] {
+            db::table(table)
+                .select(["tenant_id"])
+                .filter(col("tenant_id").eq(tenant))
+                .lock_for_update()
+                .get::<(String,)>()
+                .await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 #[laravel::test]
 async fn a_step_a_run_and_a_restart_whose_hold_meets_40001_or_1020_end_busy_or_run_again() {
     let deployment = Deployment::new("hold_conflict_rounds");
@@ -457,6 +479,7 @@ async fn a_step_a_run_and_a_restart_whose_hold_meets_40001_or_1020_end_busy_or_r
             gives(id, Gives::SerializationOnce);
             let first = in_tenant(id, position(LIMITS)).await?;
             assert_eq!(first.end, End::Busy, "the create of the head: {first:?}");
+            settled(id).await?;
             assert_eq!(head(id).await?, None);
             let second = in_tenant(id, position(LIMITS)).await?;
             assert_eq!((second.events, second.end), (1, End::Done));
@@ -465,6 +488,7 @@ async fn a_step_a_run_and_a_restart_whose_hold_meets_40001_or_1020_end_busy_or_r
             gives(id, Gives::SerializationOnce);
             let round = in_tenant(id, position(LIMITS)).await?;
             assert_eq!((round.events, round.end), (0, End::Busy), "a round");
+            settled(id).await?;
             assert_eq!(head(id).await?, Some(1));
             in_tenant(id, position(LIMITS)).await?;
             assert_eq!(head(id).await?, Some(2));
@@ -472,6 +496,7 @@ async fn a_step_a_run_and_a_restart_whose_hold_meets_40001_or_1020_end_busy_or_r
             gives(id, Gives::SerializationOnce);
             let created = in_tenant(id, run("totals", LIMITS)).await?;
             assert_eq!(created.end, Ended::Busy, "the create of the checkpoint");
+            settled(id).await?;
             assert_eq!(checkpoint(id).await?, None);
             in_tenant(id, run("totals", LIMITS)).await?;
             assert_eq!(checkpoint(id).await?, Some((2, 0, false)));
@@ -485,6 +510,7 @@ async fn a_step_a_run_and_a_restart_whose_hold_meets_40001_or_1020_end_busy_or_r
                 Ended::Busy,
                 "a round of the projector: {moved:?}"
             );
+            settled(id).await?;
             assert_eq!(checkpoint(id).await?, Some((2, 0, false)));
 
             FAILING.lock().unwrap().push(id.into());
@@ -495,6 +521,7 @@ async fn a_step_a_run_and_a_restart_whose_hold_meets_40001_or_1020_end_busy_or_r
                 Ended::Busy,
                 "the record of a failure: {recorded:?}"
             );
+            settled(id).await?;
             assert_eq!(checkpoint(id).await?, Some((2, 0, false)));
             in_tenant(id, run("totals", LIMITS)).await?;
             assert_eq!(checkpoint(id).await?, Some((2, 1, false)));
