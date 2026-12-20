@@ -432,10 +432,7 @@ async fn clear(projector: &str, from_0: bool) -> laravel::Result<()> {
         let mut hold = Hold::default();
         let done = cleared(projector, tenant, from_0, &mut hold).await;
         match hold.after(done) {
-            Err(error)
-                if (hold.conflict() || ended_the_transaction(&error))
-                    && attempt < CLEAR_ATTEMPTS =>
-            {
+            Err(error) if ended_the_transaction(&error) && attempt < CLEAR_ATTEMPTS => {
                 attempt += 1;
             }
             done => return done,
