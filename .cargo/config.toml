@@ -1,0 +1,5 @@
+# `redhaven-tenant` 1.1.0 is not on crates.io yet. Until it is, each build takes it from the
+# branch `seam-1-1` of Tenantry, at this commit. Remove this file when 1.1.0 is published, and run
+# `cargo update -p redhaven-tenant` here and in `with-old-tenantry/`.
+[patch.crates-io]
+redhaven-tenant = { git = "https://github.com/redhaven-oss/tenantry", rev = "a18ace8cb8ccf8102eed82a32e9448c90ee6c2b7" }

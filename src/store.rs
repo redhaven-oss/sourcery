@@ -10,6 +10,7 @@ use crate::error::Error;
 use crate::event::EventSet;
 use crate::order::{self, still_open};
 use crate::tenant::{COLUMN, EVENTS, Tenant};
+use crate::{lease, queue};
 
 const ATTEMPTS: u32 = 3;
 const LONGEST_ID: usize = 255;
@@ -186,9 +187,10 @@ macro_rules! create_tables {
 /// The ID is the text of `id`'s `Display`, so a string, a `laravel::str::Uuid`, a
 /// `laravel::str::Ulid`, or an integer names a stream. It has 1 to 255 characters.
 ///
-/// The stream holds no connection. Each read and each append runs on the default connection at
-/// the time of the call, so `laravel::db::using_connection` chooses the database. The delete of a
-/// tenant leaves its events on another database, as the [crate docs](crate#tenants) say.
+/// The stream holds no connection. Each read runs on the default connection at the time of the
+/// call, so `laravel::db::using_connection` chooses the database. An append runs only on the
+/// application's default connection: elsewhere it returns [`Error::OtherConnection`], as the
+/// [crate docs](crate#tenants) say.
 ///
 /// The stream holds no tenant either. Each read and each append finds the stream's tenant at the
 /// time of the call, as the [crate docs](crate#tenants) say.
@@ -251,9 +253,9 @@ impl<A: Aggregate> Stream<A> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidName`], [`Error::InvalidId`], an error of the tenant, such as
-    /// [`Error::Outside`], [`Error::UnknownEvent`], [`Error::InvalidPayload`], or the database's
-    /// error.
+    /// [`Error::NoProvider`], [`Error::InvalidName`], [`Error::InvalidId`], an error of the tenant,
+    /// such as [`Error::Outside`] or [`Error::OtherConnection`], [`Error::UnknownEvent`],
+    /// [`Error::InvalidPayload`], or the database's error.
     pub async fn state(&self) -> laravel::Result<A> {
         let tenant = self.check()?;
         Ok(self.load(&tenant).await?.state)
@@ -292,9 +294,10 @@ impl<A: Aggregate> Stream<A> {
     /// # Errors
     ///
     /// The command's own error, in a [`laravel::Error`] that keeps its type and its status. Else
-    /// [`Error::Conflict`], [`Error::InvalidName`], [`Error::InvalidId`], an error of the tenant,
-    /// such as [`Error::Outside`], [`Error::UnknownEvent`], [`Error::InvalidEvent`],
-    /// [`Error::InvalidPayload`], or the database's error.
+    /// [`Error::Conflict`], [`Error::NoProvider`], [`Error::InvalidName`], [`Error::InvalidId`],
+    /// an error of the tenant, such as [`Error::Outside`] or [`Error::OtherConnection`],
+    /// [`Error::UnknownEvent`], [`Error::InvalidEvent`], [`Error::InvalidPayload`], or the
+    /// database's error.
     pub async fn execute<E>(
         &self,
         command: impl Fn(&A) -> Result<Vec<A::Event>, E>,
@@ -303,6 +306,16 @@ impl<A: Aggregate> Stream<A> {
         E: Into<laravel::Error>,
     {
         let tenant = self.check()?;
+        if let Some((found, expected)) = queue::other_connection()? {
+            return Err(Error::OtherConnection {
+                tenant: tenant.as_str().to_owned(),
+                found,
+                expected,
+                own_database: false,
+            }
+            .into());
+        }
+        lease::watch().await;
         let owned = !db::in_transaction()?;
         let mut attempt = 1;
         loop {
@@ -330,6 +343,9 @@ impl<A: Aggregate> Stream<A> {
     }
 
     fn check(&self) -> Result<Tenant, Error> {
+        if !queue::provided() {
+            return Err(Error::NoProvider);
+        }
         let name = A::NAME.chars().count();
         if !(1..=LONGEST_NAME).contains(&name) {
             return Err(Error::InvalidName { name: A::NAME });
@@ -428,6 +444,7 @@ impl<A: Aggregate> Stream<A> {
         added.store(true, Ordering::Relaxed);
         order::add(tenant, &ids).await?;
         added.store(false, Ordering::Relaxed);
+        queue::signal(tenant.as_str()).await?;
 
         Ok(Executed {})
     }

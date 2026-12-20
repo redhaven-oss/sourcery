@@ -160,6 +160,9 @@ fn app(deployment: &Deployment) -> Application {
     connection.max_connections = 48;
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(redhaven_sourcery::SourceryServiceProvider);
+        })
         .with_env("APP_ENV", "production")
         .with_migrations(common::migrations())
         .with_config(move |config, _| {
@@ -274,10 +277,16 @@ fn work(
     tasks
 }
 
-/// Runs the projector to the end of the order of `tenant`, without failures.
+/// Runs the projector to the end of the order of `tenant`, without failures, within 15 seconds:
+/// a run that never reaches an end fails the test instead of hanging it.
 async fn drain(projector: &str, tenant: &str) -> laravel::Result<()> {
+    let started = Instant::now();
     restart(projector, tenant).await?;
     loop {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "`{projector}` reached the end of the order of `{tenant}` within 15 seconds"
+        );
         let ran = run(projector, tenant, LIMITS).await?;
         match ran.end {
             Ended::Done => return Ok(()),

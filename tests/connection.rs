@@ -20,34 +20,43 @@ fn with_other() -> Application {
 }
 
 #[laravel::test(app = with_other)]
-async fn a_stream_reads_and_appends_on_the_default_connection_of_the_call() -> laravel::Result<()> {
+async fn an_append_on_another_connection_is_refused_before_any_sql_and_a_read_works_there()
+-> laravel::Result<()> {
     let order = stream::<Order>("7");
     order.execute(|order| order.place(2500)).await?;
 
-    let other = db::using_connection(
+    let (refused, state, rows) = db::using_connection(
         "other",
         Box::pin(async {
             db::migrate().await?;
-            order.execute(|order| order.place(100)).await?;
-            order.execute(Order::ship).await?;
+            let refused = order.execute(|order| order.place(100)).await;
             let state = order.state().await?;
             let rows = stored("7").await?;
-            Ok::<_, laravel::Error>((state, rows))
+            Ok::<_, laravel::Error>((refused, state, rows))
         }),
     )
     .await?;
 
-    assert_eq!(
-        (other.0.total, other.0.shipped, other.0.events),
-        (100, true, 2)
+    let error = refused.unwrap_err();
+    assert!(
+        matches!(
+            sourcery(&error),
+            redhaven_sourcery::Error::OtherConnection { found, expected, own_database: false, .. }
+                if found == "other" && expected == "app"
+        ),
+        "{error}"
     );
     assert_eq!(
-        other.1,
-        [
-            (1, "order.placed".to_owned()),
-            (2, "order.shipped".to_owned())
-        ],
+        sourcery(&error).to_string(),
+        "the append runs on the connection `other`, and Sourcery runs here only on `app`; run it \
+         outside `using_connection`"
     );
+    assert_eq!(
+        (state.total, state.events),
+        (0, 0),
+        "a read works on any connection"
+    );
+    assert_eq!(rows, [], "the refused append wrote nothing");
     let app = order.state().await?;
     assert_eq!((app.total, app.shipped, app.events), (2500, false, 1));
     assert_eq!(stored("7").await?, [(1, "order.placed".to_owned())]);

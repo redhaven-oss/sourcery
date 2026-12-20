@@ -846,6 +846,63 @@ async fn a_deadlock_a_serialization_failure_and_mariadb_s_1020_end_the_round_as_
     .await;
 }
 
+#[laravel::test]
+async fn a_lock_wait_past_the_timeout_counts_on_the_checkpoint_and_never_stops_the_projector() {
+    deployed("projector_lock_wait", async || {
+        append::<Order>("lock_wait", "1", 3, false).await?;
+        drain("lock_wait").await?;
+        let base = common::unique_violation().await;
+        let timeout = || {
+            let mut server = base
+                .downcast_ref::<DatabaseError>()
+                .and_then(DatabaseError::as_server_error)
+                .expect("a database error")
+                .clone();
+            (server.kind, server.code, server.mysql_errno) = match driver() {
+                Driver::Postgres => (ErrorKind::Other, Some("55P03".to_owned()), None),
+                Driver::MySql | Driver::MariaDb => {
+                    (ErrorKind::Other, Some("HY000".to_owned()), Some(1205))
+                }
+                Driver::Sqlite => (ErrorKind::Busy, Some("5".to_owned()), None),
+            };
+            laravel::Error::from(DatabaseError::Database(server))
+        };
+        let next: Arc<Mutex<Option<laravel::Error>>> = Arc::new(Mutex::new(None));
+        db::manager().before_executing({
+            let next = Arc::clone(&next);
+            move |query| {
+                let sql = query.sql.to_ascii_lowercase().replace(['`', '"'], "");
+                if !sql.starts_with("insert into projected") {
+                    return Ok(());
+                }
+                next.lock().unwrap().take().map_or(Ok(()), Err)
+            }
+        });
+
+        for attempt in 1..=12 {
+            *next.lock().unwrap() = Some(timeout());
+            assert_eq!(
+                run("sales", "lock_wait", LIMITS).await?,
+                ran(0, Ended::Waits)
+            );
+            let checkpoint = checkpoint_of("lock_wait", "sales").await?;
+            assert_eq!(
+                (checkpoint.attempts, checkpoint.stopped),
+                (attempt, false),
+                "attempt {attempt}: a lock wait counts and never stops the projector"
+            );
+            time_passes("lock_wait", "sales").await?;
+        }
+        assert_eq!(
+            run("sales", "lock_wait", LIMITS).await?,
+            ran(3, Ended::Done)
+        );
+        assert_eq!(reported("lock_wait"), [] as [String; 0]);
+        Ok(())
+    })
+    .await;
+}
+
 /// The SQLSTATE, or SQLite's code, and the error number of MySQL and MariaDB, of an error.
 type Failed = (&'static str, Option<u16>);
 
@@ -1188,7 +1245,11 @@ async fn the_first_statement_of_each_transaction_of_a_run_is_the_lock_of_its_che
         let transactions: Vec<usize> = (0..normalized.len())
             .filter(|at| normalized[*at].starts_with("a transaction of"))
             .collect();
-        assert_eq!(transactions.len(), 3, "the round, its cut, the failure: {sent:#?}");
+        assert_eq!(
+            transactions.len(),
+            4,
+            "the round that finds no checkpoint, the round, its cut, the failure: {sent:#?}"
+        );
         for at in transactions {
             assert_eq!(normalized[at + 1], lock, "{sent:#?}");
         }
@@ -1197,17 +1258,39 @@ async fn the_first_statement_of_each_transaction_of_a_run_is_the_lock_of_its_che
             sql.contains("for update") && !sql.contains("from sourcery_checkpoints")
         });
         assert_eq!(order_locks.count(), 0, "{sent:#?}");
+
+        attempts.lock().unwrap().clear();
+        run("sales", "statements", LIMITS).await?;
+        let again = attempts.lock().unwrap().clone();
+        assert!(
+            !again.iter().any(|sql| sql.contains("exists")),
+            "a run whose checkpoint exists reads no `exists` before its round: {again:#?}"
+        );
+        assert_eq!(
+            again
+                .iter()
+                .map(|sql| sql.to_ascii_lowercase().replace(['`', '"'], ""))
+                .nth(1)
+                .as_deref(),
+            Some(lock),
+            "{again:#?}"
+        );
         Ok(())
     })
     .await;
 }
 
-/// Fails the statement of Sourcery after the next `next` of them, once: the statements whose SQL
-/// names a table of Sourcery.
+/// Whether `sql` is a statement of a run: it names a table of Sourcery other than the lease's. An
+/// append checks the lease in the background, so that read can come during a run.
+fn of_a_run(sql: &str) -> bool {
+    sql.contains("sourcery_") && !sql.contains("sourcery_poller")
+}
+
+/// Fails the statement of Sourcery after the next `next` of them, once: the statements of a run.
 fn fail_after(next: &Arc<Mutex<Option<usize>>>) {
     let next = Arc::clone(next);
     db::manager().before_executing(move |query| {
-        if !query.sql.contains("sourcery_") {
+        if !of_a_run(&query.sql) {
             return Ok(());
         }
         let mut next = next.lock().unwrap();
@@ -1245,13 +1328,14 @@ async fn a_run_that_fails_at_any_statement_of_sourcery_changes_nothing_it_did_no
         fail("crash_2", "sales", 3, 1);
         run("sales", "crash_2", LIMITS).await?;
         let sent = statements.lock().unwrap().split_off(0);
-        let count = sent.iter().filter(|sql| sql.contains("sourcery_")).count();
+        let count = sent.iter().filter(|sql| of_a_run(sql)).count();
         assert_eq!(
-            count, 9,
-            "the check and the insert of the checkpoint, 2 rounds, the failure"
+            count, 10,
+            "the round that finds no checkpoint, the check and the insert of the checkpoint, 2 \
+             rounds, the failure"
         );
         let begins = std::mem::take(&mut *begun.lock().unwrap());
-        assert_eq!(begins, 3, "2 rounds and the failure");
+        assert_eq!(begins, 4, "3 rounds and the failure");
 
         let next = Arc::new(Mutex::new(None));
         fail_after(&next);
@@ -1435,7 +1519,7 @@ async fn a_run_or_a_restart_inside_a_transaction_or_of_an_unknown_projector_is_a
         );
         assert!(restart("nobody", "refused").await.is_err());
         let statements = statements.lock().unwrap();
-        let sourcery = statements.iter().filter(|sql| sql.contains("sourcery_"));
+        let sourcery = statements.iter().filter(|sql| of_a_run(sql));
         assert_eq!(sourcery.count(), 0, "{statements:?}");
         Ok(())
     })
@@ -1618,9 +1702,9 @@ async fn a_failure_whose_checkpoint_another_run_moved_since_is_never_recorded() 
         .run(app(deployment), async || {
             create_read_tables().await?;
             let cases = [
-                ("moved_before_the_record", 1, 2, 0),
-                ("moved_before_the_cut", 3, 2, 0),
-                ("moved_after_the_cut", 3, 3, 2),
+                ("moved_before_the_record", 1, 3, 0),
+                ("moved_before_the_cut", 3, 3, 0),
+                ("moved_after_the_cut", 3, 4, 2),
             ];
             for (tenant, at, between, cut) in cases {
                 append::<Order>(tenant, "1", 4, false).await?;

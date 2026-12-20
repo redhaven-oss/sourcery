@@ -11,6 +11,8 @@ const MARIADB_SNAPSHOT_CONFLICT: u16 = 1020;
 const INNODB_DEADLOCK: u16 = 1213;
 const POSTGRES_DEADLOCK: &str = "40P01";
 const MOST_EVENTS: u64 = 500;
+const SLOT_LOCK_WAIT_SECONDS: i64 = 10;
+pub(crate) const SLOT: &str = "sourcery_visit_";
 
 /// How much one call of [`position`] does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +49,14 @@ impl Limits {
 
     pub(crate) const fn time(self) -> Duration {
         self.time
+    }
+
+    pub(crate) const fn lasting(self, time: Duration) -> Self {
+        Self {
+            events: self.events,
+            rounds: u32::MAX,
+            time,
+        }
     }
 }
 
@@ -231,7 +241,55 @@ pub async fn round(limits: Limits) -> laravel::Result<Round> {
     db::transaction(async |_| round_of(tenant, limits.events).await).await
 }
 
+pub(crate) async fn first_on_slot() -> laravel::Result<()> {
+    let connection = db::default_connection()?;
+    if connection.driver() != Driver::Postgres || !connection.name().starts_with(SLOT) {
+        return Ok(());
+    }
+    db::query!(
+        connection,
+        "SELECT pg_backend_pid(), now(), set_config('lock_timeout', '10s', true), set_config('idle_in_transaction_session_timeout', '10s', true)"
+    )
+    .select()
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn first_of_round() -> laravel::Result<()> {
+    let connection = db::default_connection()?;
+    if !matches!(connection.driver(), Driver::MySql | Driver::MariaDb)
+        || !connection.name().starts_with(SLOT)
+    {
+        return first_on_slot().await;
+    }
+    let session: Option<(i64, i64)> = db::query!(
+        connection,
+        "SELECT CAST(CONNECTION_ID() AS SIGNED), CAST(@@SESSION.innodb_lock_wait_timeout AS SIGNED)"
+    )
+    .select_one_as()
+    .await?;
+    let timeout = session.map_or(0, |(_, timeout)| timeout);
+    if timeout != SLOT_LOCK_WAIT_SECONDS {
+        return Err(laravel::Error::msg(shared_session(
+            connection.name(),
+            timeout,
+        )));
+    }
+    Ok(())
+}
+
+fn shared_session(connection: &str, timeout: i64) -> String {
+    format!(
+        "the round on the connection `{connection}` found `innodb_lock_wait_timeout` at {timeout}, \
+         and Sourcery set {SLOT_LOCK_WAIT_SECONDS} when it opened the session: a proxy that shares \
+         server sessions between clients gave the round another client's session; connect \
+         Sourcery to the server, or to a proxy that keeps one server session for each client \
+         session"
+    )
+}
+
 async fn round_of(tenant: &str, events: u64) -> laravel::Result<Round> {
+    first_of_round().await?;
     let head: Option<i64> = db::table(HEADS)
         .select(["position"])
         .filter(col(COLUMN).eq(tenant))

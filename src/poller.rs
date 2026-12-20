@@ -1,0 +1,1305 @@
+use std::collections::{HashSet, VecDeque};
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::pin::pin;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
+use std::time::{Duration, Instant};
+
+use laravel::config::app::Environment;
+use laravel::config::{Config, Env};
+use laravel::console::{Console, clap};
+use laravel::container::{Inject, Registrar};
+use laravel::context::Context;
+use laravel::db::{self, Driver};
+use laravel::foundation::{Host, ServiceProvider};
+use laravel::time::ToSpan;
+
+use crate::error::Error;
+use crate::lease::{self, Lease, Plan, Step, Watch};
+use crate::order::{self, End, LIMITS, Positioned, SLOT};
+use crate::projector::{self, Ended, Part, Waits, of_the_environment, wait};
+use crate::queue::{self, Claimed, Due, Next, PAGE, Settings};
+use crate::tenant::{self, Reached};
+
+laravel::db::migrations!(fn migrations = "migrations");
+
+const VISITS: usize = 4;
+const LEASE: &str = "sourcery:lease";
+const WORK: &str = "sourcery:work";
+const POLL: Duration = Duration::from_millis(200);
+const WAIT_FOR_A_TENANT: Duration = Duration::from_secs(1);
+const QUEUE: usize = 500;
+const BUDGET: Duration = Duration::from_secs(2);
+const FLOOR: Duration = Duration::from_millis(100);
+const SOON_MILLISECONDS: i64 = 1_000;
+const TRAIL: Duration = Duration::from_secs(30);
+const RESET: Duration = Duration::from_secs(60);
+const SLOT_IDLE: Duration = Duration::from_secs(5);
+const FAILING_AT: u32 = 5;
+const FAILING_EVERY: u32 = 12;
+const PREFERENCE_STEP: Duration = Duration::from_secs(3);
+const MYSQL_SESSION: &str = "SET SESSION transaction_isolation = IF(@@SESSION.sql_log_bin AND \
+    @@GLOBAL.log_bin AND @@SESSION.binlog_format = 'STATEMENT', @@SESSION.transaction_isolation, \
+    'READ-COMMITTED'), innodb_lock_wait_timeout = 10, lock_wait_timeout = 10, wait_timeout = 10";
+const MARIADB_ISOLATION: &str = "BEGIN NOT ATOMIC IF NOT (@@SESSION.sql_log_bin AND \
+    @@GLOBAL.log_bin AND @@SESSION.binlog_format = 'STATEMENT') THEN SET SESSION TRANSACTION \
+    ISOLATION LEVEL READ COMMITTED; ELSEIF EXISTS (SELECT 1 FROM information_schema.SYSTEM_VARIABLES \
+    WHERE VARIABLE_NAME = 'INNODB_SNAPSHOT_ISOLATION') THEN EXECUTE IMMEDIATE 'SET SESSION \
+    innodb_snapshot_isolation = OFF'; END IF; END";
+const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wait_timeout = 10, \
+    idle_transaction_timeout = 10";
+
+/// Runs Sourcery in the background, in each process that serves requests, works a queue, or
+/// runs `sourcery:work`.
+///
+/// Add it to the application's providers, as
+/// `.with_providers(|providers| { providers.add(redhaven_sourcery::SourceryServiceProvider); })`.
+/// Without it, [`state`](crate::Stream::state) and [`execute`](crate::Stream::execute) return
+/// [`Error::NoProvider`].
+///
+/// It adds a migration of the application, which creates two tables: `sourcery_signals` and
+/// `sourcery_poller`. Run `laravel migrate` after you add it.
+///
+/// Each append adds a signal to `sourcery_signals`, in its own transaction: a row that says that
+/// the tenant has work. One process at a time polls the signals: the holder of the lease, the one
+/// row of `sourcery_poller`. The holder renews the lease each second. A lease that no holder
+/// renewed for 20 seconds goes to another process. A process that stops waits for its visits in
+/// progress, then releases its lease, and the next takes it within a few seconds. The server waits 6 seconds for a free lease, a queue
+/// worker 3, and `sourcery:work` none, so the first that is up takes it. Other commands never
+/// poll. An append checks the lease in the background, once a minute at most, and reports
+/// [`Error::NoPoller`] when no process renewed it for 60 seconds.
+///
+/// The holder visits each tenant whose signal is due, one visit at a time for each tenant. A visit
+/// runs the step that gives the tenant's new events their positions, then each projector, in the
+/// order of their stored names, for 2 seconds at most. Each part gets its share of the 2 seconds,
+/// and 100 milliseconds at least. A visit that leaves work signals the tenant again.
+///
+/// `SOURCERY_VISITS` sets how many visits run at once, in slots: 4 by default. On SQLite, one runs
+/// at a time, on the application's connection. Elsewhere, each slot has a connection of its own,
+/// `sourcery_visit_<n>_0`, with lock waits of 10 seconds at most. On MySQL and MariaDB it runs at
+/// READ COMMITTED, unless the binary log is in statement format: then it keeps REPEATABLE READ. Each round on MySQL and MariaDB reads its session's lock wait first: a value other than 10
+/// seconds means a proxy that shares server sessions between clients, and fails the visit. A slot
+/// runs its visits on a thread of its own, on the application's runtime. Each visit
+/// runs in a new context of the application, so a `laravel::once` of a handler lasts one visit.
+///
+/// It adds two commands. `sourcery:work` polls until it is stopped. `sourcery:restart <projector>
+/// [tenant]` enters the tenant through the tenancy package, clears the failure and the stop of the
+/// projector's checkpoint there, and signals the tenant, so that the next visit runs the projector.
+/// Without a tenant, it restarts the projector for no tenant.
+pub struct SourceryServiceProvider;
+
+impl ServiceProvider for SourceryServiceProvider {
+    fn config(&self, config: &mut Config, env: &Env) {
+        config.set(Settings {
+            visits: visits(env.get::<usize>("SOURCERY_VISITS")),
+        });
+    }
+
+    fn register(&self, app: &mut Registrar) {
+        let slots = app
+            .config()
+            .get::<Settings>()
+            .map_or(VISITS, |settings| settings.visits);
+        app.instance(Poller::started());
+        if app.config().app.env != Environment::Testing {
+            app.instance(Watch::default());
+        }
+        app.migrations().add(migrations());
+        app.ticks()
+            .every(1.second(), lease_tick)
+            .name(LEASE)
+            .run_on_shutdown();
+        for n in 0..slots {
+            app.ticks()
+                .every(1.millisecond(), move |poller: Inject<Poller>| {
+                    slot_tick(poller, n)
+                })
+                .name(format!("sourcery:slot:{n}"));
+        }
+        app.commands().add::<Polling>();
+        app.commands().add::<Restart>();
+    }
+}
+
+fn visits(set: Option<usize>) -> usize {
+    set.unwrap_or(VISITS).max(1)
+}
+
+#[derive(clap::Parser)]
+#[command(
+    name = "sourcery:work",
+    about = "Polls Sourcery's signals and visits each tenant with work, until it is stopped"
+)]
+struct Polling;
+
+#[laravel::console::command(with_ticks)]
+impl Polling {
+    async fn handle(self, console: &mut Console, poller: Inject<Poller>) -> laravel::Result<()> {
+        let shutdown = console.trap_shutdown()?;
+        poller.work(async move { shutdown.wait().await }).await
+    }
+}
+
+#[derive(clap::Parser)]
+#[command(
+    name = "sourcery:restart",
+    about = "Restarts a projector for a tenant, then signals the tenant so that a visit runs it"
+)]
+struct Restart {
+    #[arg(help = "The stored name of the projector")]
+    projector: String,
+    #[arg(help = "The tenant's ID; without it, the projector restarts for no tenant")]
+    tenant: Option<String>,
+}
+
+#[laravel::console::command]
+impl Restart {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        let tenant = self.tenant.unwrap_or_default();
+        restart(&self.projector, &tenant).await?;
+        console.line(restarted(&self.projector, &tenant));
+        Ok(())
+    }
+}
+
+fn restarted(projector: &str, tenant: &str) -> String {
+    if tenant.is_empty() {
+        format!("Restarted `{projector}` for no tenant; a visit runs it.")
+    } else {
+        format!("Restarted `{projector}` for the tenant `{tenant}`; a visit runs it.")
+    }
+}
+
+async fn restart(projector: &str, tenant: &str) -> laravel::Result<()> {
+    let done = Arc::new(Mutex::new(None));
+    let into = Arc::clone(&done);
+    let name = projector.to_owned();
+    let work = async move {
+        let restarted = projector::restart(&name).await;
+        *into.lock().unwrap_or_else(PoisonError::into_inner) = Some(restarted);
+    };
+    let reached = tenant::visit(tenant, Box::pin(work)).await?;
+    let restarted = done.lock().unwrap_or_else(PoisonError::into_inner).take();
+    match (reached, restarted) {
+        (Reached::Yes, Some(restarted)) => restarted?,
+        (Reached::Gone, _) => {
+            return Err(laravel::Error::msg(format!(
+                "the tenancy package has no tenant `{tenant}`"
+            )));
+        }
+        _ => {
+            return Err(laravel::Error::msg(format!(
+                "the tenancy package couldn't run work in the tenant `{tenant}` now; run \
+                 `sourcery:restart {projector} {tenant}` again"
+            )));
+        }
+    }
+    queue::signal(tenant).await
+}
+
+async fn lease_tick(poller: Inject<Poller>) -> laravel::Result<()> {
+    if laravel::task::background(async { Ok(()) }).is_err() {
+        return poller.release().await;
+    }
+    let Some(wait) = laravel::foundation::host().as_ref().and_then(preference) else {
+        return Ok(());
+    };
+    poller.lease_at(Instant::now(), wait).await
+}
+
+fn preference(host: &Host) -> Option<Duration> {
+    match host {
+        Host::Command(name) if name == WORK => Some(Duration::ZERO),
+        Host::Worker { .. } => Some(PREFERENCE_STEP),
+        Host::Server => Some(PREFERENCE_STEP * 2),
+        Host::Command(_) => None,
+    }
+}
+
+async fn slot_tick(poller: Inject<Poller>, n: usize) -> laravel::Result<()> {
+    let poller = Poller::clone(&poller);
+    if n > 0 && db::default_connection()?.driver() == Driver::Sqlite {
+        laravel::task::sleep(WAIT_FOR_A_TENANT).await;
+        return Ok(());
+    }
+    let Some(tenant) = poller.next().await? else {
+        return Ok(());
+    };
+    let done = poller.dispatch(n, tenant.clone()).await;
+    poller.visited(&tenant);
+    done
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct Poller(Arc<Shared>);
+
+struct Shared {
+    lease: Mutex<Lease>,
+    queue: Mutex<Queue>,
+    filled: tokio::sync::Notify,
+    threads: Mutex<Vec<Option<Sender<Job>>>>,
+}
+
+#[derive(Debug, Default)]
+struct Queue {
+    tenants: VecDeque<String>,
+    queued: HashSet<String>,
+    in_flight: HashSet<String>,
+    polling: bool,
+    polled: Option<Instant>,
+    full: bool,
+    stamp: Option<Instant>,
+    marks: Marks,
+}
+
+#[derive(Debug, Default)]
+struct Marks {
+    due: Trail,
+    later: Trail,
+    reset: Option<Instant>,
+}
+
+#[derive(Debug, Default)]
+struct Trail(VecDeque<(Instant, i64)>);
+
+#[derive(Debug, PartialEq, Eq)]
+enum Turn {
+    Take(String),
+    Poll,
+    Wait,
+}
+
+impl Poller {
+    fn started() -> Self {
+        Self(Arc::new(Shared {
+            lease: Mutex::new(Lease::of(laravel::str::uuid().to_string())),
+            queue: Mutex::new(Queue::default()),
+            filled: tokio::sync::Notify::new(),
+            threads: Mutex::new(Vec::new()),
+        }))
+    }
+
+    fn lease(&self) -> std::sync::MutexGuard<'_, Lease> {
+        self.0.lease.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.0.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the lease of this poller is valid at `now`.
+    #[must_use]
+    pub fn valid(&self, now: Instant) -> bool {
+        self.lease().valid(now)
+    }
+
+    /// Whether this poller holds the lease, valid or not.
+    #[must_use]
+    pub fn holds(&self) -> bool {
+        self.lease().holds()
+    }
+
+    /// The holder's name of this poller in `sourcery_poller`.
+    #[must_use]
+    pub fn me(&self) -> String {
+        self.lease().me().to_owned()
+    }
+
+    /// Runs the lease tick at `now`, for a process that waits `wait` for a free lease.
+    ///
+    /// # Errors
+    ///
+    /// The database's error.
+    pub async fn lease_at(&self, now: Instant, wait: Duration) -> laravel::Result<()> {
+        let stamp = self.queue().stamp;
+        let (plan, me) = {
+            let mut lease = self.lease();
+            (lease.plan(now, stamp), lease.me().to_owned())
+        };
+        let lapsed = match plan {
+            Plan::Renew => {
+                let rows = lease::renew(&me).await?;
+                if self.lease().renewed(now, rows) {
+                    return Ok(());
+                }
+                true
+            }
+            Plan::Look { lapsed } => lapsed,
+        };
+        if lapsed {
+            self.queue().clear();
+        }
+        let (holder, beat) = lease::read().await?;
+        let step = self.lease().standby(now, wait, holder, beat);
+        if let Step::Take { holder, beat } = step {
+            let rows = lease::take(&me, &holder, beat).await?;
+            if self.lease().taken(now, rows) {
+                self.queue().take_over(now);
+                self.0.filled.notify_waiters();
+            }
+        }
+        Ok(())
+    }
+
+    /// The body of `sourcery:work`: it takes a free lease at once, as a process that waits for none,
+    /// and returns when `shutdown` is done. The ticks renew the lease and run the visits in
+    /// between. The process then waits for the visits in progress, and the lease tick of its
+    /// shutdown releases the lease.
+    ///
+    /// # Errors
+    ///
+    /// The database's error.
+    pub async fn work(&self, shutdown: impl Future<Output = ()>) -> laravel::Result<()> {
+        self.lease_at(Instant::now(), Duration::ZERO).await?;
+        shutdown.await;
+        Ok(())
+    }
+
+    /// Releases the lease, if this poller holds it.
+    ///
+    /// # Errors
+    ///
+    /// The database's error.
+    pub async fn release(&self) -> laravel::Result<()> {
+        let me = {
+            let lease = self.lease();
+            if !lease.holds() {
+                return Ok(());
+            }
+            lease.me().to_owned()
+        };
+        lease::release(&me).await?;
+        self.lease().lose();
+        self.queue().clear();
+        Ok(())
+    }
+
+    async fn next(&self) -> laravel::Result<Option<String>> {
+        let deadline = Instant::now() + WAIT_FOR_A_TENANT;
+        loop {
+            let now = Instant::now();
+            let turn = if self.valid(now) {
+                self.queue().turn(now)
+            } else {
+                Turn::Wait
+            };
+            match turn {
+                Turn::Take(tenant) => return Ok(Some(tenant)),
+                Turn::Poll => self.poll(now).await?,
+                Turn::Wait => {
+                    if now >= deadline {
+                        return Ok(None);
+                    }
+                    let pause = pause(now, self.queue().polled, deadline);
+                    let notified = self.0.filled.notified();
+                    let ended = laravel::task::timeout(pause, notified).await;
+                    drop(ended);
+                }
+            }
+        }
+    }
+
+    async fn poll(&self, now: Instant) -> laravel::Result<()> {
+        let (due_after, later_after, reset, skip) = {
+            let mut queue = self.queue();
+            let (due_after, later_after, reset) = queue.marks.bounds(now);
+            let skip: Vec<String> = queue.in_flight.iter().cloned().collect();
+            (due_after, later_after, reset, skip)
+        };
+        let read = async {
+            let due = queue::due_now(due_after, &skip).await?;
+            let later = queue::due_later(later_after, reset, &skip).await?;
+            Ok::<_, laravel::Error>((due, later))
+        }
+        .await;
+        let mut queue = self.queue();
+        queue.polling = false;
+        queue.polled = Some(now);
+        let filled = read
+            .map(|(due, later)| queue.filled(now, &due, &later, (due_after, later_after, reset)));
+        drop(queue);
+        self.0.filled.notify_waiters();
+        filled
+    }
+
+    fn visited(&self, tenant: &str) {
+        self.queue().in_flight.remove(tenant);
+    }
+
+    async fn dispatch(&self, n: usize, tenant: String) -> laravel::Result<()> {
+        let context = Context::current().ok_or_else(|| {
+            laravel::Error::msg("a slot runs its visits inside a tick of the application")
+        })?;
+        let slot = slot_connection(n)?;
+        let visit = visit(self.clone(), tenant, slot);
+        let (sent, received) = tokio::sync::oneshot::channel();
+        let handle = tokio::runtime::Handle::current();
+        let job: Job = Box::new(move || {
+            let done = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                handle.block_on(context.scope(visit))
+            }));
+            let unread = sent.send(done.unwrap_or_else(|panic| Err(panicked(&*panic))));
+            drop(unread);
+        });
+        self.thread(n)?
+            .send(job)
+            .map_err(|_| laravel::Error::msg("the thread of a slot of Sourcery ended"))?;
+        received
+            .await
+            .map_err(|_| laravel::Error::msg("the thread of a slot of Sourcery ended in a visit"))?
+    }
+
+    fn thread(&self, n: usize) -> laravel::Result<Sender<Job>> {
+        let mut threads = self
+            .0
+            .threads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(Some(sender)) = threads.get(n) {
+            return Ok(sender.clone());
+        }
+        let (sender, jobs) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name(format!("sourcery-slot-{n}"))
+            .spawn(move || {
+                for job in jobs {
+                    job();
+                }
+            })?;
+        if threads.len() <= n {
+            threads.resize(n + 1, None);
+        }
+        if let Some(place) = threads.get_mut(n) {
+            *place = Some(sender.clone());
+        }
+        Ok(sender)
+    }
+
+    async fn visit_on(&self, tenant: &str) -> laravel::Result<()> {
+        if !self.valid(Instant::now()) {
+            return Ok(());
+        }
+        let read = queue::read(tenant).await?;
+        let Claimed::Visit {
+            continuation,
+            attempts,
+        } = queue::claim(read).await?
+        else {
+            return Ok(());
+        };
+        let outcome = parts_of(tenant).await;
+        let (next, failing) = next_signal(tenant, &outcome, attempts);
+        let finished = queue::finish(tenant, continuation, next).await;
+        if let Some(failing) = failing {
+            laravel::report(failing);
+        }
+        finished
+    }
+}
+
+fn panicked(panic: &(dyn std::any::Any + Send)) -> laravel::Error {
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("it panicked");
+    laravel::Error::msg(format!("a visit of Sourcery panicked: {message}"))
+}
+
+impl Queue {
+    fn clear(&mut self) {
+        self.tenants.clear();
+        self.queued.clear();
+        self.full = false;
+    }
+
+    fn take_over(&mut self, now: Instant) {
+        self.clear();
+        self.marks = Marks::default();
+        self.polled = None;
+        self.stamp = Some(now);
+    }
+
+    fn turn(&mut self, now: Instant) -> Turn {
+        let due = self
+            .polled
+            .is_none_or(|polled| now.saturating_duration_since(polled) >= POLL)
+            || (self.tenants.is_empty() && self.full);
+        if !self.polling && due {
+            self.polling = true;
+            return Turn::Poll;
+        }
+        let Some(tenant) = self.tenants.pop_front() else {
+            return Turn::Wait;
+        };
+        self.queued.remove(&tenant);
+        self.in_flight.insert(tenant.clone());
+        Turn::Take(tenant)
+    }
+
+    fn enqueue(&mut self, rows: &[Due]) -> Vec<bool> {
+        rows.iter()
+            .map(|row| {
+                if self.in_flight.contains(&row.tenant) {
+                    return false;
+                }
+                if self.queued.contains(&row.tenant) {
+                    return true;
+                }
+                if self.tenants.len() >= QUEUE {
+                    return false;
+                }
+                self.queued.insert(row.tenant.clone());
+                self.tenants.push_back(row.tenant.clone());
+                true
+            })
+            .collect()
+    }
+
+    fn filled(
+        &mut self,
+        now: Instant,
+        due: &[Due],
+        later: &[Due],
+        (due_after, later_after, reset): (i64, i64, bool),
+    ) {
+        let claimed = self.enqueue(due);
+        let mark = candidate(due.iter().map(|row| row.key).zip(claimed), due_after);
+        self.marks.due.add(now, mark);
+        let claimed = self.enqueue(later);
+        if !reset {
+            self.marks
+                .later
+                .add(now, later_mark(later, &claimed, later_after));
+        }
+        self.full = due.len() == PAGE || later.len() == PAGE;
+        self.stamp = Some(now);
+    }
+}
+
+fn later_mark(later: &[Due], claimed: &[bool], bound: i64) -> i64 {
+    let mark = candidate(
+        later
+            .iter()
+            .map(|row| row.not_before)
+            .zip(claimed.iter().copied()),
+        bound,
+    );
+    if later.len() == PAGE && claimed.iter().all(|claimed| *claimed) {
+        return mark.saturating_sub(1).max(bound);
+    }
+    mark
+}
+
+fn candidate(rows: impl Iterator<Item = (i64, bool)>, bound: i64) -> i64 {
+    let mut largest = bound;
+    for (value, claimed) in rows {
+        if !claimed {
+            return value.saturating_sub(1).max(bound);
+        }
+        largest = largest.max(value);
+    }
+    largest
+}
+
+impl Marks {
+    fn bounds(&mut self, now: Instant) -> (i64, i64, bool) {
+        let reset = self
+            .reset
+            .is_none_or(|reset| now.saturating_duration_since(reset) >= RESET);
+        if reset {
+            self.reset = Some(now);
+            return (0, 0, true);
+        }
+        (self.due.bound(now), self.later.bound(now), false)
+    }
+}
+
+impl Trail {
+    fn bound(&self, now: Instant) -> i64 {
+        self.0
+            .iter()
+            .rev()
+            .find(|(at, _)| now.saturating_duration_since(*at) >= TRAIL)
+            .map_or(0, |(_, candidate)| *candidate)
+    }
+
+    fn add(&mut self, now: Instant, candidate: i64) {
+        self.0.push_back((now, candidate));
+        while self
+            .0
+            .get(1)
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= TRAIL)
+        {
+            self.0.pop_front();
+        }
+    }
+}
+
+fn slot_connection(n: usize) -> laravel::Result<Option<String>> {
+    let manager = db::manager();
+    let default = manager.default_connection()?;
+    let driver = default.driver();
+    if driver == Driver::Sqlite {
+        return Ok(None);
+    }
+    let name = format!("{SLOT}{n}_0");
+    if manager.configuration(&name).is_ok() {
+        return Ok(Some(name));
+    }
+    let mut config = default.configuration().clone();
+    config.max_connections = 1;
+    config.read = None;
+    config.idle_timeout = Some(SLOT_IDLE.into());
+    config.max_lifetime = None;
+    let config = match driver {
+        Driver::MySql => config.initialize(MYSQL_SESSION),
+        Driver::MariaDb => config
+            .initialize(MARIADB_ISOLATION)
+            .initialize(MARIADB_LIMITS),
+        Driver::Postgres | Driver::Sqlite => config,
+    };
+    manager.add_connection(name.clone(), config);
+    Ok(Some(name))
+}
+
+async fn visit(poller: Poller, tenant: String, slot: Option<String>) -> laravel::Result<()> {
+    match slot {
+        Some(slot) => {
+            Box::pin(db::using_connection(slot, async move {
+                poller.visit_on(&tenant).await
+            }))
+            .await
+        }
+        None => poller.visit_on(&tenant).await,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Want {
+    Nothing,
+    Now,
+    Soon,
+    After(i64),
+    Outage,
+    Failed {
+        part: String,
+        error: String,
+        ends: bool,
+    },
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Outcome {
+    delay: Option<i64>,
+    keep: bool,
+    failure: Option<(String, String)>,
+    ended: bool,
+}
+
+impl Outcome {
+    fn add(&mut self, want: Want) {
+        let delay = match want {
+            Want::Nothing => None,
+            Want::Now => Some(0),
+            Want::After(retry_in) => Some(retry_in.max(1)),
+            Want::Soon | Want::Outage => {
+                self.keep = true;
+                self.ended |= want == Want::Outage;
+                Some(SOON_MILLISECONDS)
+            }
+            Want::Failed { part, error, ends } => {
+                self.failure = Some((part, error));
+                self.ended |= ends;
+                None
+            }
+        };
+        self.delay = match (self.delay, delay) {
+            (Some(kept), Some(delay)) => Some(kept.min(delay)),
+            (kept, delay) => kept.or(delay),
+        };
+    }
+
+    fn of(want: Want) -> Self {
+        let mut outcome = Self::default();
+        outcome.add(want);
+        outcome
+    }
+}
+
+fn failed(part: &str, error: &impl std::fmt::Display) -> Want {
+    Want::Failed {
+        part: part.to_owned(),
+        error: error.to_string(),
+        ends: true,
+    }
+}
+
+fn part_failed(part: &str, error: &impl std::fmt::Display) -> Want {
+    Want::Failed {
+        part: part.to_owned(),
+        error: error.to_string(),
+        ends: false,
+    }
+}
+
+async fn parts_of(tenant: &str) -> Outcome {
+    let kept = Arc::new(Mutex::new(None));
+    let into = Arc::clone(&kept);
+    let work = unwound(parts(tenant.to_owned()));
+    let work = async move {
+        let outcome = work.await;
+        *into.lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
+    };
+    let reached = tenant::visit(tenant, Box::pin(work)).await;
+    let ran = kept.lock().unwrap_or_else(PoisonError::into_inner).take();
+    reached_outcome(reached, ran)
+}
+
+fn reached_outcome(reached: laravel::Result<Reached>, ran: Option<Outcome>) -> Outcome {
+    match reached {
+        Ok(Reached::Yes) => ran.unwrap_or_else(|| {
+            Outcome::of(failed(
+                "the visit",
+                &"the tenancy package gave `Yes` and ran no work",
+            ))
+        }),
+        Ok(Reached::Later) => Outcome::of(Want::Soon),
+        Ok(Reached::Gone) => Outcome::of(Want::Nothing),
+        Err(error) => Outcome::of(failed("the visit", &error)),
+    }
+}
+
+async fn unwound(parts: impl Future<Output = Outcome>) -> Outcome {
+    let mut parts = pin!(parts);
+    std::future::poll_fn(|context| {
+        std::panic::catch_unwind(AssertUnwindSafe(|| parts.as_mut().poll(context))).unwrap_or_else(
+            |panic| Poll::Ready(Outcome::of(failed("the visit", &panicked(&*panic)))),
+        )
+    })
+    .await
+}
+
+async fn parts(tenant: String) -> Outcome {
+    if let Err(error) = tenant::one_database(&tenant, tenant::own_database()) {
+        return Outcome::of(failed("the visit", &error));
+    }
+    let projectors = match projector::projectors() {
+        Ok(projectors) => projectors,
+        Err(error) => return Outcome::of(failed("the visit", &error)),
+    };
+    let driver = match db::default_connection() {
+        Ok(connection) => connection.driver(),
+        Err(error) => return Outcome::of(failed("the visit", &error)),
+    };
+    let started = Instant::now();
+    let parts = projectors.len();
+    let mut outcome = Outcome::default();
+    let step = order::position(LIMITS.lasting(share(BUDGET, left(parts, 0)))).await;
+    outcome.add(of_step(step, driver));
+    for (ran, projector) in (1..).zip(projectors) {
+        if outcome.ended {
+            return outcome;
+        }
+        let remaining = BUDGET.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            outcome.add(Want::Now);
+            return outcome;
+        }
+        let name = projector.name();
+        let part = projector::run_in(
+            name,
+            LIMITS.lasting(share(remaining, left(parts, ran))),
+            Waits::Kept,
+        )
+        .await;
+        outcome.add(of_projector(name, part, driver));
+    }
+    outcome
+}
+
+fn pause(now: Instant, polled: Option<Instant>, deadline: Instant) -> Duration {
+    polled
+        .map_or(deadline, |polled| (polled + POLL).min(deadline))
+        .saturating_duration_since(now)
+        .max(Duration::from_millis(1))
+}
+
+fn left(projectors: usize, ran: usize) -> usize {
+    (projectors + 1).saturating_sub(ran)
+}
+
+fn share(remaining: Duration, parts: usize) -> Duration {
+    let parts = u32::try_from(parts.max(1)).unwrap_or(u32::MAX);
+    (remaining / parts).max(FLOOR)
+}
+
+fn of_step(step: laravel::Result<Positioned>, driver: Driver) -> Want {
+    match step {
+        Ok(positioned) => match positioned.end {
+            End::Done | End::NoHead => Want::Nothing,
+            End::Limits => Want::Now,
+            End::Held | End::Busy => Want::Soon,
+        },
+        Err(error) if of_the_environment(&error, driver) => Want::Outage,
+        Err(error) => failed("the step", &error),
+    }
+}
+
+fn of_projector(name: &str, part: laravel::Result<Part>, driver: Driver) -> Want {
+    match part {
+        Ok(part) => match part.ran.end {
+            Ended::Done | Ended::Stopped => Want::Nothing,
+            Ended::Limits => Want::Now,
+            Ended::Held | Ended::Busy => Want::Soon,
+            Ended::Waits => Want::After(part.wait),
+        },
+        Err(error) if of_the_environment(&error, driver) => Want::Outage,
+        Err(error) => part_failed(&format!("the projector `{name}`"), &error),
+    }
+}
+
+fn next_signal(tenant: &str, outcome: &Outcome, attempts: u32) -> (Option<Next>, Option<Error>) {
+    if let Some((part, error)) = &outcome.failure {
+        let attempts = attempts.saturating_add(1);
+        let failing = failing(attempts).then(|| Error::VisitFailing {
+            tenant: tenant.to_owned(),
+            part: part.clone(),
+            attempts,
+            error: error.clone(),
+        });
+        let next = Next {
+            delay: wait(attempts),
+            attempts,
+        };
+        return (Some(next), failing);
+    }
+    let next = outcome.delay.map(|delay| Next {
+        delay,
+        attempts: if outcome.keep { attempts } else { 0 },
+    });
+    (next, None)
+}
+
+fn failing(attempts: u32) -> bool {
+    attempts >= FAILING_AT && (attempts - FAILING_AT).is_multiple_of(FAILING_EVERY)
+}
+
+#[cfg(test)]
+mod tests {
+    use laravel::db::DatabaseError;
+
+    use super::*;
+
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    fn due(key: i64, tenant: &str) -> Due {
+        Due {
+            key,
+            tenant: tenant.to_owned(),
+            not_before: 0,
+        }
+    }
+
+    fn positioned(end: End) -> Positioned {
+        Positioned {
+            events: 0,
+            removed: 0,
+            end,
+        }
+    }
+
+    fn part(end: Ended, wait: i64) -> Part {
+        Part {
+            ran: projector::Ran { events: 0, end },
+            wait,
+            failure: None,
+        }
+    }
+
+    #[test]
+    fn sourcery_visits_sets_the_slots_and_has_one_at_least() {
+        assert_eq!(visits(None), 4);
+        assert_eq!(visits(Some(9)), 9);
+        assert_eq!(visits(Some(0)), 1);
+    }
+
+    #[test]
+    fn sourcery_work_takes_a_free_lease_at_once_a_worker_after_3_seconds_and_a_server_after_6() {
+        assert_eq!(
+            preference(&Host::Command("sourcery:work".into())),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            preference(&Host::Worker {
+                connection: "default".into(),
+                queues: Vec::new()
+            }),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(preference(&Host::Server), Some(Duration::from_secs(6)));
+        assert_eq!(preference(&Host::Command("migrate".into())), None);
+    }
+
+    #[test]
+    fn the_mark_is_below_the_first_unclaimed_row_or_the_last_row_when_each_was_claimed() {
+        assert_eq!(candidate([].into_iter(), 4), 4);
+        assert_eq!(candidate([(5, true), (9, true)].into_iter(), 4), 9);
+        assert_eq!(
+            candidate([(5, true), (9, false), (12, true)].into_iter(), 4),
+            8
+        );
+        assert_eq!(candidate([(5, false)].into_iter(), 4), 4);
+        assert_eq!(candidate([(6, false)].into_iter(), 4), 5);
+    }
+
+    #[test]
+    fn a_poll_starts_from_the_newest_mark_that_is_30_seconds_old() {
+        let start = Instant::now();
+        let mut trail = Trail::default();
+        assert_eq!(trail.bound(start), 0);
+        trail.add(start, 10);
+        trail.add(start + Duration::from_secs(10), 20);
+        trail.add(start + Duration::from_secs(20), 30);
+        assert_eq!(trail.bound(start + Duration::from_secs(29)), 0);
+        assert_eq!(trail.bound(start + Duration::from_secs(30)), 10);
+        assert_eq!(trail.bound(start + Duration::from_secs(45)), 20);
+        trail.add(start + Duration::from_secs(50), 40);
+        assert_eq!(
+            trail.0.len(),
+            2,
+            "it drops each mark older than the one it would use"
+        );
+        assert_eq!(trail.bound(start + Duration::from_secs(50)), 30);
+    }
+
+    #[test]
+    fn every_60_seconds_a_poll_reads_from_the_start() {
+        let start = Instant::now();
+        let mut marks = Marks::default();
+        marks.due.add(start, 7);
+        marks.later.add(start, 9);
+        assert_eq!(marks.bounds(start), (0, 0, true));
+        let later = start + Duration::from_secs(30);
+        assert_eq!(marks.bounds(later), (7, 9, false));
+        assert_eq!(marks.bounds(start + Duration::from_secs(59)), (7, 9, false));
+        assert_eq!(marks.bounds(start + Duration::from_secs(60)), (0, 0, true));
+    }
+
+    #[test]
+    fn the_queue_holds_each_tenant_once_and_500_at_most_and_skips_those_in_flight() {
+        let mut queue = Queue::default();
+        queue.in_flight.insert("busy".into());
+        let rows = [due(1, "a"), due(2, "a"), due(3, "busy"), due(4, "b")];
+        assert_eq!(queue.enqueue(&rows), [true, true, false, true]);
+        assert_eq!(queue.tenants, ["a", "b"]);
+
+        let many: Vec<_> = (0..600).map(|n| due(n, &n.to_string())).collect();
+        let claimed = queue.enqueue(&many);
+        assert_eq!(queue.tenants.len(), 500);
+        assert_eq!(claimed.iter().filter(|claimed| **claimed).count(), 498);
+        assert!(!claimed.last().copied().unwrap_or(true));
+    }
+
+    #[test]
+    fn a_slot_polls_every_200_milliseconds_and_at_once_after_a_full_page_empties_the_queue() {
+        let start = Instant::now();
+        let mut queue = Queue::default();
+        assert_eq!(queue.turn(start), Turn::Poll);
+        assert_eq!(queue.turn(start), Turn::Wait, "one slot polls at a time");
+        queue.filled(start, &[due(1, "a")], &[], (0, 0, false));
+        queue.polling = false;
+        queue.polled = Some(start);
+        assert_eq!(queue.stamp, Some(start));
+        assert_eq!(queue.turn(start + MS(10)), Turn::Take("a".into()));
+        assert!(queue.in_flight.contains("a"));
+        assert_eq!(queue.turn(start + MS(10)), Turn::Wait);
+        assert_eq!(queue.turn(start + MS(200)), Turn::Poll);
+        queue.polling = false;
+
+        queue.polled = Some(start + MS(200));
+        queue.full = true;
+        assert_eq!(queue.turn(start + MS(201)), Turn::Poll);
+        queue.polling = false;
+        queue.full = false;
+        queue.take_over(start + MS(300));
+        assert_eq!((queue.polled, queue.stamp), (None, Some(start + MS(300))));
+    }
+
+    #[test]
+    fn a_page_that_fills_marks_the_queue_full() {
+        let start = Instant::now();
+        let mut queue = Queue::default();
+        let page: Vec<_> = (0..500).map(|n| due(n, "a")).collect();
+        queue.filled(start, &page, &[], (0, 0, false));
+        assert!(queue.full);
+        queue.filled(start, &[], &page, (0, 0, false));
+        assert!(queue.full);
+        queue.filled(start, &[], &[], (0, 0, true));
+        assert!(!queue.full);
+        queue.clear();
+        assert!(queue.tenants.is_empty() && queue.queued.is_empty());
+    }
+
+    #[test]
+    fn a_slot_with_nothing_to_do_sleeps_until_the_next_poll_or_its_deadline() {
+        let start = Instant::now();
+        let now = start + MS(500);
+        let deadline = now + MS(1_000);
+        assert_eq!(pause(now, Some(start + MS(450)), deadline), MS(150));
+        assert_eq!(pause(now, None, deadline), MS(1_000));
+        assert_eq!(pause(now, Some(now + MS(900)), deadline), MS(1_000));
+        assert_eq!(pause(now, Some(start), deadline), MS(1), "a poll is due");
+        assert_eq!(pause(deadline, None, deadline), MS(1));
+    }
+
+    #[test]
+    fn the_parts_left_count_the_step_then_each_projector() {
+        assert_eq!(
+            (0..=3).map(|ran| left(3, ran)).collect::<Vec<_>>(),
+            [4, 3, 2, 1]
+        );
+        assert_eq!(left(0, 0), 1, "a visit of no projector has the step");
+        assert_eq!(left(2, 5), 0);
+    }
+
+    #[test]
+    fn a_full_page_of_later_signals_each_queued_marks_below_its_last_millisecond() {
+        let start = Instant::now();
+        let later = |n: usize| -> Vec<Due> {
+            (0..n)
+                .map(|n| Due {
+                    key: i64::try_from(n).unwrap(),
+                    tenant: format!("t{n}"),
+                    not_before: 70,
+                })
+                .collect()
+        };
+        let mut queue = Queue::default();
+        queue.filled(start, &[], &later(PAGE), (0, 10, false));
+        assert_eq!(
+            queue.marks.later.0.back(),
+            Some(&(start, 69)),
+            "a 501st signal of the millisecond 70 is read by the next poll"
+        );
+        assert_eq!(queue.marks.later.bound(start + TRAIL), 69);
+
+        let mut queue = Queue::default();
+        queue.filled(start, &[], &later(PAGE - 1), (0, 10, false));
+        assert_eq!(queue.marks.later.0.back(), Some(&(start, 70)));
+
+        let mut queue = Queue::default();
+        queue.filled(start, &[], &later(PAGE), (0, 70, false));
+        assert_eq!(
+            queue.marks.later.0.back(),
+            Some(&(start, 70)),
+            "the mark never goes below the bound of its read"
+        );
+
+        let mut queue = Queue::default();
+        queue.in_flight.insert("t3".to_owned());
+        queue.filled(start, &[], &later(PAGE), (0, 10, false));
+        assert_eq!(
+            queue.marks.later.0.back(),
+            Some(&(start, 69)),
+            "a page with a signal left out marks below that signal, once"
+        );
+    }
+
+    #[test]
+    fn a_reset_read_adds_a_mark_of_the_due_signals_and_none_of_the_later_ones() {
+        let start = Instant::now();
+        let mut queue = Queue::default();
+        let later = [Due {
+            key: 9,
+            tenant: "b".to_owned(),
+            not_before: 70,
+        }];
+        queue.filled(start, &[due(1, "a")], &later, (0, 0, true));
+        assert_eq!((queue.marks.due.0.len(), queue.marks.later.0.len()), (1, 0));
+        queue.filled(start, &[], &later, (1, 0, false));
+        assert_eq!(queue.marks.later.0.back(), Some(&(start, 70)));
+    }
+
+    #[test]
+    fn a_part_that_fails_in_its_environment_is_an_outage() {
+        let driver = Driver::Sqlite;
+        let lost = || laravel::Error::from(DatabaseError::PoolTimedOut);
+        assert_eq!(of_step(Err(lost()), driver), Want::Outage);
+        assert_eq!(of_projector("p", Err(lost()), driver), Want::Outage);
+    }
+
+    #[test]
+    fn each_part_gets_its_share_of_what_is_left_and_100_milliseconds_at_least() {
+        assert_eq!(share(Duration::from_secs(2), 4), MS(500));
+        assert_eq!(share(Duration::from_secs(2), 1), Duration::from_secs(2));
+        assert_eq!(share(MS(300), 4), MS(100));
+        assert_eq!(share(Duration::from_secs(2), 0), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn the_end_of_the_step_says_what_the_visit_wants_next() {
+        let driver = Driver::Sqlite;
+        assert_eq!(of_step(Ok(positioned(End::Done)), driver), Want::Nothing);
+        assert_eq!(of_step(Ok(positioned(End::NoHead)), driver), Want::Nothing);
+        assert_eq!(of_step(Ok(positioned(End::Limits)), driver), Want::Now);
+        assert_eq!(of_step(Ok(positioned(End::Held)), driver), Want::Soon);
+        assert_eq!(of_step(Ok(positioned(End::Busy)), driver), Want::Soon);
+        assert_eq!(
+            of_step(Err(laravel::Error::msg("broken")), driver),
+            failed("the step", &"broken")
+        );
+    }
+
+    #[test]
+    fn the_end_of_a_projector_says_what_the_visit_wants_next() {
+        let driver = Driver::Sqlite;
+        assert_eq!(
+            of_projector("p", Ok(part(Ended::Done, 0)), driver),
+            Want::Nothing
+        );
+        assert_eq!(
+            of_projector("p", Ok(part(Ended::Stopped, 0)), driver),
+            Want::Nothing
+        );
+        assert_eq!(
+            of_projector("p", Ok(part(Ended::Limits, 0)), driver),
+            Want::Now
+        );
+        assert_eq!(
+            of_projector("p", Ok(part(Ended::Held, 0)), driver),
+            Want::Soon
+        );
+        assert_eq!(
+            of_projector("p", Ok(part(Ended::Busy, 0)), driver),
+            Want::Soon
+        );
+        assert_eq!(
+            of_projector("p", Ok(part(Ended::Waits, 4_000)), driver),
+            Want::After(4_000)
+        );
+        assert_eq!(
+            of_projector("p", Err(laravel::Error::msg("broken")), driver),
+            part_failed("the projector `p`", &"broken")
+        );
+    }
+
+    #[test]
+    fn a_visit_wants_its_soonest_next_signal_and_keeps_the_attempts_only_when_held() {
+        let mut outcome = Outcome::default();
+        outcome.add(Want::Nothing);
+        assert_eq!(outcome, Outcome::default());
+        outcome.add(Want::After(5_000));
+        outcome.add(Want::After(0));
+        assert_eq!(outcome.delay, Some(1));
+        outcome.add(Want::Now);
+        assert_eq!(outcome.delay, Some(0));
+        assert!(!outcome.keep && !outcome.ended);
+
+        let soon = Outcome::of(Want::Soon);
+        assert_eq!(
+            (soon.delay, soon.keep, soon.ended),
+            (Some(1_000), true, false)
+        );
+        let outage = Outcome::of(Want::Outage);
+        assert_eq!(
+            (outage.delay, outage.keep, outage.ended),
+            (Some(1_000), true, true)
+        );
+        let mut after = Outcome::of(Want::After(9_000));
+        after.add(Want::Soon);
+        assert_eq!(after.delay, Some(1_000));
+    }
+
+    #[test]
+    fn a_failed_part_ends_the_visit_unless_it_is_a_projector() {
+        let step = Outcome::of(failed("the step", &"broken"));
+        assert!(step.ended);
+        assert_eq!(step.failure, Some(("the step".into(), "broken".into())));
+        let projector = Outcome::of(part_failed("the projector `p`", &"broken"));
+        assert!(!projector.ended);
+        assert_eq!(projector.delay, None);
+    }
+
+    #[test]
+    fn a_failed_visit_waits_for_its_attempts_and_is_reported_at_the_5th_then_every_12th() {
+        let failure = Outcome::of(failed("the step", &"broken"));
+        let (next, report) = next_signal("acme", &failure, 0);
+        assert_eq!(
+            next,
+            Some(Next {
+                delay: 1_000,
+                attempts: 1
+            })
+        );
+        assert!(report.is_none());
+        let (next, report) = next_signal("acme", &failure, 4);
+        assert_eq!(
+            next,
+            Some(Next {
+                delay: 16_000,
+                attempts: 5
+            })
+        );
+        assert!(matches!(
+            report,
+            Some(Error::VisitFailing { attempts: 5, ref tenant, .. }) if tenant == "acme"
+        ));
+        let reported: Vec<u32> = (1..=41).filter(|attempts| failing(*attempts)).collect();
+        assert_eq!(reported, [5, 17, 29, 41]);
+    }
+
+    #[test]
+    fn a_visit_that_ends_its_work_wants_no_signal_and_one_that_was_held_keeps_its_attempts() {
+        let (next, report) = next_signal("", &Outcome::default(), 3);
+        assert!(next.is_none() && report.is_none());
+        let (next, _) = next_signal("", &Outcome::of(Want::Now), 3);
+        assert_eq!(
+            next,
+            Some(Next {
+                delay: 0,
+                attempts: 0
+            })
+        );
+        let (next, _) = next_signal("", &Outcome::of(Want::Soon), 3);
+        assert_eq!(
+            next,
+            Some(Next {
+                delay: 1_000,
+                attempts: 3
+            })
+        );
+    }
+
+    #[test]
+    fn the_tenancy_package_s_answer_says_what_the_visit_wants() {
+        let ran = Outcome::of(Want::Now);
+        assert_eq!(
+            reached_outcome(Ok(Reached::Yes), Some(Outcome::of(Want::Now))),
+            ran
+        );
+        assert_eq!(
+            reached_outcome(Ok(Reached::Later), None),
+            Outcome::of(Want::Soon)
+        );
+        assert_eq!(reached_outcome(Ok(Reached::Gone), None), Outcome::default());
+        assert!(reached_outcome(Ok(Reached::Yes), None).failure.is_some());
+        let error = reached_outcome(Err(laravel::Error::msg("no")), None);
+        assert_eq!(error.failure, Some(("the visit".into(), "no".into())));
+    }
+
+    #[test]
+    fn a_panic_names_its_message() {
+        let text: Box<dyn std::any::Any + Send> = Box::new(String::from("boom"));
+        assert!(panicked(&*text).to_string().ends_with("boom"));
+        let text: Box<dyn std::any::Any + Send> = Box::new("bang");
+        assert!(panicked(&*text).to_string().ends_with("bang"));
+        let other: Box<dyn std::any::Any + Send> = Box::new(7);
+        assert!(panicked(&*other).to_string().ends_with("it panicked"));
+    }
+}

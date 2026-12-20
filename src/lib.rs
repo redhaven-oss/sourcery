@@ -11,6 +11,8 @@
 //!
 //! The database keeps each stream, in the table `sourcery_events`. A migration of the application
 //! creates Sourcery's tables with [`create_tables!`], on the database that the migration runs on.
+//! Add [`SourceryServiceProvider`] to the application's providers. Its own migration creates the
+//! tables of the poller, and it runs the step and the projectors in the background.
 //! [`stream`] names a stream. Its [`state`](Stream::state) reads the events, and
 //! [`execute`](Stream::execute) runs a command and appends its events:
 //!
@@ -144,8 +146,8 @@
 //! A row whose event is gone gets no position: the step removes it. The delete of a tenant leaves
 //! such a row when an append to the tenant commits during the delete.
 //!
-//! Nothing runs the step yet. A later release runs it in the background, with each projector.
-//! Until then, `sourcery_unpositioned` keeps a row for each event.
+//! The poller of [`SourceryServiceProvider`] runs the step in the background, in a visit of the
+//! tenant, before each projector. In a test, [`testing::project`] runs it.
 //!
 //! Things to know:
 //!
@@ -275,18 +277,32 @@
 //! - An event that a projector adds to its event set later never reaches it for the positions
 //!   that its checkpoints passed. A later release replays a projector from the first event.
 //!
-//! Nothing runs projectors yet. A later release runs each of them for each tenant, in the
-//! background.
+//! The poller of [`SourceryServiceProvider`] runs each projector for each tenant with new events,
+//! in the background. In a test, [`testing::project`] runs them.
 //!
 //! `sourcery_checkpoints` holds the checkpoint of each projector in each tenant: the last position
-//! that it passed, from 0. A run of a projector for a tenant creates the checkpoint when there is
-//! none, then runs rounds. Each round is a transaction of its own. Its first statement locks the
+//! that it passed, from 0. A run of a projector for a tenant runs rounds. When its first round finds
+//! no checkpoint, the run creates it, and runs the round again. Each round is a transaction of its own. Its first statement locks the
 //! checkpoint. It skips the lock that another transaction holds: then the run ends at once. Then
 //! the round reads the next events of the order, runs the handler on each, moves the checkpoint
 //! to the last, and commits. A round locks no row of the order. So on PostgreSQL, MySQL, and
 //! MariaDB, no append and no step waits for a run, and a run waits for none of them. On SQLite,
 //! one writer at a time writes the database's file, and each transaction starts as a writer. So a
 //! round waits for an append or a step, and each of them waits for a round.
+//!
+//! On PostgreSQL, MySQL, and MariaDB, a visit runs its handlers on its slot: a pool of one
+//! connection. A task that a handler starts with `laravel::task::background` or
+//! `laravel::task::spawn` runs on that pool too:
+//!
+//! - On MySQL and MariaDB, it runs with the slot's session: READ COMMITTED, and lock waits of 10
+//!   seconds at most. A transaction that sits 10 seconds between statements ends with its session.
+//!   A binary log in statement format keeps REPEATABLE READ.
+//! - On PostgreSQL, it runs with the connection's own settings. The 10 second limits hold only in
+//!   Sourcery's transactions.
+//! - The round's transaction holds the one connection. A query of a spawned task fails during the
+//!   round. A query of a background task waits for the round to commit.
+//! - A long transaction of such a task holds the connection, and the slot's next visit waits for
+//!   it.
 //!
 //! When the handler fails at an event:
 //!
@@ -307,6 +323,11 @@
 //!   class 08, and MariaDB's error 1927 of a killed connection. A full disk and a server out of
 //!   memory are PostgreSQL's classes 53 and 58, MySQL's and MariaDB's errors 1021, 1041 and 1114,
 //!   and SQLite's `SQLITE_FULL`, `SQLITE_IOERR` and `SQLITE_NOMEM`.
+//! - Such a failure counts no attempt only on the round's own connection. A handler's failure on
+//!   another connection, as a database that it can't reach, counts on its event.
+//! - A round that sat 10 seconds between statements loses its session on a slot: the database
+//!   ends it. That counts on its event too, with the text "sat 10 s between statements". The
+//!   next round runs on a fresh connection.
 //! - A failure after the handler ran on each event of the round, as at its commit, belongs to no
 //!   event yet. The run runs the events again, one round for each, to find the event.
 //! - A commit can return an error after the database committed, as MySQL's error of its binary
@@ -317,9 +338,11 @@
 //!   back. That holds when a panic unwinds, the default of Cargo's profiles. With
 //!   `panic = "abort"`, the panic ends the process. Its round rolls back, no attempt counts, and
 //!   each later run ends the process again at the event. The projector never stops.
-//! - A lock wait timeout in the handler is a failure, and counts. So is a statement that a timeout
-//!   or another session cancels, as PostgreSQL's 57014, MySQL's 1317 and 3024, and MariaDB's
-//!   1969.
+//! - A lock wait timeout in the handler is a failure, and counts, but it never stops the
+//!   projector: another transaction held the row, and the handler is not at fault. A lock wait
+//!   timeout is PostgreSQL's 55P03, MySQL's and MariaDB's 1205, and SQLite's `SQLITE_BUSY`. A
+//!   statement that a timeout or another session cancels is a failure, and counts, as PostgreSQL's
+//!   57014, MySQL's 1317 and 3024, and MariaDB's 1969.
 //!
 //! The time of the next attempt is the database's clock, which the round reads in its first
 //! statement. So no two machines compare their clocks. A jump of the database's clock makes one
@@ -397,10 +420,13 @@
 //! - An event that a step gave a position keeps it in the order of no tenant. The move above
 //!   leaves the event's row of `sourcery_positions` there, and the tenant's order never gets the
 //!   event. So move each stream before any step runs for no tenant.
-//! - `laravel::db::using_connection` to another database inside a tenant is your own choice.
-//!   Sourcery uses that connection, and writes the tenant's ID there too. The tenancy package
-//!   deletes a tenant's events on the application's connection, or with the tenant's database. So
-//!   the events on the other database stay. Delete them yourself.
+//! - Sourcery keeps every tenant's events in the application's database, on its default
+//!   connection, where the poller reads the signals. An append that runs on another connection, as
+//!   inside `laravel::db::using_connection`, returns [`Error::OtherConnection`] before any SQL: run
+//!   it outside `using_connection`. So does an append in a tenant with a database of its own: a
+//!   database for each tenant needs a later release of Sourcery. A Tenantry older than 0.13 runs a
+//!   tenant with a database of its own on another connection, so its appends are refused too.
+//!   A read runs on the connection of the call.
 //! - The rules above hold in a program with a tenancy package. A test is a program of its own,
 //!   and has one only when it uses the tenancy package. A test without it passes work that fails
 //!   in production, such as work outside a tenant. So test an aggregate's work in tenants in a
@@ -446,8 +472,11 @@
 mod aggregate;
 mod error;
 mod event;
+mod lease;
 mod order;
+mod poller;
 mod projector;
+mod queue;
 mod store;
 mod tenant;
 pub mod testing;
@@ -455,18 +484,22 @@ pub mod testing;
 pub use self::aggregate::{Aggregate, fold};
 pub use self::error::{Error, Work};
 pub use self::event::{Event, EventSet, projector};
+pub use self::poller::SourceryServiceProvider;
 pub use self::projector::Recorded;
 pub use self::store::{Executed, Stream, stream};
 
 #[doc(hidden)]
 pub mod __private {
     pub use crate::event::same_name;
+    pub use crate::lease::watch_at;
     pub use crate::order::{
         End, LIMITS, Limits, Ordered, Positioned, Round, position, read, round,
     };
+    pub use crate::poller::Poller;
     pub use crate::projector::{
         Ended, Handle, Handled, Handling, Projector, Ran, Returned, Takes, handled, inventory,
         projectors, recorded, restart, run, start_over,
     };
+    pub use crate::queue::{Claimed, Next, Read, claim, finish, read as read_signals};
     pub use serde_json;
 }

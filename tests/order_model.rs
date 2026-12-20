@@ -39,7 +39,26 @@ use stateright::{Checker, Expectation, Model, Property};
 /// of their own for, each with why. `tests/architecture.rs` fails on a call of any other `async fn`
 /// of src/ that no doc of the model names.
 #[expect(dead_code, reason = "tests/architecture.rs reads it")]
-const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[];
+const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
+    (
+        "order::first_of_round",
+        "It sends one statement only on a slot's connection, first in the round's transaction. \
+         On PostgreSQL it reads the session's PID and the clock and sets the transaction's lock \
+         and idle limits. On MySQL and MariaDB it reads the session's ID and its lock wait \
+         timeout. It locks no row and reads no table of the order.",
+    ),
+    (
+        "lease::watch",
+        "It resolves the watch of the lease and, at most once a minute, starts a background task \
+         that reads the one row of `sourcery_poller`, before the append's transaction. It locks \
+         no row and reads no table of the order.",
+    ),
+    (
+        "queue::signal",
+        "It inserts one row of `sourcery_signals`, a central table that no statement of the step \
+         reads or locks. The row of each append is new, so it waits on no other row.",
+    ),
+];
 
 /// What the model takes of each statement: what it locks, what it waits for, and what it sees,
 /// with the tests that prove it on PostgreSQL, MySQL and MariaDB, by the path of their file. Each
@@ -271,13 +290,23 @@ const AWAITS: &[(&str, &[&str])] = &[
     (
         "order::round_of",
         &[
-            "first", "exists", "get", "claim", "insert", "remove", "update",
+            "first_of_round",
+            "first",
+            "exists",
+            "get",
+            "claim",
+            "insert",
+            "remove",
+            "update",
         ],
     ),
-    ("store::Stream::decide", &["load", "insert", "add"]),
+    (
+        "store::Stream::decide",
+        &["load", "insert", "add", "signal"],
+    ),
     (
         "store::Stream::execute",
-        &["transaction(decide)", "decide", "sleep"],
+        &["watch", "transaction(decide)", "decide", "sleep"],
     ),
     ("store::Stream::load", &["get"]),
 ];

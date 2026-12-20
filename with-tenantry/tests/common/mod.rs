@@ -129,7 +129,10 @@ pub enum Mode {
     DatabaseForEachTenant,
 }
 
-pub const MODES: [Mode; 2] = [Mode::OneDatabase, Mode::DatabaseForEachTenant];
+/// The modes whose tenants append. Sourcery refuses an append in a tenant with a database of its
+/// own, with `Error::OtherConnection`, so the tests of appends run with one database for all
+/// tenants. `tests/tenantry.rs` tests the refusal.
+pub const MODES: [Mode; 1] = [Mode::OneDatabase];
 
 /// The databases of one test in one mode: on the server of `SOURCERY_TEST_DATABASE`, or SQLite
 /// files. Each test has its own, so the tests run at the same time. The application is in the
@@ -149,13 +152,14 @@ impl Deployment {
         let server = std::env::var("SOURCERY_TEST_DATABASE").ok();
 
         Self {
-            name: format!("{name}_{suffix}"),
+            name: format!("{name}_{suffix}_{}", std::process::id()),
             mode,
             server,
         }
     }
 
-    /// The application's database.
+    /// The application's database. Its name holds the process's ID, so two processes that run
+    /// one test at once each have databases of their own.
     pub fn central(&self) -> String {
         format!("sourcery_wt_{}", self.name)
     }
@@ -210,6 +214,9 @@ impl Deployment {
         let central = self.url(&self.central());
         let builder = Application::configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(|providers| {
+                providers.add(redhaven_sourcery::SourceryServiceProvider);
+            })
             .with_env("APP_ENV", "production")
             .with_env("CENTRAL_DOMAINS", "app.test")
             .with_env("TENANT_DATABASE_PREFIX", self.prefix())

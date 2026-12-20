@@ -25,8 +25,11 @@ impl Deployment {
         Self { name, server }
     }
 
+    /// The test's database. Its name holds the process's ID: two processes that run one test at
+    /// once, such as two runs of cargo-mutants on one build folder, each have a database of their
+    /// own.
     pub fn database(&self) -> String {
-        format!("sourcery_{}", self.name)
+        format!("sourcery_{}_{}", self.name, std::process::id())
     }
 
     /// The URL of the test's database. A writer of a SQLite file waits up to `busy` milliseconds
@@ -48,6 +51,9 @@ impl Deployment {
 
         Application::configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(|providers| {
+                providers.add(redhaven_sourcery::SourceryServiceProvider);
+            })
             .with_env("APP_ENV", "production")
             .with_migrations(migrations())
             .with_config(move |config, _| {

@@ -586,25 +586,25 @@ async fn on_sqlite_a_writer_that_waits_too_long_for_the_file_gets_busy() {
         return;
     }
     let impatient = ConnectionConfig::new(deployment.url(0));
-    let app = deployment
+    let other = deployment
         .configure()
         .with_config(move |config, _| {
-            config
-                .database
-                .add_connection("impatient", impatient.clone());
+            config.database.add_connection("app", impatient.clone());
         })
         .create();
-    Box::pin(deployment.run(app, async || {
+    Box::pin(deployment.run(deployment.configure().create(), async || {
         stream::<Order>("7")
             .execute(|order| order.place(100))
             .await?;
         let holder = hold(true).await;
         let runs = AtomicUsize::new(0);
-        let done = db::using_connection(
-            "impatient",
-            Box::pin(stream::<Order>("7").execute(counted(&runs, |order| order.place(1)))),
-        )
-        .await;
+        let done = other
+            .scope(async || {
+                stream::<Order>("7")
+                    .execute(counted(&runs, |order| order.place(1)))
+                    .await
+            })
+            .await;
         holder.release().await?;
 
         let error = done.expect_err("B holds the file");

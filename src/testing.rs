@@ -1,5 +1,5 @@
 //! Tests of the commands of an aggregate: given events, when a command runs, then expect events or
-//! an error.
+//! an error. And [`project`], which projects a test's appends.
 //!
 //! The [crate docs](crate) show a test of a whole aggregate.
 //!
@@ -9,6 +9,62 @@
 use std::fmt::Debug;
 
 use crate::aggregate::{Aggregate, Named, fold};
+use crate::order::{self, End, LIMITS};
+use crate::projector::{self, Ended, Waits};
+
+const BUSY: u32 = 3;
+
+/// Runs the step and then each projector to the end, for the tenant of the scope, on the test's
+/// connection, through the rounds a visit runs.
+///
+/// A test calls it after its appends, and then reads the projections:
+/// `redhaven_sourcery::testing::project().await?`. No poller runs in a test, so nothing else
+/// projects the events.
+///
+/// It ignores the wait of a failed projector. So a test that fixes the cause and calls `project`
+/// again retries at once. A round that ends busy runs again, 3 times at most.
+///
+/// # Errors
+///
+/// The first failure of a handler, or [`Error::ProjectorStopped`](crate::Error::ProjectorStopped)
+/// for a stopped projector. Else an error of the scope, or the database's error.
+pub async fn project() -> laravel::Result<()> {
+    let mut busy = 0;
+    loop {
+        match order::position(LIMITS).await?.end {
+            End::Done | End::NoHead => break,
+            End::Limits => {}
+            End::Held | End::Busy => busy = retried(busy, "the step")?,
+        }
+    }
+    for projector in projector::projectors()? {
+        let name = projector.name();
+        let mut busy = 0;
+        loop {
+            let part = projector::run_in(name, LIMITS, Waits::Ignored).await?;
+            if let Some(failure) = part.failure {
+                return Err(failure);
+            }
+            match part.ran.end {
+                Ended::Done => break,
+                Ended::Limits | Ended::Waits => {}
+                Ended::Held | Ended::Busy => busy = retried(busy, name)?,
+                Ended::Stopped => return Err(projector::stopped_at(name).await?.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn retried(busy: u32, part: &str) -> laravel::Result<u32> {
+    if busy >= BUSY {
+        return Err(laravel::Error::msg(format!(
+            "{part} stayed busy for {BUSY} rounds in a row; another transaction of the test holds \
+             its rows"
+        )));
+    }
+    Ok(busy + 1)
+}
 
 /// Starts a test of the aggregate `A`, whose stream holds `events`. It builds the state with
 /// [`fold`].

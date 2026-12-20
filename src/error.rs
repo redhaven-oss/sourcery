@@ -379,6 +379,81 @@ pub enum Error {
         /// The message of the panic.
         message: String,
     },
+    /// The application has no [`SourceryServiceProvider`](crate::SourceryServiceProvider). So no
+    /// process would give the appended events their positions or run the projectors on them.
+    ///
+    /// [`state`](crate::Stream::state) and [`execute`](crate::Stream::execute) return it before
+    /// any SQL.
+    #[error(
+        "the application has no `SourceryServiceProvider`, so no process would project the events \
+         that it appends; add `providers.add(redhaven_sourcery::SourceryServiceProvider)` to the \
+         application's providers"
+    )]
+    NoProvider,
+    /// No process renewed the lease for 60 seconds, so no process polls the signals, and no visit
+    /// projects the appends.
+    ///
+    /// An append checks the lease in the background, at most once a minute in each process, and
+    /// reports it through `laravel::report` when the lease's beat stood still since a check at
+    /// least 60 seconds older. A handover changes the beat, so a deploy never reports it. The
+    /// `testing` environment never checks.
+    #[error(
+        "no process has polled for 60 s; run a web server, a queue worker or `sourcery:work` with \
+         `SourceryServiceProvider`"
+    )]
+    NoPoller,
+    /// The work would reach a connection other than the application's default. This release of
+    /// Sourcery keeps every tenant's events in the application's database, on its default
+    /// connection, where the poller reads the signals.
+    ///
+    /// [`execute`](crate::Stream::execute) returns it before any SQL in two cases: it runs on
+    /// another connection, as inside `laravel::db::using_connection`, or the tenant has a database
+    /// of its own. [`state`](crate::Stream::state) and each visit of the tenant return it for a
+    /// tenant with a database of its own.
+    #[error("{}", other_connection(tenant, found, expected, *own_database))]
+    OtherConnection {
+        /// The tenant's ID.
+        tenant: String,
+        /// The connection that the work runs on, or that the tenancy package names for the tenant.
+        found: String,
+        /// The connection that Sourcery runs on.
+        expected: String,
+        /// Whether the tenant has a database of its own. Otherwise the append runs on another
+        /// connection.
+        own_database: bool,
+    },
+    /// The tenancy package can't run background work in its tenants: its `Tenancy` of
+    /// `redhaven-tenant` has no `visits`. So a visit of a tenant runs nothing.
+    ///
+    /// A visit that meets it counts as a failure of the visit.
+    #[error(
+        "the tenancy package `{package}` can't run background work in its tenants; Sourcery's \
+         poller needs a release built on redhaven-tenant 1.1 with `Tenancy::visits` \
+         (redhaven-tenantry 0.13 or later)"
+    )]
+    NoVisits {
+        /// The name of the tenancy package.
+        package: &'static str,
+    },
+    /// The visits of a tenant failed 5 times in a row, outside the projectors' own failures.
+    /// Sourcery reports it through `laravel::report` at the 5th failure, then at every 12th.
+    ///
+    /// Each failed visit waits longer before the next one, as a failed projector does, up to 5
+    /// minutes.
+    #[error(
+        "the visits of the tenant `{tenant}` failed {attempts} times in a row, at {part}: \
+         {error}; fix the cause, and the next visit runs the tenant's work"
+    )]
+    VisitFailing {
+        /// The tenant's ID. It is empty for the events of no tenant.
+        tenant: String,
+        /// Where the last visit failed: the step, a projector by its name, or the visit itself.
+        part: String,
+        /// How many visits in a row failed.
+        attempts: u32,
+        /// The error of the last failure.
+        error: String,
+    },
     /// A stored payload doesn't deserialize into the struct of its event.
     #[error(
         "a stream of `{aggregate}` holds an event `{event}` whose payload doesn't deserialize into \
@@ -392,4 +467,67 @@ pub enum Error {
         /// The error of the deserialization.
         source: serde_json::Error,
     },
+}
+
+fn other_connection(tenant: &str, found: &str, expected: &str, own_database: bool) -> String {
+    if own_database {
+        format!(
+            "Sourcery {} keeps every tenant's events in the application's database, and the \
+             tenant `{tenant}` has a database of its own on the connection `{found}`; a database \
+             for each tenant needs a later release of Sourcery",
+            env!("CARGO_PKG_VERSION")
+        )
+    } else if tenant.is_empty() {
+        format!(
+            "the append runs on the connection `{found}`, and Sourcery runs here only on \
+             `{expected}`; run it outside `using_connection`"
+        )
+    } else {
+        format!(
+            "the append runs on the connection `{found}`, and Sourcery runs here only on \
+             `{expected}`; run it outside `using_connection`, and if the tenancy package runs the \
+             tenant `{tenant}` on a database of its own, as Tenantry before 0.13 does, a database \
+             for each tenant needs a later release of Sourcery"
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn other_connection_names_the_fix_of_its_cause() {
+        let text = |tenant: &str, own_database| {
+            Error::OtherConnection {
+                tenant: tenant.to_owned(),
+                found: "tenant_acme".to_owned(),
+                expected: "app".to_owned(),
+                own_database,
+            }
+            .to_string()
+        };
+        assert!(
+            text("acme", true).ends_with(
+                "and the tenant `acme` has a database of its own on the connection \
+                 `tenant_acme`; a database for each tenant needs a later release of Sourcery"
+            ),
+            "{}",
+            text("acme", true)
+        );
+        assert_eq!(
+            text("", false),
+            "the append runs on the connection `tenant_acme`, and Sourcery runs here only on \
+             `app`; run it outside `using_connection`"
+        );
+        assert!(
+            text("acme", false).ends_with(
+                "run it outside `using_connection`, and if the tenancy package runs the tenant \
+                 `acme` on a database of its own, as Tenantry before 0.13 does, a database for \
+                 each tenant needs a later release of Sourcery"
+            ),
+            "{}",
+            text("acme", false)
+        );
+    }
 }

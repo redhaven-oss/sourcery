@@ -523,3 +523,98 @@ async fn snapshot_isolation() -> laravel::Result<bool> {
         .await?;
     Ok(on == Some(1))
 }
+
+/// Tenantry 0.12.1 has no `visits`, so the poller can't run work in its tenants. A visit fails
+/// with `NoVisits`, counts as a failed visit, and waits longer before the next. The 5th failure in
+/// a row is reported as `VisitFailing`, which names the package.
+#[laravel::test]
+async fn with_tenantry_0_12_a_visit_of_a_tenant_fails_with_no_visits_and_counts() {
+    static REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let deployment = Deployment::new("visits", Mode::OneDatabase);
+    let app = deployment.app(|app| {
+        app.with_errors(|errors, _| {
+            errors.report::<redhaven_sourcery::Error>(|error| {
+                REPORTED.lock().unwrap().push(error.to_string());
+            });
+        })
+    });
+    let ticks = app.clone();
+    deployment
+        .run(app, async || {
+            create_acme_and_globex().await?;
+            run(tenant_id("acme"), || execute::<Order>(100)).await?;
+            db::table("sourcery_signals")
+                .update(laravel::db::values! { attempts: 4_i32 })
+                .await?;
+            let poller = redhaven_sourcery::__private::Poller::clone(
+                &*ticks
+                    .resolve::<redhaven_sourcery::__private::Poller>()
+                    .await,
+            );
+            poller
+                .lease_at(std::time::Instant::now(), Duration::ZERO)
+                .await?;
+            ticks.tick("sourcery:slot:0").await?;
+
+            let signals: Vec<(i64, i32)> = db::table("sourcery_signals")
+                .select(["not_before", "attempts"])
+                .filter(col("tenant_id").eq("acme"))
+                .get()
+                .await?;
+            let [(not_before, attempts)] = signals[..] else {
+                panic!("the failed visit leaves one signal: {signals:?}");
+            };
+            assert_eq!(attempts, 5);
+            assert!(not_before > 0);
+            let reported = REPORTED.lock().unwrap().clone();
+            assert!(
+                reported
+                    .iter()
+                    .any(|error| error.contains("the tenant `acme` failed 5 times")
+                        && error.contains("can't run background work in its tenants")),
+                "{reported:?}"
+            );
+            Ok(())
+        })
+        .await;
+}
+
+/// Tenantry 0.12.1 runs a tenant with a database of its own on another connection, and its
+/// `redhaven_tenant::connection()` is `None`. So Sourcery refuses the append because it runs on
+/// another connection than the application's default, before any SQL.
+#[laravel::test]
+async fn with_tenantry_0_12_an_append_in_a_tenant_with_a_database_of_its_own_is_refused() {
+    let deployment = Deployment::new("refused", Mode::DatabaseForEachTenant);
+    deployment
+        .run(deployment.app(|app| app), async || {
+            create_acme_and_globex().await?;
+            let refused = run(tenant_id("acme"), || execute::<Order>(100)).await;
+
+            let error = refused.unwrap_err();
+            assert!(
+                matches!(
+                    sourcery(&error),
+                    redhaven_sourcery::Error::OtherConnection { tenant, expected, own_database: false, .. }
+                        if tenant == "acme" && expected == "app"
+                ),
+                "{error}"
+            );
+            assert!(
+                sourcery(&error).to_string().ends_with(
+                    "run it outside `using_connection`, and if the tenancy package runs the tenant \
+                     `acme` on a database of its own, as Tenantry before 0.13 does, a database for \
+                     each tenant needs a later release of Sourcery"
+                ),
+                "{error}"
+            );
+            assert_eq!(run(tenant_id("acme"), || rows("order")).await?, NONE);
+            assert_eq!(central(|| rows("order")).await?, NONE);
+            let signals: Vec<String> = db::table("sourcery_signals").pluck("tenant_id").await?;
+            assert!(signals.is_empty(), "the refused append signals nothing");
+            assert_eq!(run(tenant_id("acme"), state::<Order>).await?.total, 0);
+            central(|| execute::<Plan>(20)).await?;
+            assert_eq!(central(|| rows("plan")).await?, [row("", 1)]);
+            Ok(())
+        })
+        .await;
+}

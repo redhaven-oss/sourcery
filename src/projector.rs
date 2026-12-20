@@ -4,9 +4,9 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::task::Poll;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use laravel::db::{self, DatabaseError, Driver, ErrorKind, Raw, col, values};
+use laravel::db::{self, DatabaseError, Driver, ErrorKind, QueryError, Raw, col, values};
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
 
@@ -16,6 +16,7 @@ use crate::order::{self, Limits, Ordered};
 use crate::tenant::{CHECKPOINTS, COLUMN, Tenant};
 
 const MOST_ATTEMPTS: u32 = 10;
+const IDLE: Duration = Duration::from_secs(10);
 const FIRST_WAIT_MILLISECONDS: i64 = 1_000;
 const LONGEST_WAIT_MILLISECONDS: i64 = 300_000;
 const LONGEST_ERROR: usize = 1_000;
@@ -23,6 +24,8 @@ const MARIADB_SNAPSHOT_CONFLICT: u16 = 1020;
 const POSTGRES_CLASSES_OF_RESOURCES_AND_THE_SYSTEM: [&str; 2] = ["53", "58"];
 const MYSQL_DISK_FULL_OUT_OF_MEMORY_TABLE_FULL: [u16; 3] = [1021, 1041, 1114];
 const MARIADB_CONNECTION_KILLED: u16 = 1927;
+const POSTGRES_LOCK_NOT_AVAILABLE: &str = "55P03";
+const MYSQL_LOCK_WAIT_TIMEOUT: u16 = 1205;
 const SQLITE_NOMEM_IOERR_FULL: [i32; 3] = [7, 10, 13];
 const SQLITE_PRIMARY_CODE: i32 = 0xff;
 
@@ -72,6 +75,10 @@ impl Projector {
     #[must_use]
     pub const fn new(name: &'static str, handle: Handle, at: &'static str) -> Self {
         Self { name, handle, at }
+    }
+
+    pub(crate) const fn name(&self) -> &'static str {
+        self.name
     }
 }
 
@@ -222,14 +229,35 @@ pub enum Ended {
 }
 
 enum Round {
-    Moved { events: u64, full: bool },
-    Ended { events: u64, end: Ended },
+    Moved {
+        events: u64,
+        full: bool,
+    },
+    Ended {
+        events: u64,
+        end: Ended,
+        wait: i64,
+        failure: Option<laravel::Error>,
+    },
 }
 
 enum Batch {
     Handled { events: u64, position: i64 },
     NotInOrder(Error),
     Ended(Ended),
+    Waits(i64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Waits {
+    Kept,
+    Ignored,
+}
+
+pub(crate) struct Part {
+    pub(crate) ran: Ran,
+    pub(crate) wait: i64,
+    pub(crate) failure: Option<laravel::Error>,
 }
 
 #[derive(Default)]
@@ -266,7 +294,9 @@ struct Checkpoint {
 /// When the handler fails at an event, the events before it commit with their checkpoint, and the
 /// failure goes to the checkpoint in a transaction of its own. The next attempt waits 1 second,
 /// then 2, 4, and so on, up to 5 minutes. After 10 attempts, the projector stops for the tenant,
-/// and `laravel::report` gets [`Error::ProjectorStopped`], once.
+/// and `laravel::report` gets [`Error::ProjectorStopped`], once. A lock wait past the database's
+/// timeout counts the same way, and never stops the projector: another transaction held a row,
+/// and the handler is not at fault.
 ///
 /// # Errors
 ///
@@ -275,6 +305,10 @@ struct Checkpoint {
 /// insert of the checkpoint waits past the lock wait timeout. Each round that fails changes
 /// nothing.
 pub async fn run(projector: &str, limits: Limits) -> laravel::Result<Ran> {
+    Ok(run_in(projector, limits, Waits::Kept).await?.ran)
+}
+
+pub(crate) async fn run_in(projector: &str, limits: Limits, waits: Waits) -> laravel::Result<Part> {
     if db::in_transaction()? {
         return Err(Error::ProjectorInTransaction.into());
     }
@@ -282,37 +316,50 @@ pub async fn run(projector: &str, limits: Limits) -> laravel::Result<Ran> {
     let tenant = Tenant::current(Work::Projector(projector.name))?;
     let tenant = tenant.as_str();
     let started = Instant::now();
-    let mut ran = Ran {
-        events: 0,
-        end: Ended::Done,
+    let mut part = Part {
+        ran: Ran {
+            events: 0,
+            end: Ended::Done,
+        },
+        wait: 0,
+        failure: None,
     };
-    if !exists(tenant, projector.name).await? {
-        let created = create(tenant, projector.name).await.map(|()| true);
-        if !unless_busy(created, false)? {
-            ran.end = Ended::Busy;
-            return Ok(ran);
-        }
-    }
-    for _ in 0..limits.rounds() {
-        match round(projector, tenant, limits.events()).await? {
+    for n in 0..limits.rounds() {
+        let round = if n == 0 {
+            first_round(projector, tenant, limits.events(), waits).await?
+        } else {
+            Some(round(projector, tenant, limits.events(), waits).await?)
+        };
+        let Some(round) = round else {
+            part.ran.end = Ended::Busy;
+            return Ok(part);
+        };
+        match round {
             Round::Moved { events, full } => {
-                ran.events += events;
+                part.ran.events += events;
                 if !full {
-                    return Ok(ran);
+                    return Ok(part);
                 }
             }
-            Round::Ended { events, end } => {
-                ran.events += events;
-                ran.end = end;
-                return Ok(ran);
+            Round::Ended {
+                events,
+                end,
+                wait,
+                failure,
+            } => {
+                part.ran.events += events;
+                part.ran.end = end;
+                part.wait = wait;
+                part.failure = failure;
+                return Ok(part);
             }
         }
         if started.elapsed() >= limits.time() {
             break;
         }
     }
-    ran.end = Ended::Limits;
-    Ok(ran)
+    part.ran.end = Ended::Limits;
+    Ok(part)
 }
 
 /// Clears the failure and the stop of the projector with the stored name `projector` for the
@@ -388,29 +435,73 @@ async fn clear(projector: &str, from_0: bool) -> laravel::Result<()> {
     Ok(())
 }
 
-async fn round(projector: &'static Projector, tenant: &str, events: u64) -> laravel::Result<Round> {
+async fn first_round(
+    projector: &'static Projector,
+    tenant: &str,
+    events: u64,
+    waits: Waits,
+) -> laravel::Result<Option<Round>> {
+    let first = round(projector, tenant, events, waits).await?;
+    let none = matches!(
+        first,
+        Round::Ended {
+            events: 0,
+            end: Ended::Held,
+            wait: 0,
+            failure: None,
+        }
+    );
+    if !none || exists(tenant, projector.name).await? {
+        return Ok(Some(first));
+    }
+    let created = create(tenant, projector.name).await.map(|()| true);
+    if !unless_busy(created, false)? {
+        return Ok(None);
+    }
+    Ok(Some(round(projector, tenant, events, waits).await?))
+}
+
+async fn round(
+    projector: &'static Projector,
+    tenant: &str,
+    events: u64,
+    waits: Waits,
+) -> laravel::Result<Round> {
     let mut limit = events;
     let mut expected = None;
-    let mut failure = None;
+    let mut failure: Option<(laravel::Error, Stops)> = None;
     let mut unknown = None;
     let mut moved = 0;
-    let driver = db::default_connection()?.driver();
+    let connection = db::default_connection()?;
+    let (driver, connection) = (connection.driver(), connection.name().to_owned());
     loop {
         let mut seen = Seen::default();
+        let opened = Instant::now();
         let done = db::transaction(async |_| {
-            round_of(projector, tenant, limit, expected, &mut seen).await
+            round_of(projector, tenant, limit, expected, waits, &mut seen).await
         })
         .await;
-        let ended = |end| Round::Ended { events: moved, end };
+        let ended = |end| Round::Ended {
+            events: moved,
+            end,
+            wait: 0,
+            failure: None,
+        };
         let error = match unless_busy(done, Batch::Ended(Ended::Busy)) {
             Ok(Batch::Handled {
                 events: handled,
                 position,
             }) => {
                 moved += handled;
-                if let Some((failure, stop)) = failure {
-                    let end = record(projector, tenant, position, failure, stop).await?;
-                    return Ok(Round::Ended { events: moved, end });
+                if let Some((failure, stops)) = failure {
+                    let (end, wait) =
+                        record(projector, tenant, position, failure.to_string(), stops).await?;
+                    return Ok(Round::Ended {
+                        events: moved,
+                        end,
+                        wait,
+                        failure: Some(failure),
+                    });
                 }
                 if unknown.is_some() && handled == 1 && moved < events {
                     expected = Some(position);
@@ -431,20 +522,27 @@ async fn round(projector: &'static Projector, tenant: &str, events: u64) -> lara
                 }
                 return Ok(ended(end));
             }
+            Ok(Batch::Waits(wait)) => {
+                return Ok(Round::Ended {
+                    events: moved,
+                    end: Ended::Waits,
+                    wait,
+                    failure: None,
+                });
+            }
             Err(error) => error,
         };
-        let Some(start) = seen.start.filter(|_| !of_the_environment(&error, driver)) else {
+        let Some(start) = seen.start else {
             return Err(error);
         };
-        let stop = matches!(
-            error.downcast_ref::<Error>(),
-            Some(Error::Gap { .. } | Error::EventOfNoAggregate { .. })
-        );
+        let error = counted(error, driver, &connection, opened.elapsed())?;
+        let stops = stops(&error, driver);
+        let stop = stops == Stops::Now;
         match seen.failed {
             Some(before) if before > 0 => {
                 limit = before;
                 expected = Some(start);
-                failure = Some((error.to_string(), stop));
+                failure = Some((error, stops));
             }
             None if !stop && limit > 1 => {
                 limit = 1;
@@ -453,12 +551,17 @@ async fn round(projector: &'static Projector, tenant: &str, events: u64) -> lara
                 unknown = Some((start, bounded(&error.to_string())));
             }
             _ => {
-                let error = bounded(&error.to_string());
-                let end = record(projector, tenant, start, error.clone(), stop).await?;
+                let text = bounded(&error.to_string());
+                let (end, wait) = record(projector, tenant, start, text.clone(), stops).await?;
                 if end == Ended::Held && seen.failed.is_none() && !stop {
-                    unknown_commit(projector, tenant, start, error);
+                    unknown_commit(projector, tenant, start, text);
                 }
-                return Ok(ended(end));
+                return Ok(Round::Ended {
+                    events: moved,
+                    end,
+                    wait,
+                    failure: Some(error),
+                });
             }
         }
     }
@@ -469,8 +572,10 @@ async fn round_of(
     tenant: &str,
     events: u64,
     expected: Option<i64>,
+    waits: Waits,
     seen: &mut Seen,
 ) -> laravel::Result<Batch> {
+    order::first_of_round().await?;
     let Some(checkpoint) = lock(tenant, projector.name).await? else {
         return Ok(Batch::Ended(Ended::Held));
     };
@@ -493,8 +598,11 @@ async fn round_of(
             .await?;
         return Ok(Batch::NotInOrder(report));
     }
-    if waits(checkpoint.next_attempt_at, checkpoint.clock) {
-        return Ok(Batch::Ended(Ended::Waits));
+    if waits == Waits::Kept && wait_left(checkpoint.next_attempt_at, checkpoint.clock) > 0 {
+        return Ok(Batch::Waits(wait_left(
+            checkpoint.next_attempt_at,
+            checkpoint.clock,
+        )));
     }
     if expected.is_some_and(|expected| expected != start) {
         return Ok(Batch::Ended(Ended::Held));
@@ -597,20 +705,25 @@ async fn record(
     tenant: &str,
     after: i64,
     failure: String,
-    stop: bool,
-) -> laravel::Result<Ended> {
+    stops: Stops,
+) -> laravel::Result<(Ended, i64)> {
     let done = db::transaction(async |_| {
+        order::first_of_round().await?;
         let Some(checkpoint) = lock(tenant, projector.name).await? else {
-            return Ok((Ended::Held, None));
+            return Ok(((Ended::Held, 0), None));
         };
         if checkpoint.stopped {
-            return Ok((Ended::Stopped, None));
+            return Ok(((Ended::Stopped, 0), None));
         }
         if checkpoint.position != after {
-            return Ok((Ended::Held, None));
+            return Ok(((Ended::Held, 0), None));
         }
         let attempts = checkpoint.attempts + 1;
-        let stopped = stop || attempts >= MOST_ATTEMPTS;
+        let stopped = match stops {
+            Stops::Now => true,
+            Stops::After => attempts >= MOST_ATTEMPTS,
+            Stops::Never => false,
+        };
         let error = bounded(&failure);
         db::table(CHECKPOINTS)
             .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name))
@@ -622,7 +735,7 @@ async fn record(
             })
             .await?;
         if !stopped {
-            return Ok((Ended::Waits, None));
+            return Ok(((Ended::Waits, wait(attempts)), None));
         }
         let report = Error::ProjectorStopped {
             projector: projector.name,
@@ -631,14 +744,108 @@ async fn record(
             attempts,
             error,
         };
-        Ok((Ended::Stopped, Some(report)))
+        Ok(((Ended::Stopped, 0), Some(report)))
     })
     .await;
-    let (end, report) = unless_busy(done, (Ended::Busy, None))?;
+    let (end, report) = unless_busy(done, ((Ended::Busy, 0), None))?;
     if let Some(report) = report {
         laravel::report(report);
     }
     Ok(end)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    Outage,
+    Idle,
+    Handler,
+}
+
+fn fault(error: &laravel::Error, driver: Driver, connection: &str, open: Duration) -> Fault {
+    if !of_the_environment(error, driver) {
+        return Fault::Handler;
+    }
+    let ours = match error.downcast_ref::<QueryError>() {
+        Some(failed) => failed.query.connection == connection,
+        None => error
+            .chain()
+            .next()
+            .is_some_and(<dyn std::error::Error>::is::<DatabaseError>),
+    };
+    let lost = error
+        .downcast_ref::<DatabaseError>()
+        .is_some_and(|error| matches!(error, DatabaseError::Io(_)) || error.is_lost_connection());
+    match (ours, open >= IDLE && lost) {
+        (false, _) => Fault::Handler,
+        (true, true) => Fault::Idle,
+        (true, false) => Fault::Outage,
+    }
+}
+
+fn counted(
+    error: laravel::Error,
+    driver: Driver,
+    connection: &str,
+    open: Duration,
+) -> laravel::Result<laravel::Error> {
+    match fault(&error, driver, connection, open) {
+        Fault::Outage => Err(error),
+        Fault::Idle => Ok(laravel::Error::msg(idle(&error))),
+        Fault::Handler => Ok(error),
+    }
+}
+
+fn idle(error: &laravel::Error) -> String {
+    format!(
+        "the round sat {} s between statements, and the database ended its session: the handler \
+         awaited other work for that long inside the round; {error}",
+        IDLE.as_secs()
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stops {
+    Now,
+    After,
+    Never,
+}
+
+fn stops(error: &laravel::Error, driver: Driver) -> Stops {
+    if matches!(
+        error.downcast_ref::<Error>(),
+        Some(Error::Gap { .. } | Error::EventOfNoAggregate { .. })
+    ) {
+        return Stops::Now;
+    }
+    let lock_wait = error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error)
+        .is_some_and(|server| {
+            lock_wait_timeout(
+                driver,
+                server.kind,
+                server.code.as_deref(),
+                server.mysql_errno,
+            )
+        });
+    if lock_wait {
+        Stops::Never
+    } else {
+        Stops::After
+    }
+}
+
+fn lock_wait_timeout(
+    driver: Driver,
+    kind: ErrorKind,
+    code: Option<&str>,
+    number: Option<u16>,
+) -> bool {
+    match driver {
+        Driver::Postgres => code == Some(POSTGRES_LOCK_NOT_AVAILABLE),
+        Driver::MySql | Driver::MariaDb => number == Some(MYSQL_LOCK_WAIT_TIMEOUT),
+        Driver::Sqlite => kind == ErrorKind::Busy,
+    }
 }
 
 fn unless_busy<T>(done: laravel::Result<T>, busy: T) -> laravel::Result<T> {
@@ -646,6 +853,23 @@ fn unless_busy<T>(done: laravel::Result<T>, busy: T) -> laravel::Result<T> {
         Err(error) if ended_the_transaction(&error) => Ok(busy),
         done => done,
     }
+}
+
+pub(crate) async fn stopped_at(projector: &'static str) -> laravel::Result<Error> {
+    let tenant = Tenant::current(Work::Projector(projector))?;
+    let row: Option<(i64, i32, Option<String>)> = db::table(CHECKPOINTS)
+        .select(["position", "attempts", "last_error"])
+        .filter(col(COLUMN).eq(tenant.as_str()) & col("projector").eq(projector))
+        .first()
+        .await?;
+    let (position, attempts, error) = row.unwrap_or((0, 0, None));
+    Ok(Error::ProjectorStopped {
+        projector,
+        tenant: tenant.as_str().to_owned(),
+        position,
+        attempts: u32::try_from(attempts)?,
+        error: error.unwrap_or_default(),
+    })
 }
 
 async fn lock(tenant: &str, projector: &str) -> laravel::Result<Option<Checkpoint>> {
@@ -676,7 +900,7 @@ async fn lock(tenant: &str, projector: &str) -> laravel::Result<Option<Checkpoin
     }))
 }
 
-fn clock(driver: Driver) -> Raw {
+pub(crate) fn clock(driver: Driver) -> Raw {
     match driver {
         Driver::Postgres => {
             db::raw!("CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)")
@@ -723,18 +947,18 @@ fn bounded(error: &str) -> String {
     error.chars().take(LONGEST_ERROR).collect()
 }
 
-fn waits(next_attempt_at: Option<i64>, clock: i64) -> bool {
-    next_attempt_at.is_some_and(|at| at > clock)
+fn wait_left(next_attempt_at: Option<i64>, clock: i64) -> i64 {
+    next_attempt_at.map_or(0, |at| at.saturating_sub(clock).max(0))
 }
 
-fn wait(attempts: u32) -> i64 {
+pub(crate) fn wait(attempts: u32) -> i64 {
     let doublings = attempts.saturating_sub(1).min(31);
     FIRST_WAIT_MILLISECONDS
         .saturating_mul(1_i64 << doublings)
         .min(LONGEST_WAIT_MILLISECONDS)
 }
 
-fn of_the_environment(error: &laravel::Error, driver: Driver) -> bool {
+pub(crate) fn of_the_environment(error: &laravel::Error, driver: Driver) -> bool {
     error
         .downcast_ref::<DatabaseError>()
         .is_some_and(|error| match error {
@@ -776,7 +1000,7 @@ fn of_the_server(driver: Driver, kind: ErrorKind, code: Option<&str>, number: Op
     }
 }
 
-fn ended_the_transaction(error: &laravel::Error) -> bool {
+pub(crate) fn ended_the_transaction(error: &laravel::Error) -> bool {
     error
         .downcast_ref::<DatabaseError>()
         .and_then(DatabaseError::as_server_error)
@@ -791,6 +1015,41 @@ fn ends_the_transaction(kind: ErrorKind, number: Option<u16>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_wait_timeout_is_55p03_1205_or_sqlite_s_busy() {
+        use ErrorKind::{Busy, Other};
+        assert!(lock_wait_timeout(
+            Driver::Postgres,
+            Other,
+            Some("55P03"),
+            None
+        ));
+        assert!(!lock_wait_timeout(
+            Driver::Postgres,
+            Other,
+            Some("57014"),
+            None
+        ));
+        assert!(!lock_wait_timeout(
+            Driver::Postgres,
+            Other,
+            None,
+            Some(1205)
+        ));
+        for driver in [Driver::MySql, Driver::MariaDb] {
+            assert!(lock_wait_timeout(driver, Other, Some("HY000"), Some(1205)));
+            assert!(!lock_wait_timeout(driver, Other, Some("55P03"), Some(1213)));
+            assert!(!lock_wait_timeout(driver, Busy, None, None));
+        }
+        assert!(lock_wait_timeout(Driver::Sqlite, Busy, Some("5"), None));
+        assert!(!lock_wait_timeout(
+            Driver::Sqlite,
+            Other,
+            Some("55P03"),
+            Some(1205)
+        ));
+    }
 
     #[test]
     fn each_wait_is_twice_the_last_from_a_second_up_to_five_minutes() {
@@ -808,10 +1067,64 @@ mod tests {
 
     #[test]
     fn the_next_attempt_may_start_at_its_time_since_the_checkpoint_says_when_it_may_start() {
-        assert!(waits(Some(1_001), 1_000));
-        assert!(!waits(Some(1_000), 1_000));
-        assert!(!waits(Some(999), 1_000));
-        assert!(!waits(None, 1_000));
+        assert_eq!(wait_left(Some(1_001), 1_000), 1);
+        assert_eq!(wait_left(Some(4_000), 1_000), 3_000);
+        assert_eq!(wait_left(Some(1_000), 1_000), 0);
+        assert_eq!(wait_left(Some(999), 1_000), 0);
+        assert_eq!(wait_left(None, 1_000), 0);
+        assert_eq!(wait_left(Some(i64::MIN), i64::MAX), 0);
+    }
+
+    #[test]
+    fn only_a_failure_of_the_round_s_own_connection_is_an_outage_and_one_after_10_s_is_an_idle_round()
+     {
+        let reset = || {
+            laravel::Error::from(DatabaseError::Io(std::io::Error::from(
+                std::io::ErrorKind::ConnectionReset,
+            )))
+        };
+        let full = || laravel::Error::from(DatabaseError::PoolClosed);
+        let short = Duration::from_millis(9_999);
+        let slot = "sourcery_visit_0_0";
+        let fault = |error, open| fault(&error, Driver::Postgres, slot, open);
+        let broken = || {
+            laravel::Error::from(DatabaseError::Io(std::io::Error::other(
+                "Packets out of sync",
+            )))
+        };
+        assert_eq!(fault(reset(), short), Fault::Outage);
+        assert_eq!(fault(reset(), IDLE), Fault::Idle);
+        assert_eq!(
+            fault(broken(), IDLE),
+            Fault::Idle,
+            "an Io error of the round's own connection after 10 s is the idle limit, though \
+             `laravel::db` doesn't call it lost, as MySQL's packets out of sync"
+        );
+        assert_eq!(fault(broken(), short), Fault::Outage);
+        assert_eq!(fault(full(), IDLE), Fault::Outage);
+        assert_eq!(
+            fault(reset().context("couldn't connect to database `down`"), IDLE),
+            Fault::Handler
+        );
+        assert_eq!(
+            fault(laravel::Error::msg("the handler fails"), short),
+            Fault::Handler
+        );
+        assert_eq!(
+            counted(full(), Driver::Postgres, slot, IDLE)
+                .expect_err("an outage")
+                .to_string(),
+            "the database pool is closed"
+        );
+        let idle = counted(reset(), Driver::Postgres, slot, IDLE).expect("counts");
+        assert!(
+            idle.to_string()
+                .starts_with("the round sat 10 s between statements"),
+            "{idle}"
+        );
+        let other =
+            counted(full().context("elsewhere"), Driver::Postgres, slot, short).expect("counts");
+        assert_eq!(other.to_string(), "elsewhere: the database pool is closed");
     }
 
     const DRIVERS: [Driver; 4] = [

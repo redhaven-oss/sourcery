@@ -64,6 +64,9 @@ fn configure() -> ApplicationBuilder {
     };
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(redhaven_sourcery::SourceryServiceProvider);
+        })
         .with_migrations(migrations())
         .with_config(move |config, _| {
             config.database.default = "app".into();

@@ -20,7 +20,7 @@ laravel-rust = { version = "0.4", default-features = false, features = [
     "database-sqlite",
 ] }
 redhaven-sourcery = { path = ".." }
-redhaven-tenant = "1"
+redhaven-tenant = "1.1"
 redhaven-tenantry = "=0.12.0"
 serde = { version = "1", features = ["derive"] }
 
