@@ -409,3 +409,64 @@ impl Level {
         }
     }
 }
+
+/// The locks that the transactions of the application's database wait for: on PostgreSQL, the
+/// `wait_event` of each, such as `advisory` or `tuple`; on MySQL and MariaDB, the table of each.
+pub async fn lock_waits() -> laravel::Result<BTreeSet<String>> {
+    let connection = db::default_connection()?;
+    if connection.driver() == Driver::Postgres {
+        let sql = "SELECT CAST(wait_event AS TEXT) FROM pg_stat_activity \
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        let waiting = connection.query(sql).select_as::<String>().await?;
+        return Ok(waiting.into_iter().collect());
+    }
+    let status: Vec<(String, String, String)> = connection
+        .query("SHOW ENGINE INNODB STATUS")
+        .select_as()
+        .await?;
+    let database = connection
+        .query("SELECT CAST(DATABASE() AS CHAR)")
+        .scalar::<String>()
+        .await?
+        .unwrap_or_default();
+    let ours = format!("table `{database}`.`");
+    let mut tables = BTreeSet::new();
+    for (.., status) in &status {
+        let transactions = status.split("\nTRANSACTIONS\n").nth(1).unwrap_or_default();
+        for transaction in transactions.split("---TRANSACTION") {
+            let Some((_, waiting)) = transaction.split_once("FOR THIS LOCK TO BE GRANTED") else {
+                continue;
+            };
+            if let Some((_, table)) = waiting.split_once(&ours) {
+                tables.insert(table.split('`').next().unwrap_or_default().to_owned());
+            }
+        }
+    }
+    Ok(tables)
+}
+
+/// What a transaction waits for while it waits for the gate of a tenant: an advisory lock on
+/// PostgreSQL, a row of `tenant_gates` on MySQL and MariaDB.
+pub fn the_gate(driver: Driver) -> BTreeSet<String> {
+    let lock = match driver {
+        Driver::Postgres => "advisory",
+        _ => "tenant_gates",
+    };
+    BTreeSet::from([lock.to_owned()])
+}
+
+/// Waits until a transaction waits for a lock, 2 seconds at most, and returns what the
+/// transactions wait for, as `lock_waits` says. The test fails when `delete` ends first.
+pub async fn until_a_lock_waits(
+    delete: &tokio::task::JoinHandle<laravel::Result<()>>,
+) -> laravel::Result<BTreeSet<String>> {
+    for _ in 0..2_000 {
+        let waits = lock_waits().await?;
+        if !waits.is_empty() {
+            return Ok(waits);
+        }
+        assert!(!delete.is_finished(), "the delete waits for no lock");
+        laravel::task::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    panic!("no transaction waits for a lock");
+}

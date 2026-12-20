@@ -416,16 +416,17 @@ async fn the_delete_of_a_tenant_waits_for_a_round_of_its_step_and_then_deletes_i
                 let (step, release) = hold_a_round_of_acme().await;
 
                 let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
-                laravel::task::sleep(Duration::from_millis(200)).await;
-                let waited = !delete.is_finished();
+                let waits = central(|| until_a_lock_waits(&delete)).await?;
                 release.notify_one();
                 let step = step.await?;
                 let deleted = delete.await?;
 
                 deleted.unwrap_or_else(|error| panic!("{mode:?}: {error}"));
-                assert!(
-                    waited,
-                    "the round held the tenant's gate, so the delete waits for it: {mode:?}"
+                assert_eq!(
+                    waits,
+                    the_gate(deployment.driver()),
+                    "the round's hold holds the tenant's gate, so the delete waits for it there, \
+                     and not at the head that the round locked: {mode:?}"
                 );
 
                 if mode == Mode::OneDatabase {

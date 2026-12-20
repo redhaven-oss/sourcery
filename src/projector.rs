@@ -377,8 +377,10 @@ pub(crate) async fn run_in(projector: &str, limits: Limits, waits: Waits) -> lar
 ///
 /// It updates the checkpoint, so it waits for a round that holds the checkpoint to end. When it
 /// updated the checkpoint, the tenancy package's hold is the last statement of its transaction,
-/// and it commits only when the hold gives `Yes`. A hold that fails with a serialization failure
-/// or MariaDB's error 1020 runs the transaction again, 3 times in all.
+/// and it commits only when the hold gives `Yes`. A deadlock, a serialization failure, or
+/// MariaDB's error 1020, of the hold or of the update, runs the transaction again, 3 times in all.
+/// So an update that waited for the delete of the tenant at REPEATABLE READ runs again, and finds
+/// no checkpoint.
 ///
 /// It works for the tenant of the scope that it runs in: the tenant's ID in a tenant's scope, and
 /// no tenant in central. Outside both, it is no tenant without a tenancy package, and
@@ -400,8 +402,10 @@ pub async fn restart(projector: &str) -> laravel::Result<()> {
 ///
 /// It updates the checkpoint, so it waits for a round that holds the checkpoint to end. When it
 /// updated the checkpoint, the tenancy package's hold is the last statement of its transaction,
-/// and it commits only when the hold gives `Yes`. A hold that fails with a serialization failure
-/// or MariaDB's error 1020 runs the transaction again, 3 times in all.
+/// and it commits only when the hold gives `Yes`. A deadlock, a serialization failure, or
+/// MariaDB's error 1020, of the hold or of the update, runs the transaction again, 3 times in all.
+/// So an update that waited for the delete of the tenant at REPEATABLE READ runs again, and finds
+/// no checkpoint.
 ///
 /// It works for the tenant of the scope that it runs in: the tenant's ID in a tenant's scope, and
 /// no tenant in central. Outside both, it is no tenant without a tenancy package, and

@@ -7,14 +7,16 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
 
 use common::*;
 use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::foundation::Application;
-use redhaven_sourcery::__private::{LIMITS, position, restart, round, run as project, start_over};
+use redhaven_sourcery::__private::{
+    End, Ended, LIMITS, position, restart, run as project, start_over,
+};
 use redhaven_sourcery::{Error, Reach, Recorded, Work, projector, stream};
 use redhaven_tenantry::{central, run, tenants};
 use tokio::sync::Notify;
@@ -116,59 +118,10 @@ async fn append(tenant: &str, total: u64) -> laravel::Result<()> {
     .await
 }
 
-/// Whether a transaction of the database waits for a lock: of a row of `table`, or of anything
-/// without a table. On PostgreSQL, the delete's first wait is for an advisory lock.
-async fn waits(table: Option<&str>) -> laravel::Result<bool> {
-    let connection = db::default_connection()?;
-    if connection.driver() == Driver::Postgres {
-        let sql = "SELECT CAST(query AS TEXT) FROM pg_stat_activity \
-                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
-        let waiting = connection.query(sql).select_as::<String>().await?;
-        return Ok(waiting
-            .iter()
-            .any(|query| table.is_none_or(|table| query.contains(table))));
-    }
-    let status: Vec<(String, String, String)> = connection
-        .query("SHOW ENGINE INNODB STATUS")
-        .select_as()
-        .await?;
-    let database = connection
-        .query("SELECT CAST(DATABASE() AS CHAR)")
-        .scalar::<String>()
-        .await?
-        .unwrap_or_default();
-    let ours = match table {
-        Some(table) => format!("`{database}`.`{table}`"),
-        None => format!("`{database}`."),
-    };
-    Ok(status.iter().any(|(.., status)| {
-        let transactions = status.split("\nTRANSACTIONS\n").nth(1).unwrap_or_default();
-        transactions
-            .split("---TRANSACTION")
-            .any(|transaction| transaction.contains("LOCK WAIT") && transaction.contains(&ours))
-    }))
-}
-
-/// Waits until a transaction waits for a lock, as `waits` says, 2 seconds at most. The test fails
-/// when the delete `delete` ends first.
-async fn until_the_delete_waits(
-    delete: &tokio::task::JoinHandle<laravel::Result<()>>,
-    table: Option<&str>,
-) -> laravel::Result<()> {
-    for _ in 0..2_000 {
-        if central(|| waits(table)).await? {
-            return Ok(());
-        }
-        assert!(!delete.is_finished(), "the delete waits for no lock");
-        laravel::task::sleep(Duration::from_millis(1)).await;
-    }
-    panic!("no transaction waits for a lock of {table:?}");
-}
-
-/// A transaction of central that holds the checkpoint of `a_held` of `tenant` until it is
-/// released. That row is the first that the delete of the tenant deletes: so the delete waits
-/// there, after it locked the tenant's gate and before it deleted anything.
-async fn hold_the_first_checkpoint(
+/// A transaction of central that holds the domain of `tenant` until it is released. The delete
+/// of the tenant deletes its domains last of its tables: so the delete waits there, after it
+/// locked the tenant's gate and deleted the rest of the tenant's rows.
+async fn hold_the_domain(
     tenant: &str,
 ) -> laravel::Result<(tokio::task::JoinHandle<laravel::Result<()>>, Arc<Notify>)> {
     let (holding, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
@@ -177,9 +130,9 @@ async fn hold_the_first_checkpoint(
         let tenant = tenant.to_owned();
         central(move || {
             db::transaction(async move |_| {
-                db::table("sourcery_checkpoints")
+                db::table("domains")
                     .select(["tenant_id"])
-                    .filter(col("tenant_id").eq(tenant.as_str()) & col("projector").eq("a_held"))
+                    .filter(col("tenant_id").eq(tenant.as_str()))
                     .lock_for_update()
                     .get::<(String,)>()
                     .await?;
@@ -193,33 +146,22 @@ async fn hold_the_first_checkpoint(
     Ok((task, release))
 }
 
-/// The checkpoint of `a_held`, which no projector has: the delete of `tenant` deletes it first.
-async fn add_the_first_checkpoint(tenant: &str) -> laravel::Result<()> {
-    let tenant = tenant.to_owned();
-    central(move || async move {
-        db::table("sourcery_checkpoints")
-            .insert(values! {
-                tenant_id: tenant.as_str(),
-                projector: "a_held",
-                position: 0_i64,
-                attempts: 0_i32,
-                stopped: false,
-            })
-            .await
-            .map(drop)
-    })
-    .await
-}
-
 /// Runs `writers` in `tenant` while Tenantry deletes the tenant: after the delete locked the
-/// tenant's gate, and before it deleted a row. Returns what each writer returned.
+/// tenant's gate and deleted its rows of Sourcery and `projected`, and before it commits. A
+/// writer that committed then without its hold would leave its rows. Returns what the writers
+/// returned.
 async fn during_the_delete<T>(
     tenant: &str,
     writers: impl AsyncFnOnce() -> laravel::Result<T>,
 ) -> laravel::Result<T> {
-    let (holder, release) = hold_the_first_checkpoint(tenant).await?;
+    let (holder, release) = hold_the_domain(tenant).await?;
     let delete = laravel::task::spawn(tenants::delete(tenant_id(tenant)));
-    until_the_delete_waits(&delete, Some("sourcery_checkpoints")).await?;
+    let waits = central(|| until_a_lock_waits(&delete)).await?;
+    let domains = match db::default_connection()?.driver() {
+        Driver::Postgres => "transactionid",
+        _ => "domains",
+    };
+    assert_eq!(waits, BTreeSet::from([domains.to_owned()]));
     let written = writers().await;
     release.notify_one();
     holder.await??;
@@ -248,8 +190,8 @@ fn held_back<T: std::fmt::Debug>(done: laravel::Result<T>, tenant: &str, work: W
 }
 
 #[laravel::test]
-async fn each_writer_during_the_delete_of_its_tenant_is_held_back_and_no_row_of_the_tenant_remains()
-{
+async fn each_writer_during_the_delete_of_its_tenant_writes_nothing_and_no_row_of_the_tenant_remains()
+ {
     let driver = Deployment::new("writers", Mode::OneDatabase).driver();
     if driver == Driver::Sqlite {
         // SQLite has one writer: the delete waits for the file, and no writer runs during it.
@@ -264,7 +206,6 @@ async fn each_writer_during_the_delete_of_its_tenant_is_held_back_and_no_row_of_
                 central(create_projected).await?;
                 for tenant in ["acme", "globex"] {
                     create(tenant).await?;
-                    add_the_first_checkpoint(tenant).await?;
                     append(tenant, 1).await?;
                     run(tenant_id(tenant), || position(LIMITS)).await?;
                     for name in ["b_sales", "c_failing"] {
@@ -284,44 +225,46 @@ async fn each_writer_during_the_delete_of_its_tenant_is_held_back_and_no_row_of_
                 .await?;
                 let globex = rows("globex").await?;
 
-                during_the_delete("acme", async || {
+                let clears = during_the_delete("acme", async || {
                     let acme = || tenant_id("acme");
                     let order = Work::Projector;
                     held_back(append("acme", 4).await, "acme", Work::Stream("order"));
-                    held_back(run(acme(), || position(LIMITS)).await, "acme", Work::Order);
-                    held_back(
-                        run(acme(), || project("b_sales", LIMITS)).await,
-                        "acme",
-                        order("b_sales"),
-                    );
                     held_back(
                         run(acme(), || project("d_new", LIMITS)).await,
                         "acme",
                         order("d_new"),
                     );
-                    held_back(
-                        run(acme(), || project("c_failing", LIMITS)).await,
-                        "acme",
-                        order("c_failing"),
+                    let positioned = run(acme(), || position(LIMITS)).await?;
+                    assert_eq!(
+                        (positioned.events, positioned.end),
+                        (0, End::Held),
+                        "the delete holds the head"
                     );
-                    held_back(
-                        run(acme(), || restart("c_failing")).await,
-                        "acme",
-                        order("c_failing"),
-                    );
-                    held_back(
-                        run(acme(), || start_over("b_sales")).await,
-                        "acme",
-                        order("b_sales"),
-                    );
-                    held_back(
-                        run(acme(), redhaven_sourcery::testing::project).await,
-                        "acme",
-                        Work::Order,
-                    );
-                    Ok(())
+                    for name in ["b_sales", "c_failing"] {
+                        let ran = run(acme(), || project(name, LIMITS)).await?;
+                        assert_eq!(
+                            (ran.events, ran.end),
+                            (0, Ended::Held),
+                            "the delete holds the checkpoint of {name}"
+                        );
+                    }
+                    let error = run(acme(), redhaven_sourcery::testing::project)
+                        .await
+                        .expect_err("the delete holds the head");
+                    assert!(error.to_string().contains("stayed busy"), "{error}");
+                    let clears = [
+                        laravel::task::spawn(run(acme(), || restart("c_failing"))),
+                        laravel::task::spawn(run(acme(), || start_over("b_sales"))),
+                    ];
+                    Ok(clears)
                 })
                 .await?;
+                for clear in clears {
+                    clear.await?.expect(
+                        "a restart waits for the delete of its checkpoint, and then changes no \
+                         row and runs no hold",
+                    );
+                }
 
                 assert_eq!(rows("acme").await?, none(), "{level:?}");
                 assert_eq!(
@@ -348,7 +291,6 @@ async fn the_create_of_the_head_during_the_delete_of_its_tenant_is_held_back_and
             .run(deployment.app_at(level), async || {
                 central(create_projected).await?;
                 create("acme").await?;
-                add_the_first_checkpoint("acme").await?;
                 append("acme", 1).await?;
 
                 during_the_delete("acme", async || {
@@ -368,31 +310,8 @@ async fn the_create_of_the_head_during_the_delete_of_its_tenant_is_held_back_and
     }
 }
 
-/// An open transaction of the application in `acme` that appended and ran a round of the step,
-/// each with its hold, and that commits when it is released.
-async fn append_and_step_and_stay_open() -> (
-    tokio::task::JoinHandle<laravel::Result<redhaven_sourcery::__private::Round>>,
-    Arc<Notify>,
-) {
-    let (held, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let task = laravel::task::spawn({
-        let (held, release) = (Arc::clone(&held), Arc::clone(&release));
-        run(tenant_id("acme"), move || {
-            db::transaction(async move |_| {
-                stream::<Order>("7").execute(placed(3)).await?;
-                let moved = round(LIMITS).await?;
-                held.notify_one();
-                release.notified().await;
-                Ok(moved)
-            })
-        })
-    });
-    held.notified().await;
-    (task, release)
-}
-
 #[laravel::test]
-async fn the_delete_waits_for_a_joined_writer_that_held_and_then_deletes_its_rows() {
+async fn the_delete_waits_at_the_gate_for_a_joined_append_that_held_and_then_deletes_its_rows() {
     let driver = Deployment::new("joined", Mode::OneDatabase).driver();
     if driver == Driver::Sqlite {
         return;
@@ -405,22 +324,31 @@ async fn the_delete_waits_for_a_joined_writer_that_held_and_then_deletes_its_row
                 central(create_projected).await?;
                 create("acme").await?;
                 append("acme", 1).await?;
-                run(tenant_id("acme"), || position(LIMITS)).await?;
-                append("acme", 2).await?;
 
-                let (writer, release) = append_and_step_and_stay_open().await;
+                let (held, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+                let writer = laravel::task::spawn({
+                    let (held, release) = (Arc::clone(&held), Arc::clone(&release));
+                    run(tenant_id("acme"), move || {
+                        db::transaction(async move |_| {
+                            stream::<Order>("7").execute(placed(2)).await?;
+                            held.notify_one();
+                            release.notified().await;
+                            Ok(())
+                        })
+                    })
+                });
+                held.notified().await;
                 let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
-                until_the_delete_waits(&delete, None).await?;
+                let waits = central(|| until_a_lock_waits(&delete)).await?;
                 release.notify_one();
-                let round = writer.await??;
+                writer.await??;
                 delete.await??;
 
-                assert!(
-                    matches!(
-                        round,
-                        redhaven_sourcery::__private::Round::Moved { events: 2, .. }
-                    ),
-                    "{round:?}"
+                assert_eq!(
+                    waits,
+                    the_gate(driver),
+                    "{level:?}: the append's hold holds the gate, and no row of the append holds \
+                     the delete"
                 );
                 assert_eq!(rows("acme").await?, none(), "{level:?}");
                 Ok(())
