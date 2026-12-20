@@ -319,9 +319,11 @@
 //!   back. That holds when a panic unwinds, the default of Cargo's profiles. With
 //!   `panic = "abort"`, the panic ends the process. Its round rolls back, no attempt counts, and
 //!   each later run ends the process again at the event. The projector never stops.
-//! - A lock wait timeout in the handler is a failure, and counts. So is a statement that a timeout
-//!   or another session cancels, as PostgreSQL's 57014, MySQL's 1317 and 3024, and MariaDB's
-//!   1969.
+//! - A lock wait timeout in the handler is a failure, and counts, but it never stops the
+//!   projector: another transaction held the row, and the handler is not at fault. A lock wait
+//!   timeout is PostgreSQL's 55P03, MySQL's and MariaDB's 1205, and SQLite's `SQLITE_BUSY`. A
+//!   statement that a timeout or another session cancels is a failure, and counts, as PostgreSQL's
+//!   57014, MySQL's 1317 and 3024, and MariaDB's 1969.
 //!
 //! The time of the next attempt is the database's clock, which the round reads in its first
 //! statement. So no two machines compare their clocks. A jump of the database's clock makes one

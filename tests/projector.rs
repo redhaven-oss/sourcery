@@ -846,6 +846,63 @@ async fn a_deadlock_a_serialization_failure_and_mariadb_s_1020_end_the_round_as_
     .await;
 }
 
+#[laravel::test]
+async fn a_lock_wait_past_the_timeout_counts_on_the_checkpoint_and_never_stops_the_projector() {
+    deployed("projector_lock_wait", async || {
+        append::<Order>("lock_wait", "1", 3, false).await?;
+        drain("lock_wait").await?;
+        let base = common::unique_violation().await;
+        let timeout = || {
+            let mut server = base
+                .downcast_ref::<DatabaseError>()
+                .and_then(DatabaseError::as_server_error)
+                .expect("a database error")
+                .clone();
+            (server.kind, server.code, server.mysql_errno) = match driver() {
+                Driver::Postgres => (ErrorKind::Other, Some("55P03".to_owned()), None),
+                Driver::MySql | Driver::MariaDb => {
+                    (ErrorKind::Other, Some("HY000".to_owned()), Some(1205))
+                }
+                Driver::Sqlite => (ErrorKind::Busy, Some("5".to_owned()), None),
+            };
+            laravel::Error::from(DatabaseError::Database(server))
+        };
+        let next: Arc<Mutex<Option<laravel::Error>>> = Arc::new(Mutex::new(None));
+        db::manager().before_executing({
+            let next = Arc::clone(&next);
+            move |query| {
+                let sql = query.sql.to_ascii_lowercase().replace(['`', '"'], "");
+                if !sql.starts_with("insert into projected") {
+                    return Ok(());
+                }
+                next.lock().unwrap().take().map_or(Ok(()), Err)
+            }
+        });
+
+        for attempt in 1..=12 {
+            *next.lock().unwrap() = Some(timeout());
+            assert_eq!(
+                run("sales", "lock_wait", LIMITS).await?,
+                ran(0, Ended::Waits)
+            );
+            let checkpoint = checkpoint_of("lock_wait", "sales").await?;
+            assert_eq!(
+                (checkpoint.attempts, checkpoint.stopped),
+                (attempt, false),
+                "attempt {attempt}: a lock wait counts and never stops the projector"
+            );
+            time_passes("lock_wait", "sales").await?;
+        }
+        assert_eq!(
+            run("sales", "lock_wait", LIMITS).await?,
+            ran(3, Ended::Done)
+        );
+        assert_eq!(reported("lock_wait"), [] as [String; 0]);
+        Ok(())
+    })
+    .await;
+}
+
 /// The SQLSTATE, or SQLite's code, and the error number of MySQL and MariaDB, of an error.
 type Failed = (&'static str, Option<u16>);
 

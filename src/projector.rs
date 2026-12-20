@@ -23,6 +23,8 @@ const MARIADB_SNAPSHOT_CONFLICT: u16 = 1020;
 const POSTGRES_CLASSES_OF_RESOURCES_AND_THE_SYSTEM: [&str; 2] = ["53", "58"];
 const MYSQL_DISK_FULL_OUT_OF_MEMORY_TABLE_FULL: [u16; 3] = [1021, 1041, 1114];
 const MARIADB_CONNECTION_KILLED: u16 = 1927;
+const POSTGRES_LOCK_NOT_AVAILABLE: &str = "55P03";
+const MYSQL_LOCK_WAIT_TIMEOUT: u16 = 1205;
 const SQLITE_NOMEM_IOERR_FULL: [i32; 3] = [7, 10, 13];
 const SQLITE_PRIMARY_CODE: i32 = 0xff;
 
@@ -291,7 +293,9 @@ struct Checkpoint {
 /// When the handler fails at an event, the events before it commit with their checkpoint, and the
 /// failure goes to the checkpoint in a transaction of its own. The next attempt waits 1 second,
 /// then 2, 4, and so on, up to 5 minutes. After 10 attempts, the projector stops for the tenant,
-/// and `laravel::report` gets [`Error::ProjectorStopped`], once.
+/// and `laravel::report` gets [`Error::ProjectorStopped`], once. A lock wait past the database's
+/// timeout counts the same way, and never stops the projector: another transaction held a row,
+/// and the handler is not at fault.
 ///
 /// # Errors
 ///
@@ -436,7 +440,7 @@ async fn round(
 ) -> laravel::Result<Round> {
     let mut limit = events;
     let mut expected = None;
-    let mut failure: Option<(laravel::Error, bool)> = None;
+    let mut failure: Option<(laravel::Error, Stops)> = None;
     let mut unknown = None;
     let mut moved = 0;
     let driver = db::default_connection()?.driver();
@@ -458,9 +462,9 @@ async fn round(
                 position,
             }) => {
                 moved += handled;
-                if let Some((failure, stop)) = failure {
+                if let Some((failure, stops)) = failure {
                     let (end, wait) =
-                        record(projector, tenant, position, failure.to_string(), stop).await?;
+                        record(projector, tenant, position, failure.to_string(), stops).await?;
                     return Ok(Round::Ended {
                         events: moved,
                         end,
@@ -500,15 +504,13 @@ async fn round(
         let Some(start) = seen.start.filter(|_| !of_the_environment(&error, driver)) else {
             return Err(error);
         };
-        let stop = matches!(
-            error.downcast_ref::<Error>(),
-            Some(Error::Gap { .. } | Error::EventOfNoAggregate { .. })
-        );
+        let stops = stops(&error, driver);
+        let stop = stops == Stops::Now;
         match seen.failed {
             Some(before) if before > 0 => {
                 limit = before;
                 expected = Some(start);
-                failure = Some((error, stop));
+                failure = Some((error, stops));
             }
             None if !stop && limit > 1 => {
                 limit = 1;
@@ -518,7 +520,7 @@ async fn round(
             }
             _ => {
                 let text = bounded(&error.to_string());
-                let (end, wait) = record(projector, tenant, start, text.clone(), stop).await?;
+                let (end, wait) = record(projector, tenant, start, text.clone(), stops).await?;
                 if end == Ended::Held && seen.failed.is_none() && !stop {
                     unknown_commit(projector, tenant, start, text);
                 }
@@ -671,7 +673,7 @@ async fn record(
     tenant: &str,
     after: i64,
     failure: String,
-    stop: bool,
+    stops: Stops,
 ) -> laravel::Result<(Ended, i64)> {
     let done = db::transaction(async |_| {
         order::first_on_slot().await?;
@@ -685,7 +687,11 @@ async fn record(
             return Ok(((Ended::Held, 0), None));
         }
         let attempts = checkpoint.attempts + 1;
-        let stopped = stop || attempts >= MOST_ATTEMPTS;
+        let stopped = match stops {
+            Stops::Now => true,
+            Stops::After => attempts >= MOST_ATTEMPTS,
+            Stops::Never => false,
+        };
         let error = bounded(&failure);
         db::table(CHECKPOINTS)
             .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name))
@@ -714,6 +720,51 @@ async fn record(
         laravel::report(report);
     }
     Ok(end)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stops {
+    Now,
+    After,
+    Never,
+}
+
+fn stops(error: &laravel::Error, driver: Driver) -> Stops {
+    if matches!(
+        error.downcast_ref::<Error>(),
+        Some(Error::Gap { .. } | Error::EventOfNoAggregate { .. })
+    ) {
+        return Stops::Now;
+    }
+    let lock_wait = error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error)
+        .is_some_and(|server| {
+            lock_wait_timeout(
+                driver,
+                server.kind,
+                server.code.as_deref(),
+                server.mysql_errno,
+            )
+        });
+    if lock_wait {
+        Stops::Never
+    } else {
+        Stops::After
+    }
+}
+
+fn lock_wait_timeout(
+    driver: Driver,
+    kind: ErrorKind,
+    code: Option<&str>,
+    number: Option<u16>,
+) -> bool {
+    match driver {
+        Driver::Postgres => code == Some(POSTGRES_LOCK_NOT_AVAILABLE),
+        Driver::MySql | Driver::MariaDb => number == Some(MYSQL_LOCK_WAIT_TIMEOUT),
+        Driver::Sqlite => kind == ErrorKind::Busy,
+    }
 }
 
 fn unless_busy<T>(done: laravel::Result<T>, busy: T) -> laravel::Result<T> {
@@ -883,6 +934,41 @@ fn ends_the_transaction(kind: ErrorKind, number: Option<u16>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_wait_timeout_is_55p03_1205_or_sqlite_s_busy() {
+        use ErrorKind::{Busy, Other};
+        assert!(lock_wait_timeout(
+            Driver::Postgres,
+            Other,
+            Some("55P03"),
+            None
+        ));
+        assert!(!lock_wait_timeout(
+            Driver::Postgres,
+            Other,
+            Some("57014"),
+            None
+        ));
+        assert!(!lock_wait_timeout(
+            Driver::Postgres,
+            Other,
+            None,
+            Some(1205)
+        ));
+        for driver in [Driver::MySql, Driver::MariaDb] {
+            assert!(lock_wait_timeout(driver, Other, Some("HY000"), Some(1205)));
+            assert!(!lock_wait_timeout(driver, Other, Some("55P03"), Some(1213)));
+            assert!(!lock_wait_timeout(driver, Busy, None, None));
+        }
+        assert!(lock_wait_timeout(Driver::Sqlite, Busy, Some("5"), None));
+        assert!(!lock_wait_timeout(
+            Driver::Sqlite,
+            Other,
+            Some("55P03"),
+            Some(1205)
+        ));
+    }
 
     #[test]
     fn each_wait_is_twice_the_last_from_a_second_up_to_five_minutes() {
