@@ -1035,16 +1035,13 @@ mod tests {
 
     #[test]
     fn a_slot_with_nothing_to_do_sleeps_until_the_next_poll_or_its_deadline() {
-        let now = Instant::now();
+        let start = Instant::now();
+        let now = start + MS(500);
         let deadline = now + MS(1_000);
-        assert_eq!(pause(now, Some(now - MS(50)), deadline), MS(150));
+        assert_eq!(pause(now, Some(start + MS(450)), deadline), MS(150));
         assert_eq!(pause(now, None, deadline), MS(1_000));
         assert_eq!(pause(now, Some(now + MS(900)), deadline), MS(1_000));
-        assert_eq!(
-            pause(now, Some(now - MS(500)), deadline),
-            MS(1),
-            "a poll is due"
-        );
+        assert_eq!(pause(now, Some(start), deadline), MS(1), "a poll is due");
         assert_eq!(pause(deadline, None, deadline), MS(1));
     }
 
