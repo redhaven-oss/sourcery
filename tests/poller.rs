@@ -638,3 +638,68 @@ async fn the_poller_projects_an_append_with_no_call_of_the_test() {
         })
         .await;
 }
+
+#[laravel::test]
+async fn without_the_provider_state_and_execute_return_no_provider_before_any_sql() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            config.database.default = "app".into();
+            config.database.add_connection("app", common::memory());
+        })
+        .create();
+    app.scope(async || {
+        let state = stream::<Order>("7").state().await.err().unwrap();
+        let executed = stream::<Order>("7")
+            .execute(|order| order.place(1))
+            .await
+            .unwrap_err();
+        for error in [state, executed] {
+            assert!(
+                matches!(
+                    error.downcast_ref::<redhaven_sourcery::Error>(),
+                    Some(redhaven_sourcery::Error::NoProvider)
+                ),
+                "{error}"
+            );
+        }
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn a_signal_that_waits_is_not_due_until_its_time_and_one_past_5_minutes_is_due_at_once() {
+    let deployment = Deployment::new("poller_due");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            for tenant in ["waits", "clamped"] {
+                redhaven_tenant::enter(redhaven_tenant::Current::Tenant(tenant.into()), async {
+                    stream::<Order>("7").execute(|order| order.place(1)).await
+                })
+                .await?;
+            }
+            let now = clock().await?;
+            db::table("sourcery_signals")
+                .filter(col("tenant_id").eq("waits"))
+                .update(values! { not_before: now + 60_000 })
+                .await?;
+            db::table("sourcery_signals")
+                .filter(col("tenant_id").eq("clamped"))
+                .update(values! { not_before: now + 86_400_000 })
+                .await?;
+            take(&app).await;
+            slot(&app, 0).await;
+            slot(&app, 0).await;
+
+            assert_eq!(ran_for("waits"), [], "its signal waits a minute");
+            assert_eq!(signals("waits").await?, [(now + 60_000, 0)]);
+            assert_eq!(
+                ran_for("clamped").len(),
+                3,
+                "a signal more than 5 minutes ahead is due at the poll that reads from the start"
+            );
+            Ok(())
+        })
+        .await;
+}
