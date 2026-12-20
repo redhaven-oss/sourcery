@@ -1,0 +1,43 @@
+# The tests of the compile errors of Sourcery: each mistake in a projector or in the stored names of
+# events gives a message that names its fix. A doctest's `compile_fail` passes on any error, and
+# stable rustdoc doesn't check its error code. So `tests/messages.rs` checks each mistake of
+# `examples/mistakes.rs`, one feature at a time, and reads the message. Never published.
+[package]
+name = "redhaven-sourcery-compile-errors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The tests of the compile errors of Sourcery. Never published."
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# Each feature turns on one mistake of `examples/mistakes.rs`. `mistakes` builds only with one, so
+# `cargo test` and `cargo clippy --all-targets` of the workspace skip it.
+[features]
+mistakes = []
+recorded_by_value = ["mistakes"]
+recorded_str = ["mistakes"]
+returns_string = ["mistakes"]
+returns_u32 = ["mistakes"]
+returns_nothing = ["mistakes"]
+takes_self = ["mistakes"]
+one_event = ["mistakes"]
+event_of_no_aggregate = ["mistakes"]
+event_of_another_aggregate = ["mistakes"]
+fold_of_another_aggregate = ["mistakes"]
+given_of_another_aggregate = ["mistakes"]
+a_lifetime = ["mistakes"]
+
+[[example]]
+name = "mistakes"
+required-features = ["mistakes"]
+
+# Its library is empty, and needs nothing.
+[dev-dependencies]
+laravel-rust = { version = "0.4", default-features = false, features = ["database-sqlite"] }
+redhaven-sourcery = { path = ".." }
+serde = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true

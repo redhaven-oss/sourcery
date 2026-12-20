@@ -22,10 +22,7 @@ fn tenant(id: &str) -> Current {
 }
 
 /// Appends an event of `total` to the stream `7` of `A`, with the work in `scope`.
-async fn execute_in<A: Aggregate<Event = OrderEvent>>(
-    scope: Current,
-    total: u64,
-) -> laravel::Result<Executed> {
+async fn execute_in<A: Places>(scope: Current, total: u64) -> laravel::Result<Executed> {
     let work = async { stream::<A>("7").execute(placed::<A>(total)).await };
     redhaven_tenant::enter(scope, work).await
 }
@@ -36,7 +33,7 @@ async fn state_in<A: Aggregate>(scope: Current) -> laravel::Result<A> {
 }
 
 /// The errors of an `execute` and of a `state` of the stream `7` of `A`, with the work in `scope`.
-async fn refused<A: Aggregate<Event = OrderEvent>>(scope: Current) -> [laravel::Error; 2] {
+async fn refused<A: Places>(scope: Current) -> [laravel::Error; 2] {
     let executed = execute_in::<A>(scope.clone(), 1).await;
     let state = state_in::<A>(scope).await;
 
@@ -148,14 +145,24 @@ async fn an_aggregate_in_the_wrong_place_is_an_error_before_any_sql() -> laravel
     }
     for error in refused::<Order>(Current::Outside).await {
         assert!(
-            matches!(sourcery(&error), Error::Outside { aggregate: "order" }),
+            matches!(
+                sourcery(&error),
+                Error::Outside {
+                    work: redhaven_sourcery::Work::Stream("order")
+                }
+            ),
             "{error}"
         );
         errors.push(error);
     }
     for error in refused::<Plan>(Current::Outside).await {
         assert!(
-            matches!(sourcery(&error), Error::Outside { aggregate: "plan" }),
+            matches!(
+                sourcery(&error),
+                Error::Outside {
+                    work: redhaven_sourcery::Work::Stream("plan")
+                }
+            ),
             "{error}"
         );
         errors.push(error);
@@ -165,7 +172,7 @@ async fn an_aggregate_in_the_wrong_place_is_an_error_before_any_sql() -> laravel
             assert!(
                 matches!(
                     sourcery(&error),
-                    Error::InvalidTenant { aggregate: "order", length: found } if *found == length
+                    Error::InvalidTenant { work: redhaven_sourcery::Work::Stream("order"), length: found } if *found == length
                 ),
                 "{error}"
             );
@@ -186,14 +193,18 @@ async fn an_aggregate_in_the_wrong_place_is_an_error_before_any_sql() -> laravel
 #[test]
 fn each_error_of_the_tenant_says_what_happened_and_names_the_fix() {
     let messages = [
-        Error::Outside { aggregate: "order" },
+        Error::Outside {
+            work: redhaven_sourcery::Work::Stream("order"),
+        },
         Error::CentralInTenant { aggregate: "plan" },
         Error::TenantInCentral { aggregate: "order" },
         Error::InvalidTenant {
-            aggregate: "order",
+            work: redhaven_sourcery::Work::Stream("order"),
             length: 64,
         },
-        Error::UnknownScope { aggregate: "order" },
+        Error::UnknownScope {
+            work: redhaven_sourcery::Work::Stream("order"),
+        },
     ]
     .map(|error| error.to_string());
 
@@ -238,7 +249,12 @@ async fn a_task_that_loses_the_scope_is_outside_and_writes_nothing() -> laravel:
         for error in [executed, state] {
             let error = error.expect("the task is outside");
             assert!(
-                matches!(sourcery(&error), Error::Outside { aggregate: "order" }),
+                matches!(
+                    sourcery(&error),
+                    Error::Outside {
+                        work: redhaven_sourcery::Work::Stream("order")
+                    }
+                ),
                 "{error}"
             );
         }

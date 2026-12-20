@@ -94,13 +94,14 @@ jobs:
         env:
           SOURCERY_TEST_DATABASE: mariadb://root:secret@127.0.0.1:3307/sourcery
       # Without snapshot isolation, MariaDB's writers wait for each other, as on MySQL, so the tests of many writers run again,
-      # with the tests of the order, whose steps then wait for a writer where they failed at once.
+      # with the tests of the order, whose steps then wait for a writer where they failed at once,
+      # and of the projectors, whose handlers then wait for a writer where they ended as busy.
       # So do the tests with Tenantry, whose users often turn the setting off, as its tests ask.
       - name: Turn off snapshot isolation on MariaDB
         run: mysql -h 127.0.0.1 -P 3307 -uroot -psecret -e "SET GLOBAL innodb_snapshot_isolation = OFF"
-      - name: MariaDB without snapshot isolation, the tests of many writers, of the order, and with Tenantry
+      - name: MariaDB without snapshot isolation, the tests of many writers, of the order, of the projectors, of the load, and with Tenantry
         run: |
-          cargo test --test production --test tenants --test order --test order_model
+          cargo test --test production --test tenants --test order --test order_model --test projector --test load
           cargo test -p redhaven-sourcery-with-tenantry
         env:
           SOURCERY_TEST_DATABASE: mariadb://root:secret@127.0.0.1:3307/sourcery

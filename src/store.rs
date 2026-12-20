@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use laravel::db::{self, DatabaseError, ErrorKind, col, values};
 
-use crate::aggregate::{Aggregate, fold};
+use crate::aggregate::{Aggregate, Named, fold};
 use crate::error::Error;
 use crate::event::EventSet;
 use crate::order::{self, still_open};
@@ -16,7 +16,7 @@ const LONGEST_ID: usize = 255;
 const LONGEST_NAME: usize = 128;
 const PAUSE_MICROSECONDS: u64 = 4_000;
 
-/// Defines a migration's `migrate` function that creates Sourcery's four tables.
+/// Defines a migration's `migrate` function that creates Sourcery's five tables.
 ///
 /// Put the macro alone in a migration file of the application. The application's migrations then
 /// create the tables on the database that they run on:
@@ -65,6 +65,23 @@ const PAUSE_MICROSECONDS: u64 = 4_000;
 /// Its primary key is `tenant_id` and `position`, and a unique index on `tenant_id` and
 /// `event_id` gives each event one position. `sourcery_heads` holds the head of each tenant's
 /// order: its last position, in `position`. Its primary key is `tenant_id`.
+///
+/// `sourcery_checkpoints` holds the checkpoint of each projector in each tenant, as the
+/// [crate docs](crate#projectors) say:
+///
+/// | Column | Holds |
+/// | --- | --- |
+/// | `tenant_id` | The ID of the tenant |
+/// | `projector` | The projector's stored name, of 128 characters at most |
+/// | `position` | The last position that the projector passed, from 0 |
+/// | `event_id` | The ID of the event at `position`, or none at 0. A run checks it against the order |
+/// | `attempts` | How many times the handler failed at the event after `position` |
+/// | `last_error` | The error of the last failure, of 1000 characters at most |
+/// | `next_attempt_at` | When the next attempt may start, in milliseconds since 1970 by the database's clock |
+/// | `stopped` | Whether the projector stopped for the tenant |
+///
+/// Its primary key is `tenant_id` and `projector`, and `projector` compares each character
+/// exactly too.
 ///
 /// Each `tenant_id` has 63 characters at most, is empty for no tenant, and compares each character
 /// exactly. Sourcery names each table and its column `tenant_id` to the tenancy package, through
@@ -141,6 +158,24 @@ macro_rules! create_tables {
 
                     table.primary(["tenant_id"]);
                 })
+                .await?;
+            tx.schema()
+                .create("sourcery_checkpoints", |table| {
+                    table.charset("utf8mb4");
+                    tenant(table);
+                    let projector = table.string("projector").length(128);
+                    if let ::core::option::Option::Some(collation) = exact {
+                        projector.collation(collation);
+                    }
+                    table.big_integer("position");
+                    table.uuid("event_id").nullable();
+                    table.integer("attempts");
+                    table.string("last_error").length(1000).nullable();
+                    table.big_integer("next_attempt_at").nullable();
+                    table.boolean("stopped");
+
+                    table.primary(["tenant_id", "projector"]);
+                })
                 .await
         }
     };
@@ -185,6 +220,7 @@ macro_rules! create_tables {
 /// # }
 /// ```
 pub fn stream<A: Aggregate>(id: impl Display) -> Stream<A> {
+    let () = Named::<A>::CHECKED;
     Stream {
         id: id.to_string(),
         aggregate: PhantomData,

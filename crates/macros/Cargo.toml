@@ -3,7 +3,7 @@ name = "redhaven-sourcery-macros"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Internal to redhaven-sourcery, and not for direct use: the derives of events, `Event`, and of the events of an aggregate, `EventSet`."
+description = "Internal to redhaven-sourcery, and not for direct use: the derives of events, `Event`, and of the events of an aggregate, `EventSet`, and the attribute of a projector, `projector`."
 license.workspace = true
 repository.workspace = true
 keywords = ["laravel", "event-sourcing", "events", "macro"]
@@ -17,7 +17,7 @@ proc-macro = true
 [dependencies]
 proc-macro2 = "1"
 quote = "1"
-syn = "2"
+syn = { version = "2", features = ["full"] }
 
 [lints]
 workspace = true

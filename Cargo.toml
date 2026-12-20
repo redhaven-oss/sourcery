@@ -1,10 +1,11 @@
 # Each crate of `crates/` is a member, and a default member, so that `cargo test` runs its tests.
 # So is `with-tenantry`, which holds the tests of Sourcery with Tenantry, and is never published.
+# So is `compile-errors`, which holds the tests of the compile errors, and is never published.
 # `with-old-tenantry` holds the tests with Tenantry 0.12.0. It is a package of its own, with its
 # own lock file, and is never published either. `scripts/check` runs its tests.
 [workspace]
-members = ["crates/macros", "with-tenantry"]
-default-members = [".", "crates/macros", "with-tenantry"]
+members = ["crates/macros", "compile-errors", "with-tenantry"]
+default-members = [".", "crates/macros", "compile-errors", "with-tenantry"]
 exclude = ["with-old-tenantry"]
 
 [workspace.package]
@@ -53,6 +54,8 @@ exclude = [
 
 [dependencies]
 laravel-rust = { version = "0.4", default-features = false, features = ["database"] }
+# Each `#[projector]` of the program, collected at link time, as `redhaven-tenant` collects tables.
+inventory = "0.3"
 redhaven-sourcery-macros = { version = "0.1.0", path = "crates/macros" }
 # Which tenant the running work is for, from the application's tenancy package, if it has one.
 redhaven-tenant = "1"

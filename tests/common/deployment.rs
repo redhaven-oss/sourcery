@@ -225,3 +225,83 @@ pub async fn signalled<T: std::fmt::Debug>(signal: &Notify, task: &mut tokio::ta
         done = task => panic!("the task ended before its signal: {done:?}"),
     }
 }
+
+/// The ID of the connection of the current transaction, as the server's lock tables name it.
+pub async fn connection_id() -> laravel::Result<i64> {
+    let sql = match driver() {
+        Driver::Postgres => "SELECT CAST(pg_backend_pid() AS BIGINT)",
+        Driver::Sqlite => return Ok(0),
+        _ => "SELECT CAST(CONNECTION_ID() AS SIGNED)",
+    };
+    let id = db::default_connection()?.query(sql).scalar::<i64>().await?;
+    Ok(id.expect("the server names the connection"))
+}
+
+/// Each table of the test's database that the transaction of the connection `connection` holds a
+/// lock of, with the mode of the lock, in the order of the tables. A plain read takes none, except
+/// on PostgreSQL, where it takes `AccessShareLock` of the table and of the indexes it reads.
+pub async fn tables_locked_by(connection: i64) -> laravel::Result<Vec<(String, String)>> {
+    let sql = match driver() {
+        Driver::Sqlite => return Ok(Vec::new()),
+        Driver::Postgres => format!(
+            "SELECT DISTINCT CAST(c.relname AS TEXT), CAST(l.mode AS TEXT) FROM pg_locks l \
+             JOIN pg_class c ON c.oid = l.relation \
+             WHERE l.pid = {connection} AND l.locktype = 'relation' AND c.relkind IN ('r', 'p')"
+        ),
+        Driver::MySql => format!(
+            "SELECT DISTINCT CAST(l.OBJECT_NAME AS CHAR), CAST(l.LOCK_MODE AS CHAR) \
+             FROM performance_schema.data_locks l \
+             JOIN performance_schema.threads t ON t.THREAD_ID = l.THREAD_ID \
+             WHERE t.PROCESSLIST_ID = {connection} AND l.OBJECT_SCHEMA = DATABASE()"
+        ),
+        Driver::MariaDb => return mariadb_tables_locked_by(connection).await,
+    };
+    let mut locked: Vec<(String, String)> = db::default_connection()?
+        .query(laravel::db::AssertSqlSafe(sql))
+        .select_as()
+        .await?;
+    locked.sort();
+    Ok(locked)
+}
+
+async fn mariadb_tables_locked_by(connection: i64) -> laravel::Result<Vec<(String, String)>> {
+    db::default_connection()?
+        .query("SET GLOBAL innodb_status_output_locks = ON")
+        .statement()
+        .await?;
+    let database = db::default_connection()?
+        .query("SELECT CAST(DATABASE() AS CHAR)")
+        .scalar::<String>()
+        .await?
+        .unwrap();
+    let thread = format!("MariaDB thread id {connection},");
+    for _ in 0..500 {
+        let status = innodb_status().await?;
+        let Some(transaction) = status
+            .split("---TRANSACTION")
+            .find(|transaction| transaction.contains(&thread))
+        else {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            continue;
+        };
+        let mut locked = Vec::new();
+        for line in transaction.lines() {
+            let mode = if line.starts_with("TABLE LOCK table ") {
+                "TABLE"
+            } else if line.starts_with("RECORD LOCKS ") {
+                "RECORD"
+            } else {
+                continue;
+            };
+            let of = format!("`{database}`.`");
+            if let Some((_, rest)) = line.split_once(&of) {
+                let table = rest.split('`').next().unwrap_or_default();
+                locked.push((table.to_owned(), mode.to_owned()));
+            }
+        }
+        locked.sort();
+        locked.dedup();
+        return Ok(locked);
+    }
+    panic!("for 10 s, MariaDB's status left out the transaction of connection {connection}")
+}

@@ -14,11 +14,12 @@ use std::time::{Duration, Instant};
 use common::deployment::{
     Deployment, driver, innodb_status, lock_waits, signalled, snapshot_isolation, together,
 };
+use common::scoped::{position, read, round};
 use common::{Order, OrderEvent, OrderPlaced, attempts, sourcery};
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, AssertSqlSafe, Driver, col, values};
 use laravel::str::Uuid;
-use redhaven_sourcery::__private::{End, LIMITS, Limits, Positioned, Round, position, read, round};
+use redhaven_sourcery::__private::{End, LIMITS, Limits, Positioned, Round};
 use redhaven_sourcery::{Error, stream};
 use redhaven_tenant::{Current, Id};
 use tokio::sync::Notify;
@@ -2490,6 +2491,36 @@ async fn the_cost_of_an_execute_and_of_a_step_of_a_full_batch() {
                 LIMITS.events(),
                 step / batches
             );
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_deadlock_at_the_insert_of_a_head_ends_the_step_as_busy() {
+    let deployment = Deployment::new("order_head_deadlock");
+    deployment
+        .run(deployment.configure().create(), async || {
+            append("acme", "7", 2).await?;
+            let base = common::unique_violation().await;
+            let deadlock = Mutex::new(Some(common::server_error(
+                &base,
+                laravel::db::ErrorKind::Deadlock,
+                Some(1213),
+            )));
+            db::manager().before_executing(move |query| {
+                let sql = query.sql.to_ascii_lowercase().replace(['`', '"'], "");
+                if !sql.starts_with("insert into sourcery_heads") {
+                    return Ok(());
+                }
+                deadlock.lock().unwrap().take().map_or(Ok(()), Err)
+            });
+
+            let busy = position("acme", LIMITS).await?;
+            assert_eq!((busy.events, busy.end), (0, End::Busy));
+            let done = position("acme", LIMITS).await?;
+            assert_eq!((done.events, done.end), (2, End::Done));
+            assert_eq!(assert_whole("acme").await?, 2);
             Ok(())
         })
         .await;

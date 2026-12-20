@@ -7,12 +7,13 @@ use laravel::context::Context;
 use redhaven_tenant::{Current, Id, TenantTable};
 
 use crate::aggregate::Aggregate;
-use crate::error::Error;
+use crate::error::{Error, Work};
 
 pub(crate) const EVENTS: &str = "sourcery_events";
 pub(crate) const UNPOSITIONED: &str = "sourcery_unpositioned";
 pub(crate) const POSITIONS: &str = "sourcery_positions";
 pub(crate) const HEADS: &str = "sourcery_heads";
+pub(crate) const CHECKPOINTS: &str = "sourcery_checkpoints";
 pub(crate) const COLUMN: &str = "tenant_id";
 const LONGEST_ID: usize = 63;
 
@@ -30,14 +31,21 @@ redhaven_tenant::tenant_table!(TenantTable::new(EVENTS, COLUMN));
 redhaven_tenant::tenant_table!(TenantTable::new(UNPOSITIONED, COLUMN));
 redhaven_tenant::tenant_table!(TenantTable::new(POSITIONS, COLUMN));
 redhaven_tenant::tenant_table!(TenantTable::new(HEADS, COLUMN));
+redhaven_tenant::tenant_table!(TenantTable::new(CHECKPOINTS, COLUMN));
 
 pub(crate) struct Tenant(Option<Id>);
 
 impl Tenant {
     pub(crate) fn of<A: Aggregate>() -> Result<Self, Error> {
         let tenancy = redhaven_tenant::tenancy().is_some();
-        refuse_old_tenantry(tenancy, old_tenantry, A::NAME)?;
+        refuse_old_tenantry(tenancy, old_tenantry, Work::Stream(A::NAME))?;
         tenant_of(redhaven_tenant::current(), tenancy, A::CENTRAL, A::NAME)
+    }
+
+    pub(crate) fn current(work: Work) -> Result<Self, Error> {
+        let tenancy = redhaven_tenant::tenancy().is_some();
+        refuse_old_tenantry(tenancy, old_tenantry, work)?;
+        tenant_in(redhaven_tenant::current(), tenancy, work)
     }
 
     pub(crate) fn as_str(&self) -> &str {
@@ -48,16 +56,13 @@ impl Tenant {
 fn refuse_old_tenantry(
     tenancy: bool,
     old_tenantry: impl FnOnce() -> Option<&'static str>,
-    aggregate: &'static str,
+    work: Work,
 ) -> Result<(), Error> {
     if tenancy {
         return Ok(());
     }
     match old_tenantry() {
-        Some(tenantry) => Err(Error::OldTenantry {
-            aggregate,
-            tenantry,
-        }),
+        Some(tenantry) => Err(Error::OldTenantry { work, tenantry }),
         None => Ok(()),
     }
 }
@@ -167,17 +172,23 @@ fn tenant_of(
 ) -> Result<Tenant, Error> {
     match current {
         Current::Tenant(_) if tenancy && central => Err(Error::CentralInTenant { aggregate }),
+        Current::Central if tenancy && !central => Err(Error::TenantInCentral { aggregate }),
+        current => tenant_in(current, tenancy, Work::Stream(aggregate)),
+    }
+}
+
+fn tenant_in(current: Current, tenancy: bool, work: Work) -> Result<Tenant, Error> {
+    match current {
         Current::Tenant(id) => {
             let length = id.as_str().chars().count();
             if !(1..=LONGEST_ID).contains(&length) {
-                return Err(Error::InvalidTenant { aggregate, length });
+                return Err(Error::InvalidTenant { work, length });
             }
             Ok(Tenant(Some(id)))
         }
-        Current::Central if tenancy && !central => Err(Error::TenantInCentral { aggregate }),
-        Current::Outside if tenancy => Err(Error::Outside { aggregate }),
+        Current::Outside if tenancy => Err(Error::Outside { work }),
         Current::Central | Current::Outside => Ok(Tenant(None)),
-        _ => Err(Error::UnknownScope { aggregate }),
+        _ => Err(Error::UnknownScope { work }),
     }
 }
 
@@ -313,13 +324,20 @@ mod tests {
     #[test]
     fn only_a_program_without_a_tenancy_package_looks_for_an_older_tenantry() {
         let unasked = || -> Option<&'static str> { panic!("the tenancy package answers") };
-        let error = refuse_old_tenantry(false, || Some("redhaven-tenantry"), "order").unwrap_err();
+        let error = refuse_old_tenantry(false, || Some("redhaven-tenantry"), Work::Stream("order"))
+            .unwrap_err();
 
-        assert_eq!(refuse_old_tenantry(true, unasked, "order").ok(), Some(()));
-        assert_eq!(refuse_old_tenantry(false, || None, "order").ok(), Some(()));
+        assert_eq!(
+            refuse_old_tenantry(true, unasked, Work::Stream("order")).ok(),
+            Some(())
+        );
+        assert_eq!(
+            refuse_old_tenantry(false, || None, Work::Stream("order")).ok(),
+            Some(())
+        );
         assert_eq!(
             format!("{error:?}"),
-            r#"OldTenantry { aggregate: "order", tenantry: "redhaven-tenantry" }"#
+            r#"OldTenantry { work: Stream("order"), tenantry: "redhaven-tenantry" }"#
         );
     }
 
@@ -420,8 +438,30 @@ mod tests {
             error("TenantInCentral")
         );
         for central in [false, true] {
-            assert_eq!(decided(Current::Outside, true, central), error("Outside"));
+            assert_eq!(
+                decided(Current::Outside, true, central),
+                Err(r#"Outside { work: Stream("order") }"#.to_owned())
+            );
         }
+    }
+
+    #[test]
+    fn a_run_has_the_tenant_of_its_scope_and_none_in_central_and_none_outside_without_tenancy() {
+        let work = Work::Projector("sales");
+        let ran = |current, tenancy| {
+            tenant_in(current, tenancy, work)
+                .map(|tenant| tenant.as_str().to_owned())
+                .map_err(|error| format!("{error:?}"))
+        };
+        for tenancy in [false, true] {
+            assert_eq!(ran(tenant("acme"), tenancy), Ok("acme".into()));
+            assert_eq!(ran(Current::Central, tenancy), Ok(String::new()));
+            let invalid = r#"InvalidTenant { work: Projector("sales"), length: 0 }"#;
+            assert_eq!(ran(tenant(""), tenancy), Err(invalid.to_owned()));
+        }
+        assert_eq!(ran(Current::Outside, false), Ok(String::new()));
+        let outside = r#"Outside { work: Projector("sales") }"#;
+        assert_eq!(ran(Current::Outside, true), Err(outside.to_owned()));
     }
 
     #[test]
@@ -433,7 +473,8 @@ mod tests {
                 Ok(longest.clone())
             );
             for (id, length) in [(String::new(), 0), ("a".repeat(64), 64)] {
-                let invalid = format!("InvalidTenant {{ aggregate: \"order\", length: {length} }}");
+                let invalid =
+                    format!("InvalidTenant {{ work: Stream(\"order\"), length: {length} }}");
                 assert_eq!(decided(tenant(&id), tenancy, false), Err(invalid));
             }
         }

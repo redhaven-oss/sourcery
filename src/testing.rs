@@ -8,11 +8,12 @@
 
 use std::fmt::Debug;
 
-use crate::aggregate::{Aggregate, fold};
+use crate::aggregate::{Aggregate, Named, fold};
 
 /// Starts a test of the aggregate `A`, whose stream holds `events`. It builds the state with
 /// [`fold`].
 pub fn given<A: Aggregate>(events: impl IntoIterator<Item = A::Event>) -> Given<A> {
+    let () = Named::<A>::CHECKED;
     let events: Vec<_> = events.into_iter().collect();
     Given {
         state: fold(&events),

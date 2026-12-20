@@ -48,16 +48,45 @@ pub struct Plan {
 impl Aggregate for Plan {
     const NAME: &'static str = "plan";
     const CENTRAL: bool = true;
-    type Event = OrderEvent;
+    type Event = PlanEvent;
 
-    fn apply(&mut self, OrderEvent::Placed(placed): &OrderEvent) {
+    fn apply(&mut self, PlanEvent::Placed(placed): &PlanEvent) {
         self.total += placed.total;
     }
 }
 
+#[derive(Event, Serialize, Deserialize, Debug, PartialEq)]
+#[event(name = "plan.placed")]
+pub struct PlanPlaced {
+    pub total: u64,
+}
+
+#[derive(EventSet, Debug, PartialEq)]
+pub enum PlanEvent {
+    Placed(PlanPlaced),
+}
+
+/// An aggregate with an event that places a total.
+pub trait Places: Aggregate {
+    /// The event that places `total`.
+    fn placed(total: u64) -> Self::Event;
+}
+
+impl Places for Order {
+    fn placed(total: u64) -> OrderEvent {
+        OrderPlaced { total }.into()
+    }
+}
+
+impl Places for Plan {
+    fn placed(total: u64) -> PlanEvent {
+        PlanPlaced { total }.into()
+    }
+}
+
 /// A command of either aggregate: it places `total`.
-pub fn placed<A>(total: u64) -> impl Fn(&A) -> laravel::Result<Vec<OrderEvent>> {
-    move |_| Ok(vec![OrderPlaced { total }.into()])
+pub fn placed<A: Places>(total: u64) -> impl Fn(&A) -> laravel::Result<Vec<A::Event>> {
+    move |_| Ok(vec![A::placed(total)])
 }
 
 /// The tenant and the version of each event of the stream `7` of `aggregate`, on the default
@@ -159,8 +188,21 @@ impl Deployment {
         &self,
         configure: impl FnOnce(ApplicationBuilder) -> ApplicationBuilder,
     ) -> Application {
-        let provider = redhaven_tenantry::TenantryServiceProvider::new()
-            .identify(redhaven_tenantry::by::domain());
+        self.app_naming(&["projected"], configure)
+    }
+
+    /// The application, as `app` gives it, with the tenant tables `tables` named to Tenantry in
+    /// that order. Tenantry deletes the rows of the last first.
+    pub fn app_naming(
+        &self,
+        tables: &[&'static str],
+        configure: impl FnOnce(ApplicationBuilder) -> ApplicationBuilder,
+    ) -> Application {
+        let provider = tables.iter().fold(
+            redhaven_tenantry::TenantryServiceProvider::new()
+                .identify(redhaven_tenantry::by::domain()),
+            |provider, table| provider.tenant_table(*table),
+        );
         let provider = match self.mode {
             Mode::OneDatabase => provider,
             Mode::DatabaseForEachTenant => provider.tenant_database(tenant_migrations()),

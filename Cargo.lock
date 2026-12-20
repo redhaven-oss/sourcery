@@ -2916,6 +2916,7 @@ dependencies = [
 name = "redhaven-sourcery"
 version = "0.1.0"
 dependencies = [
+ "inventory",
  "laravel-rust",
  "proc-macro2",
  "redhaven-sourcery-macros",
@@ -2926,6 +2927,15 @@ dependencies = [
  "syn 2.0.119",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "redhaven-sourcery-compile-errors"
+version = "0.1.0"
+dependencies = [
+ "laravel-rust",
+ "redhaven-sourcery",
+ "serde",
 ]
 
 [[package]]

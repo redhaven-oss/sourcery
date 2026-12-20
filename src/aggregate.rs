@@ -1,3 +1,5 @@
+use std::marker::PhantomData;
+
 use crate::event::EventSet;
 
 /// State that Sourcery builds from one stream, plus the commands that decide new events.
@@ -98,9 +100,22 @@ pub trait Aggregate: Default + Send + Sync + 'static {
 /// The [crate docs](crate) show it in a whole aggregate.
 #[must_use]
 pub fn fold<'a, A: Aggregate>(events: impl IntoIterator<Item = &'a A::Event>) -> A {
+    let () = Named::<A>::CHECKED;
     let mut state = A::default();
     for event in events {
         state.apply(event);
     }
     state
+}
+
+pub(crate) struct Named<A>(PhantomData<fn() -> A>);
+
+impl<A: Aggregate> Named<A> {
+    pub(crate) const CHECKED: () = assert!(
+        crate::event::named_for(A::NAME, <A::Event as EventSet>::NAMES),
+        "the stored name of each event of an aggregate starts with the aggregate's stored name \
+         and a dot, as `order.placed` for the aggregate `order`, and the aggregate's stored name \
+         has no dot; rename them in `#[event(name = \"...\")]` and in `const NAME`, so that no \
+         two aggregates share the stored name of an event"
+    );
 }

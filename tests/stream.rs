@@ -365,54 +365,85 @@ async fn a_stream_s_id_has_1_to_255_characters() -> laravel::Result<()> {
 }
 
 macro_rules! aggregate_named {
-    ($aggregate:ident, $name:expr) => {
+    ($aggregate:ident, $name:expr, $set:ty) => {
         #[derive(Default)]
         struct $aggregate {
-            total: u64,
+            events: usize,
         }
 
         impl Aggregate for $aggregate {
             const NAME: &'static str = $name;
-            type Event = OrderEvent;
+            type Event = $set;
 
-            fn apply(&mut self, event: &OrderEvent) {
-                if let OrderEvent::Placed(placed) = event {
-                    self.total += placed.total;
-                }
+            fn apply(&mut self, _: &$set) {
+                self.events += 1;
             }
         }
     };
 }
 
+/// An event set without events, for an aggregate whose stored name no event can start with.
+#[derive(EventSet)]
+enum Nothing {}
+
+#[derive(Event, Serialize, Deserialize)]
+#[event(
+    name = "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé.p"
+)]
+struct LongestPlaced;
+
+#[derive(EventSet)]
+enum LongestEvent {
+    Placed(LongestPlaced),
+}
+
+#[derive(Event, Serialize, Deserialize)]
+#[event(name = "o.placed")]
+struct ShortPlaced;
+
+#[derive(EventSet)]
+enum ShortEvent {
+    Placed(ShortPlaced),
+}
+
 const LONGEST_NAME: &str = "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé";
+const LONGEST_WITH_EVENTS: &str = "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé";
 const LONGER_NAME: &str = "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé";
 
-aggregate_named!(Unnamed, "");
-aggregate_named!(Longest, LONGEST_NAME);
-aggregate_named!(Longer, LONGER_NAME);
-aggregate_named!(Short, "o");
+aggregate_named!(Unnamed, "", Nothing);
+aggregate_named!(Longest, LONGEST_NAME, Nothing);
+aggregate_named!(LongestWithEvents, LONGEST_WITH_EVENTS, LongestEvent);
+aggregate_named!(Longer, LONGER_NAME, Nothing);
+aggregate_named!(Short, "o", ShortEvent);
 
-fn place<A>(total: u64) -> impl Fn(&A) -> Result<Vec<OrderEvent>, OrderError> {
-    move |_| Ok(vec![OrderPlaced { total }.into()])
+fn none<A>() -> impl Fn(&A) -> Result<Vec<Nothing>, OrderError> {
+    |_| Ok(vec![])
 }
 
 #[laravel::test(app = common::create)]
 async fn an_aggregate_s_stored_name_has_1_to_128_characters() -> laravel::Result<()> {
     assert_eq!(LONGEST_NAME.chars().count(), 128);
     assert_eq!(LONGER_NAME.chars().count(), 129);
-    stream::<Longest>("7").execute(place(2500)).await?;
-    assert_eq!(stream::<Longest>("7").state().await?.total, 2500);
-    stream::<Short>("7").execute(place(1)).await?;
-    assert_eq!(stream::<Short>("7").state().await?.total, 1);
+    assert_eq!(LongestPlaced::NAME.chars().count(), 128);
+    stream::<Longest>("7").execute(none()).await?;
+    assert_eq!(stream::<Longest>("7").state().await?.events, 0);
+    stream::<LongestWithEvents>("7")
+        .execute(|_| Ok::<_, OrderError>(vec![LongestPlaced.into()]))
+        .await?;
+    assert_eq!(stream::<LongestWithEvents>("7").state().await?.events, 1);
+    stream::<Short>("7")
+        .execute(|_| Ok::<_, OrderError>(vec![ShortPlaced.into()]))
+        .await?;
+    assert_eq!(stream::<Short>("7").state().await?.events, 1);
 
     let unnamed = [
         stream::<Unnamed>("7").state().await.err(),
-        stream::<Unnamed>("7").execute(place(1)).await.err(),
-        stream::<Unnamed>("").execute(place(1)).await.err(),
+        stream::<Unnamed>("7").execute(none()).await.err(),
+        stream::<Unnamed>("").execute(none()).await.err(),
     ];
     let longer = [
         stream::<Longer>("7").state().await.err(),
-        stream::<Longer>("7").execute(place(1)).await.err(),
+        stream::<Longer>("7").execute(none()).await.err(),
     ];
 
     for (errors, name) in [(&unnamed[..], ""), (&longer[..], LONGER_NAME)] {
@@ -442,7 +473,7 @@ async fn an_aggregate_s_stored_name_has_1_to_128_characters() -> laravel::Result
 
 #[derive(Event, Serialize, Deserialize, Debug, PartialEq)]
 #[event(
-    name = "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+    name = "long.ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
 )]
 struct LongNamed;
 

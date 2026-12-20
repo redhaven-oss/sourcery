@@ -1,5 +1,29 @@
 use laravel::errors::Status;
 
+/// The work that a scope error is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Work {
+    /// The work on a stream of the aggregate with this stored name.
+    Stream(&'static str),
+    /// A run of the projector with this stored name.
+    Projector(&'static str),
+    /// A step of the order of a tenant's events.
+    Order,
+}
+
+impl std::fmt::Display for Work {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stream(aggregate) => write!(formatter, "the work on a stream of `{aggregate}`"),
+            Self::Projector(projector) => {
+                write!(formatter, "the run of the projector `{projector}`")
+            }
+            Self::Order => formatter.write_str("the step of the order"),
+        }
+    }
+}
+
 /// Why Sourcery stopped some work.
 ///
 /// Each error reaches the caller in a [`laravel::Error`], so `?` returns it from a handler with
@@ -57,18 +81,18 @@ pub enum Error {
         name: &'static str,
     },
     /// The program has a tenancy package, and the work is in no tenant and not in central. So the
-    /// stream has no tenant.
+    /// work has no tenant.
     ///
     /// A task from `tokio::spawn` or `laravel::task::spawn` starts outside, and so does a queued job
     /// on a worker.
     #[error(
-        "the work on a stream of `{aggregate}` is in no tenant and not in central; run it in its \
+        "{work} is in no tenant and not in central; run it in its \
          tenant with the tenancy package: a queued job carries its tenant, and a task keeps it \
          only when the tenancy package spawns it"
     )]
     Outside {
-        /// The stored name of the aggregate.
-        aggregate: &'static str,
+        /// The work.
+        work: Work,
     },
     /// The program has a tenancy package, the aggregate is central, and the work is in a tenant.
     #[error(
@@ -96,24 +120,24 @@ pub enum Error {
     /// The work is in a tenant whose ID is empty, or has more than 63 characters. The message
     /// leaves the ID out.
     #[error(
-        "the work on a stream of `{aggregate}` is in a tenant whose ID has {length} characters, \
+        "{work} is in a tenant whose ID has {length} characters, \
          and a tenant's ID has 1 to 63; give each tenant an ID of 1 to 63 characters"
     )]
     InvalidTenant {
-        /// The stored name of the aggregate.
-        aggregate: &'static str,
+        /// The work.
+        work: Work,
         /// The number of characters of the tenant's ID.
         length: usize,
     },
     /// The work is in a scope of `redhaven-tenant` that this version of Sourcery doesn't know. A
     /// later 1.x release of `redhaven-tenant` can add one.
     #[error(
-        "the work on a stream of `{aggregate}` is in a scope of `redhaven-tenant` that this \
+        "{work} is in a scope of `redhaven-tenant` that this \
          version of Sourcery doesn't know; update `redhaven-sourcery`"
     )]
     UnknownScope {
-        /// The stored name of the aggregate.
-        aggregate: &'static str,
+        /// The work.
+        work: Work,
     },
     /// The application has the provider of a Tenantry older than 0.12.1, which doesn't say through
     /// `redhaven-tenant` which tenant the work is for. So the tenants would share each stream.
@@ -122,13 +146,13 @@ pub enum Error {
     /// [crate docs](crate#tenants) say what it can't see.
     #[error(
         "the application has the Tenantry of `{tenantry}`, older than 0.12.1, which doesn't say \
-         which tenant the work on a stream of `{aggregate}` is for, so the tenants would share \
+         which tenant {work} is for, so the tenants would share \
          each stream; run `cargo update -p redhaven-tenantry`, or move from `laravel-tenantry` to \
          `redhaven-tenantry` 0.12.1 or later"
     )]
     OldTenantry {
-        /// The stored name of the aggregate.
-        aggregate: &'static str,
+        /// The work.
+        work: Work,
         /// The crate of the older Tenantry: `redhaven-tenantry` or `laravel-tenantry`.
         tenantry: &'static str,
     },
@@ -200,6 +224,160 @@ pub enum Error {
         tenant: String,
         /// The position without an event.
         position: i64,
+    },
+    /// Two projectors of the program have one stored name, so they would share one checkpoint for
+    /// each tenant.
+    #[error(
+        "two projectors have the stored name `{name}`, at {first} and at {second}; give each its \
+         own name in `#[projector(name = \"...\")]`"
+    )]
+    SameProjectorName {
+        /// The stored name.
+        name: &'static str,
+        /// Where the first projector is, as `src/sales.rs:12`.
+        first: &'static str,
+        /// Where the second projector is.
+        second: &'static str,
+    },
+    /// No projector of the program has the stored name. The crate of a projector is in the program
+    /// only when the program uses it.
+    #[error(
+        "no projector of the program has the stored name `{name}`; add `#[projector(name = \
+         \"{name}\")]` to an `async fn` of a crate that the program uses"
+    )]
+    UnknownProjector {
+        /// The stored name.
+        name: String,
+    },
+    /// A run of a projector, or its restart, ran inside a transaction.
+    ///
+    /// Each round of a run is a transaction of its own. Its lock of the checkpoint is the first
+    /// statement of each, so that its read of the order sees each round before it.
+    #[error(
+        "a projector ran inside a transaction; run it outside each transaction, so that each of \
+         its rounds is a transaction of its own"
+    )]
+    ProjectorInTransaction,
+    /// A projector names an event, and the payload of an event of that stored name doesn't
+    /// deserialize into its struct. It is a failure of the projector at the event.
+    #[error(
+        "the projector `{projector}` reads the event `{event}` at position {position}, and its \
+         payload doesn't deserialize into its struct: {source}; give the struct a `Deserialize` \
+         that reads each payload it stored"
+    )]
+    ProjectorPayload {
+        /// The stored name of the projector.
+        projector: &'static str,
+        /// The stored name of the event.
+        event: String,
+        /// The position of the event.
+        position: i64,
+        /// The error of the deserialization.
+        source: serde_json::Error,
+    },
+    /// A projector stopped for a tenant. Sourcery reports it once, through `laravel::report`.
+    ///
+    /// It stops after its handler fails at one event 10 times, or at once when the tenant's order
+    /// has a gap or an [`EventOfNoAggregate`](Self::EventOfNoAggregate). It stays stopped until it
+    /// is restarted.
+    #[error(
+        "the projector `{projector}` stopped for the tenant `{tenant}` at the event after position \
+         {position}, after {attempts} attempts: {error}; fix the handler or the event, then \
+         restart the projector for the tenant"
+    )]
+    ProjectorStopped {
+        /// The stored name of the projector.
+        projector: &'static str,
+        /// The tenant's ID. It is empty for the events of no tenant.
+        tenant: String,
+        /// The projector's checkpoint: the last position that it handled.
+        position: i64,
+        /// How many times it tried the event after the checkpoint.
+        attempts: u32,
+        /// The error of its last attempt.
+        error: String,
+    },
+    /// The checkpoint of a projector is at a position whose event isn't the one that the projector
+    /// passed there. Sourcery stops the projector for the tenant, and reports it once, through
+    /// `laravel::report`.
+    ///
+    /// A run that raced the delete of a tenant leaves such a checkpoint for a new tenant with the
+    /// same ID, and rows in the projector's tables. A writer other than Sourcery that changes
+    /// `sourcery_positions` leaves one too.
+    #[error(
+        "the checkpoint of the projector `{projector}` for the tenant `{tenant}` is at position \
+         {position}, but the tenant's order holds another event there, or none: a run raced the \
+         delete of a tenant with this ID, or a writer other than Sourcery changed \
+         `sourcery_positions`; delete the projector's rows of the tenant, then start the \
+         projector over for the tenant, from position 0"
+    )]
+    CheckpointNotInOrder {
+        /// The stored name of the projector.
+        projector: &'static str,
+        /// The tenant's ID. It is empty for the events of no tenant.
+        tenant: String,
+        /// The position of the checkpoint.
+        position: i64,
+    },
+    /// The order holds an event whose stored name doesn't start with the stored name of its
+    /// aggregate and a dot. Sourcery never appends one: a writer other than Sourcery did. So the
+    /// projector that names the event can't tell which aggregate's event it is. The projector
+    /// stops for the tenant at once, and Sourcery reports
+    /// [`ProjectorStopped`](Self::ProjectorStopped).
+    #[error(
+        "the projector `{projector}` reads the event `{event}` of the aggregate `{aggregate}` at \
+         position {position}, and the stored name of an event of `{aggregate}` starts with \
+         `{aggregate}.`; a writer other than Sourcery wrote it, so give the row of \
+         `sourcery_events` the stored name that Sourcery gives the event"
+    )]
+    EventOfNoAggregate {
+        /// The stored name of the projector.
+        projector: &'static str,
+        /// The stored name of the event's aggregate.
+        aggregate: String,
+        /// The stored name of the event.
+        event: String,
+        /// The position of the event.
+        position: i64,
+    },
+    /// A round of a projector failed after its handler ran on each of its events, as at its
+    /// commit. Then another transaction held the checkpoint, or the checkpoint had moved. So the
+    /// round may have committed, though its commit returned the error. Sourcery reports it once,
+    /// through `laravel::report`, and the run ends as held.
+    ///
+    /// No event's writes commit twice. When the round committed, its checkpoint is past its
+    /// events. When it didn't, another run handled the events, or the next run handles them.
+    #[error(
+        "the round of the projector `{projector}` for the tenant `{tenant}` after position \
+         {position} failed after its handler ran on each event: {error}; then another transaction \
+         held its checkpoint, or the checkpoint had moved, so the round may have committed, and no \
+         event's writes commit twice; fix the database's error, as a full binary log"
+    )]
+    UnknownCommit {
+        /// The stored name of the projector.
+        projector: &'static str,
+        /// The tenant's ID. It is empty for the events of no tenant.
+        tenant: String,
+        /// The checkpoint before the round: the last position before its events.
+        position: i64,
+        /// The error of the round.
+        error: String,
+    },
+    /// The handler of a projector panicked at an event. The run counts it as a failure of the
+    /// event, and rolls the round back.
+    #[error(
+        "the handler of the projector `{projector}` panicked at the event `{event}` at position \
+         {position}: {message}; fix the handler, and return an error from it where it can fail"
+    )]
+    ProjectorPanicked {
+        /// The stored name of the projector.
+        projector: &'static str,
+        /// The stored name of the event.
+        event: String,
+        /// The position of the event.
+        position: i64,
+        /// The message of the panic.
+        message: String,
     },
     /// A stored payload doesn't deserialize into the struct of its event.
     #[error(

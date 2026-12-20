@@ -128,23 +128,51 @@ pub struct Plan {
 impl Aggregate for Plan {
     const NAME: &'static str = "plan";
     const CENTRAL: bool = true;
-    type Event = OrderEvent;
+    type Event = PlanEvent;
 
-    fn apply(&mut self, event: &OrderEvent) {
+    fn apply(&mut self, PlanEvent::Placed(placed): &PlanEvent) {
         self.events += 1;
-        if let OrderEvent::Placed(placed) = event {
-            self.total += placed.total;
-        }
+        self.total += placed.total;
     }
 }
 
-/// A command of any aggregate with the events of `Order`: it places `total`.
-pub fn placed<A>(total: u64) -> impl Fn(&A) -> Result<Vec<OrderEvent>, OrderError> {
-    move |_| Ok(vec![OrderPlaced { total }.into()])
+#[derive(Event, Serialize, Deserialize, Debug, PartialEq)]
+#[event(name = "plan.placed")]
+pub struct PlanPlaced {
+    pub total: u64,
+}
+
+#[derive(EventSet, Debug, PartialEq)]
+pub enum PlanEvent {
+    Placed(PlanPlaced),
+}
+
+/// An aggregate with an event that places a total.
+pub trait Places: Aggregate {
+    /// The event that places `total`.
+    fn placed(total: u64) -> Self::Event;
+}
+
+impl Places for Order {
+    fn placed(total: u64) -> OrderEvent {
+        OrderPlaced { total }.into()
+    }
+}
+
+impl Places for Plan {
+    fn placed(total: u64) -> PlanEvent {
+        PlanPlaced { total }.into()
+    }
+}
+
+/// A command of either aggregate: it places `total`.
+pub fn placed<A: Places>(total: u64) -> impl Fn(&A) -> Result<Vec<A::Event>, OrderError> {
+    move |_| Ok(vec![A::placed(total)])
 }
 
 /// Each table of `create_tables!`, by name.
-pub const TABLES: [&str; 4] = [
+pub const TABLES: [&str; 5] = [
+    "sourcery_checkpoints",
     "sourcery_events",
     "sourcery_heads",
     "sourcery_positions",
@@ -316,4 +344,44 @@ pub fn sourcery(error: &laravel::Error) -> &redhaven_sourcery::Error {
     error
         .downcast_ref::<redhaven_sourcery::Error>()
         .unwrap_or_else(|| panic!("a Sourcery error, not: {error}"))
+}
+
+/// The calls of Sourcery that take their tenant from the scope that they run in, each with the
+/// tenant as its first argument, in the tenant's scope: central for `""`.
+pub mod scoped {
+    use redhaven_sourcery::__private::{self as sourcery, Limits, Ordered, Positioned, Ran, Round};
+    use redhaven_tenant::{Current, Id};
+
+    /// The scope of the work of `tenant`: the tenant, or central for `""`.
+    pub fn scope(tenant: &str) -> Current {
+        if tenant.is_empty() {
+            Current::Central
+        } else {
+            Current::Tenant(Id::from(tenant))
+        }
+    }
+
+    pub async fn position(tenant: &str, limits: Limits) -> laravel::Result<Positioned> {
+        redhaven_tenant::enter(scope(tenant), sourcery::position(limits)).await
+    }
+
+    pub async fn round(tenant: &str, limits: Limits) -> laravel::Result<Round> {
+        redhaven_tenant::enter(scope(tenant), sourcery::round(limits)).await
+    }
+
+    pub async fn read(tenant: &str, after: i64, limit: u64) -> laravel::Result<Vec<Ordered>> {
+        redhaven_tenant::enter(scope(tenant), sourcery::read(after, limit)).await
+    }
+
+    pub async fn run(projector: &str, tenant: &str, limits: Limits) -> laravel::Result<Ran> {
+        redhaven_tenant::enter(scope(tenant), sourcery::run(projector, limits)).await
+    }
+
+    pub async fn restart(projector: &str, tenant: &str) -> laravel::Result<()> {
+        redhaven_tenant::enter(scope(tenant), sourcery::restart(projector)).await
+    }
+
+    pub async fn start_over(projector: &str, tenant: &str) -> laravel::Result<()> {
+        redhaven_tenant::enter(scope(tenant), sourcery::start_over(projector)).await
+    }
 }
