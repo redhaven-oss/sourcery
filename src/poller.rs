@@ -791,12 +791,11 @@ async fn parts(tenant: String) -> Outcome {
         Err(error) => return Outcome::of(failed("the visit", &error)),
     };
     let started = Instant::now();
-    let mut left = projectors.len() + 1;
+    let parts = projectors.len();
     let mut outcome = Outcome::default();
-    let step = order::position(LIMITS.lasting(share(BUDGET, left))).await;
+    let step = order::position(LIMITS.lasting(share(BUDGET, left(parts, 0)))).await;
     outcome.add(of_step(step, driver));
-    for projector in projectors {
-        left -= 1;
+    for (ran, projector) in (1..).zip(projectors) {
         if outcome.ended {
             return outcome;
         }
@@ -806,11 +805,19 @@ async fn parts(tenant: String) -> Outcome {
             return outcome;
         }
         let name = projector.name();
-        let part =
-            projector::run_in(name, LIMITS.lasting(share(remaining, left)), Waits::Kept).await;
+        let part = projector::run_in(
+            name,
+            LIMITS.lasting(share(remaining, left(parts, ran))),
+            Waits::Kept,
+        )
+        .await;
         outcome.add(of_projector(name, part, driver));
     }
     outcome
+}
+
+fn left(projectors: usize, ran: usize) -> usize {
+    (projectors + 1).saturating_sub(ran)
 }
 
 fn share(remaining: Duration, parts: usize) -> Duration {
@@ -871,6 +878,8 @@ fn failing(attempts: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use laravel::db::DatabaseError;
+
     use super::*;
 
     const MS: fn(u64) -> Duration = Duration::from_millis;
@@ -1021,6 +1030,39 @@ mod tests {
         assert!(!queue.full);
         queue.clear();
         assert!(queue.tenants.is_empty() && queue.queued.is_empty());
+    }
+
+    #[test]
+    fn the_parts_left_count_the_step_then_each_projector() {
+        assert_eq!(
+            (0..=3).map(|ran| left(3, ran)).collect::<Vec<_>>(),
+            [4, 3, 2, 1]
+        );
+        assert_eq!(left(0, 0), 1, "a visit of no projector has the step");
+        assert_eq!(left(2, 5), 0);
+    }
+
+    #[test]
+    fn a_reset_read_adds_a_mark_of_the_due_signals_and_none_of_the_later_ones() {
+        let start = Instant::now();
+        let mut queue = Queue::default();
+        let later = [Due {
+            key: 9,
+            tenant: "b".to_owned(),
+            not_before: 70,
+        }];
+        queue.filled(start, &[due(1, "a")], &later, (0, 0, true));
+        assert_eq!((queue.marks.due.0.len(), queue.marks.later.0.len()), (1, 0));
+        queue.filled(start, &[], &later, (1, 0, false));
+        assert_eq!(queue.marks.later.0.back(), Some(&(start, 70)));
+    }
+
+    #[test]
+    fn a_part_that_fails_in_its_environment_is_an_outage() {
+        let driver = Driver::Sqlite;
+        let lost = || laravel::Error::from(DatabaseError::PoolTimedOut);
+        assert_eq!(of_step(Err(lost()), driver), Want::Outage);
+        assert_eq!(of_projector("p", Err(lost()), driver), Want::Outage);
     }
 
     #[test]
