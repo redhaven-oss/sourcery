@@ -290,6 +290,20 @@
 //! one writer at a time writes the database's file, and each transaction starts as a writer. So a
 //! round waits for an append or a step, and each of them waits for a round.
 //!
+//! On PostgreSQL, MySQL, and MariaDB, a visit runs its handlers on its slot: a pool of one
+//! connection. A task that a handler starts with `laravel::task::background` or
+//! `laravel::task::spawn` runs on that pool too:
+//!
+//! - On MySQL and MariaDB, it runs with the slot's session: READ COMMITTED, and lock waits of 10
+//!   seconds at most. A transaction that sits 10 seconds between statements ends with its session.
+//!   A binary log in statement format keeps REPEATABLE READ.
+//! - On PostgreSQL, it runs with the connection's own settings. The 10 second limits hold only in
+//!   Sourcery's transactions.
+//! - The round's transaction holds the one connection. A query of a spawned task fails during the
+//!   round. A query of a background task waits for the round to commit.
+//! - A long transaction of such a task holds the connection, and the slot's next visit waits for
+//!   it.
+//!
 //! When the handler fails at an event:
 //!
 //! - The events before it commit with their checkpoint. The writes of the failing event don't.
