@@ -90,9 +90,9 @@ async fn conflict(number: Option<u16>) -> DatabaseError {
     let connection = db::default_connection().unwrap();
     let error = connection
         .query(sql)
-        .statement()
+        .unprepared()
         .await
-        .expect_err("the statement fails");
+        .expect_err("the statement fails, unprepared: MySQL can't prepare `SIGNAL`");
     let mut server = error
         .downcast_ref::<DatabaseError>()
         .and_then(DatabaseError::as_server_error)

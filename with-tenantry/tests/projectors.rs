@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 #[projector(name = "sales")]
 async fn sales(event: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
     let OrderEvent::Placed(placed) = event;
-    gate(&recorded.tenant, recorded.position).await;
+    gate(&database().await?, &recorded.tenant, recorded.position).await;
     db::table("projected")
         .insert(values! {
             tenant_id: recorded.tenant.as_str(),
@@ -34,34 +34,62 @@ struct Gate {
     release: Notify,
 }
 
-/// The events at which the handler waits: the tenant and the position. Each test has a database
-/// of its own, and a tenant ID of its own.
-static GATES: Mutex<Vec<(String, i64, Arc<Gate>)>> = Mutex::new(Vec::new());
+/// The events at which the handler waits: the database, the tenant and the position. Each test
+/// has a database of its own, and the tests that run at once use the same tenant IDs.
+static GATES: Mutex<Vec<GateAt>> = Mutex::new(Vec::new());
 
-async fn gate(tenant: &str, position: i64) {
+/// A gate, at its database, tenant and position.
+type GateAt = (String, String, i64, Arc<Gate>);
+
+/// How long a test waits for a handler at its gate, and a handler for its release.
+const GATE_WAIT: Duration = Duration::from_secs(30);
+
+/// The name of the database of the default connection: the test's own. The tests with gates
+/// skip SQLite, so there it is empty.
+async fn database() -> laravel::Result<String> {
+    let connection = db::default_connection()?;
+    let sql = match connection.driver() {
+        Driver::Sqlite => return Ok(String::new()),
+        Driver::Postgres => "SELECT CAST(current_database() AS TEXT)",
+        _ => "SELECT DATABASE()",
+    };
+    Ok(connection
+        .query(sql)
+        .scalar::<String>()
+        .await?
+        .unwrap_or_default())
+}
+
+async fn gate(database: &str, tenant: &str, position: i64) {
     let gate = {
         let mut gates = GATES.lock().unwrap();
         let at = gates
             .iter()
-            .position(|(t, p, _)| t == tenant && *p == position);
-        at.map(|at| gates.remove(at).2)
+            .position(|(d, t, p, _)| d == database && t == tenant && *p == position);
+        at.map(|at| gates.remove(at).3)
     };
     if let Some(gate) = gate {
         gate.entered.notify_one();
-        gate.release.notified().await;
+        tokio::select! {
+            () = gate.release.notified() => {}
+            () = laravel::task::sleep(GATE_WAIT) => {
+                panic!("the test never released the handler at {tenant} {position}")
+            }
+        }
     }
 }
 
-fn gate_at(tenant: &str, position: i64) -> Arc<Gate> {
+async fn gate_at(tenant: &str, position: i64) -> laravel::Result<Arc<Gate>> {
     let gate = Arc::new(Gate {
         entered: Notify::new(),
         release: Notify::new(),
     });
+    let database = database().await?;
     GATES
         .lock()
         .unwrap()
-        .push((tenant.to_owned(), position, Arc::clone(&gate)));
-    gate
+        .push((database, tenant.to_owned(), position, Arc::clone(&gate)));
+    Ok(gate)
 }
 
 /// Creates `projected` on the default connection.
@@ -237,9 +265,12 @@ async fn delete_during_a_round(
     run(tenant_id("acme"), || project("sales", LIMITS)).await?;
     append("acme", "7", 2).await?;
 
-    let gate = gate_at("acme", at);
+    let gate = gate_at("acme", at).await?;
     let round = laravel::task::spawn(run(tenant_id("acme"), || project("sales", LIMITS)));
-    gate.entered.notified().await;
+    tokio::select! {
+        () = gate.entered.notified() => {}
+        () = laravel::task::sleep(GATE_WAIT) => panic!("the round never reached {at}: {round:?}"),
+    }
     let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
     until_a_transaction_waits(&delete, "sourcery_checkpoints").await?;
     gate.release.notify_one();
