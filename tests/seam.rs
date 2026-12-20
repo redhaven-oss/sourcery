@@ -155,8 +155,15 @@ async fn a_tenant_with_a_database_of_its_own_is_refused_in_every_scope() {
                 assert!(
                     matches!(
                         error.downcast_ref::<Error>(),
-                        Some(Error::OtherConnection { tenant, found, .. })
+                        Some(Error::OtherConnection { tenant, found, own_database: true, .. })
                             if tenant == "own" && found == "own_database"
+                    ),
+                    "{error}"
+                );
+                assert!(
+                    error.to_string().contains(
+                        "the tenant `own` has a database of its own on the connection \
+                         `own_database`; a database for each tenant needs a later release"
                     ),
                     "{error}"
                 );

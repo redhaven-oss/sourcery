@@ -41,10 +41,15 @@ async fn an_append_on_another_connection_is_refused_before_any_sql_and_a_read_wo
     assert!(
         matches!(
             sourcery(&error),
-            redhaven_sourcery::Error::OtherConnection { found, expected, .. }
+            redhaven_sourcery::Error::OtherConnection { found, expected, own_database: false, .. }
                 if found == "other" && expected == "app"
         ),
         "{error}"
+    );
+    assert_eq!(
+        sourcery(&error).to_string(),
+        "the append runs on the connection `other`, and Sourcery runs here only on `app`; run it \
+         outside `using_connection`"
     );
     assert_eq!(
         (state.total, state.events),

@@ -61,6 +61,7 @@ pub(crate) fn one_database(tenant: &str, found: Option<String>) -> Result<(), Er
             tenant: tenant.to_owned(),
             found,
             expected: laravel::config().database.default.clone(),
+            own_database: true,
         }),
         None => Ok(()),
     }

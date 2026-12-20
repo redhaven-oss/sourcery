@@ -311,6 +311,7 @@ impl<A: Aggregate> Stream<A> {
                 tenant: tenant.as_str().to_owned(),
                 found,
                 expected,
+                own_database: false,
             }
             .into());
         }

@@ -410,13 +410,7 @@ pub enum Error {
     /// another connection, as inside `laravel::db::using_connection`, or the tenant has a database
     /// of its own. [`state`](crate::Stream::state) and each visit of the tenant return it for a
     /// tenant with a database of its own.
-    #[error(
-        "Sourcery {} keeps every tenant's events in the application's database, on the connection \
-         `{expected}`, and the work of the tenant `{tenant}` runs on the connection `{found}`; run \
-         an append outside `using_connection`, since a database for each tenant needs a later \
-         release of Sourcery",
-        env!("CARGO_PKG_VERSION")
-    )]
+    #[error("{}", other_connection(tenant, found, expected, *own_database))]
     OtherConnection {
         /// The tenant's ID.
         tenant: String,
@@ -424,6 +418,9 @@ pub enum Error {
         found: String,
         /// The connection that Sourcery runs on.
         expected: String,
+        /// Whether the tenant has a database of its own. Otherwise the append runs on another
+        /// connection.
+        own_database: bool,
     },
     /// The tenancy package can't run background work in its tenants: its `Tenancy` of
     /// `redhaven-tenant` has no `visits`. So a visit of a tenant runs nothing.
@@ -470,4 +467,67 @@ pub enum Error {
         /// The error of the deserialization.
         source: serde_json::Error,
     },
+}
+
+fn other_connection(tenant: &str, found: &str, expected: &str, own_database: bool) -> String {
+    if own_database {
+        format!(
+            "Sourcery {} keeps every tenant's events in the application's database, and the \
+             tenant `{tenant}` has a database of its own on the connection `{found}`; a database \
+             for each tenant needs a later release of Sourcery",
+            env!("CARGO_PKG_VERSION")
+        )
+    } else if tenant.is_empty() {
+        format!(
+            "the append runs on the connection `{found}`, and Sourcery runs here only on \
+             `{expected}`; run it outside `using_connection`"
+        )
+    } else {
+        format!(
+            "the append runs on the connection `{found}`, and Sourcery runs here only on \
+             `{expected}`; run it outside `using_connection`, and if the tenancy package runs the \
+             tenant `{tenant}` on a database of its own, as Tenantry before 0.13 does, a database \
+             for each tenant needs a later release of Sourcery"
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn other_connection_names_the_fix_of_its_cause() {
+        let text = |tenant: &str, own_database| {
+            Error::OtherConnection {
+                tenant: tenant.to_owned(),
+                found: "tenant_acme".to_owned(),
+                expected: "app".to_owned(),
+                own_database,
+            }
+            .to_string()
+        };
+        assert!(
+            text("acme", true).ends_with(
+                "and the tenant `acme` has a database of its own on the connection \
+                 `tenant_acme`; a database for each tenant needs a later release of Sourcery"
+            ),
+            "{}",
+            text("acme", true)
+        );
+        assert_eq!(
+            text("", false),
+            "the append runs on the connection `tenant_acme`, and Sourcery runs here only on \
+             `app`; run it outside `using_connection`"
+        );
+        assert!(
+            text("acme", false).ends_with(
+                "run it outside `using_connection`, and if the tenancy package runs the tenant \
+                 `acme` on a database of its own, as Tenantry before 0.13 does, a database for \
+                 each tenant needs a later release of Sourcery"
+            ),
+            "{}",
+            text("acme", false)
+        );
+    }
 }

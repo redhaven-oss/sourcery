@@ -594,8 +594,16 @@ async fn with_tenantry_0_12_an_append_in_a_tenant_with_a_database_of_its_own_is_
             assert!(
                 matches!(
                     sourcery(&error),
-                    redhaven_sourcery::Error::OtherConnection { tenant, expected, .. }
+                    redhaven_sourcery::Error::OtherConnection { tenant, expected, own_database: false, .. }
                         if tenant == "acme" && expected == "app"
+                ),
+                "{error}"
+            );
+            assert!(
+                sourcery(&error).to_string().ends_with(
+                    "run it outside `using_connection`, and if the tenancy package runs the tenant \
+                     `acme` on a database of its own, as Tenantry before 0.13 does, a database for \
+                     each tenant needs a later release of Sourcery"
                 ),
                 "{error}"
             );
