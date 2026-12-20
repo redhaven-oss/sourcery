@@ -35,14 +35,26 @@ const IN_FLIGHT: Duration = Duration::from_secs(3);
 /// How long `slow` takes for each event of the tenant `budget`.
 static SLOW: Mutex<Duration> = Mutex::new(Duration::ZERO);
 
-/// Where each handler ran: the tenant, the thread, and the name of the default connection.
-static WHERE: Mutex<Vec<(String, std::thread::ThreadId, String)>> = Mutex::new(Vec::new());
+/// Where each handler ran: the tenant, the thread, the name of the default connection, and, on
+/// PostgreSQL, the lock timeout of its transaction.
+static WHERE: Mutex<Vec<(String, std::thread::ThreadId, String, String)>> = Mutex::new(Vec::new());
 
 async fn ran(projector: &'static str, recorded: &Recorded) -> laravel::Result<()> {
+    let connection = db::default_connection()?;
+    let lock_timeout = if connection.driver() == Driver::Postgres {
+        connection
+            .query("SELECT current_setting('lock_timeout')")
+            .scalar::<String>()
+            .await?
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     WHERE.lock().unwrap().push((
         recorded.tenant.clone(),
         std::thread::current().id(),
-        db::default_connection()?.name().to_owned(),
+        connection.name().to_owned(),
+        lock_timeout,
     ));
     let memo = laravel::once(|| async { fastrand_u64() }).await;
     RAN.lock()
@@ -175,7 +187,8 @@ async fn an_append_signals_its_tenant_in_its_own_transaction() {
                 Err::<(), _>(laravel::Error::msg("roll back"))
             })
             .await;
-            assert!(rolled_back.is_err());
+            let error = rolled_back.unwrap_err();
+            assert_eq!(error.to_string(), "roll back", "{error:?}");
             assert_eq!(
                 signals("").await?,
                 [(0, 0)],
@@ -772,46 +785,77 @@ async fn sourcery_work_takes_a_free_lease_at_once_visits_and_releases_it_at_shut
 #[laravel::test(app = common::create)]
 async fn project_projects_in_the_test_s_transaction_and_rolls_back_with_it() -> laravel::Result<()>
 {
-    let tenant = redhaven_tenant::Current::Tenant("project".into());
-    let rolled_back = db::transaction(async |_| {
-        redhaven_tenant::enter(tenant.clone(), async {
-            stream::<Order>("7").execute(|order| order.place(1)).await?;
-            stream::<Order>("7").execute(Order::ship).await?;
-            redhaven_sourcery::testing::project().await
-        })
-        .await?;
-        let ran: Vec<_> = ran_for("project")
-            .into_iter()
-            .map(|(projector, position, _)| (projector, position))
-            .collect();
-        assert_eq!(
-            ran,
-            [
-                ("a_first", 1),
-                ("a_first", 2),
-                ("b_slow", 1),
-                ("b_slow", 2),
-                ("c_second", 1),
-                ("c_second", 2)
-            ]
-        );
-        assert_eq!(checkpoints("project").await?, [2, 2, 2]);
-        Err::<(), _>(laravel::Error::msg("the test rolls back"))
+    redhaven_tenant::enter(scope("project"), async {
+        stream::<Order>("7").execute(|order| order.place(1)).await?;
+        stream::<Order>("7").execute(Order::ship).await?;
+        redhaven_sourcery::testing::project().await
     })
-    .await;
-
-    assert!(rolled_back.is_err());
+    .await?;
+    let ran: Vec<_> = ran_for("project")
+        .into_iter()
+        .map(|(projector, position, _)| (projector, position))
+        .collect();
     assert_eq!(
-        checkpoints("project").await?,
-        [0_i64; 0],
-        "the checkpoints rolled back with the test's transaction"
+        ran,
+        [
+            ("a_first", 1),
+            ("a_first", 2),
+            ("b_slow", 1),
+            ("b_slow", 2),
+            ("c_second", 1),
+            ("c_second", 2)
+        ]
     );
-    let positions: Vec<i64> = db::table("sourcery_positions")
-        .filter(col("tenant_id").eq("project"))
-        .pluck("position")
-        .await?;
-    assert_eq!(positions, [0_i64; 0], "so did the positions");
+    assert_eq!(checkpoints("project").await?, [2, 2, 2]);
+    if driver() == Driver::Postgres {
+        assert_eq!(
+            lock_timeouts_of("project"),
+            ["0"],
+            "a round on the application's connection keeps the application's limits"
+        );
+    }
+
+    let Some(outside) = outside_the_test().await? else {
+        return Ok(());
+    };
+    let seen = db::using_connection(outside, async {
+        let positions: Vec<i64> = db::table("sourcery_positions")
+            .filter(col("tenant_id").eq("project"))
+            .pluck("position")
+            .await?;
+        Ok::<_, laravel::Error>((checkpoints("project").await?, positions))
+    })
+    .await?;
+    assert_eq!(
+        seen,
+        (vec![], vec![]),
+        "no connection outside the test's transaction sees what `project` wrote, so it rolls \
+         back with the test"
+    );
     Ok(())
+}
+
+/// A connection to the test's database outside the test's transaction, on a server. SQLite in
+/// memory has one connection alone.
+async fn outside_the_test() -> laravel::Result<Option<&'static str>> {
+    let Ok(url) = std::env::var("SOURCERY_TEST_DATABASE") else {
+        return Ok(None);
+    };
+    let sql = match driver() {
+        Driver::Postgres => "SELECT current_database()",
+        _ => "SELECT DATABASE()",
+    };
+    let database: String = db::default_connection()?
+        .query(sql)
+        .scalar()
+        .await?
+        .unwrap();
+    let (server, _) = url.rsplit_once('/').unwrap();
+    db::manager().add_connection(
+        "outside",
+        laravel::config::database::ConnectionConfig::new(format!("{server}/{database}")),
+    );
+    Ok(Some("outside"))
 }
 
 /// The position of each checkpoint of `tenant`, in the order of the projectors' names.
@@ -1175,14 +1219,27 @@ async fn a_release_by_a_holder_that_lost_the_lease_leaves_the_new_holder_s() {
         .await;
 }
 
+/// The lock timeouts of the transactions of the handlers of `tenant`, each once.
+fn lock_timeouts_of(tenant: &str) -> Vec<String> {
+    let mut found: Vec<_> = WHERE
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(of, _, _, _)| of == tenant)
+        .map(|(_, _, _, timeout)| timeout.clone())
+        .collect();
+    found.dedup();
+    found
+}
+
 /// The threads and the connections that the handlers of `tenant` ran on, each once.
 fn where_of(tenant: &str) -> Vec<(std::thread::ThreadId, String)> {
     let mut found: Vec<_> = WHERE
         .lock()
         .unwrap()
         .iter()
-        .filter(|(of, _, _)| of == tenant)
-        .map(|(_, thread, connection)| (*thread, connection.clone()))
+        .filter(|(of, _, _, _)| of == tenant)
+        .map(|(_, thread, connection, _)| (*thread, connection.clone()))
         .collect();
     found.dedup();
     found
@@ -1235,6 +1292,13 @@ async fn a_slot_visits_one_tenant_at_a_time_on_its_own_thread_and_connection() {
                     "and the others wait a second at each tick"
                 );
             } else {
+                if driver() == Driver::Postgres {
+                    assert_eq!(
+                        lock_timeouts_of("slot_a"),
+                        ["10s"],
+                        "each round on a slot starts with the limits of its transaction"
+                    );
+                }
                 assert_eq!(a[0].1, "sourcery_visit_0_0");
                 assert_eq!(c.len(), 1);
                 assert_ne!(c[0].0, a[0].0, "slot 1 has a thread of its own");
