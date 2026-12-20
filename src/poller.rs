@@ -10,13 +10,13 @@ use std::time::{Duration, Instant};
 use laravel::config::app::Environment;
 use laravel::config::{Config, Env};
 use laravel::console::{Console, clap};
-use laravel::container::{Inject, Registrar};
+use laravel::container::{Container, Inject, Registrar};
 use laravel::context::Context;
 use laravel::db::{self, Driver};
 use laravel::foundation::{Host, ServiceProvider};
 use laravel::time::ToSpan;
 
-use crate::error::Error;
+use crate::error::{Error, Reach};
 use crate::lease::{self, Lease, Plan, Step, Watch};
 use crate::order::{self, End, LIMITS, Positioned, SLOT};
 use crate::projector::{self, Ended, Part, Waits, of_the_environment, wait};
@@ -57,7 +57,8 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// Add it to the application's providers, as
 /// `.with_providers(|providers| { providers.add(redhaven_sourcery::SourceryServiceProvider); })`.
 /// Without it, [`state`](crate::Stream::state) and [`execute`](crate::Stream::execute) return
-/// [`Error::NoProvider`].
+/// [`Error::NoProvider`]. With a tenancy package that can't run background work in its tenants,
+/// as Tenantry 0.12, the application doesn't boot: it fails with [`Error::NoVisits`].
 ///
 /// It adds a migration of the application, which creates two tables: `sourcery_signals` and
 /// `sourcery_poller`. Run `laravel migrate` after you add it.
@@ -120,6 +121,10 @@ impl ServiceProvider for SourceryServiceProvider {
         }
         app.commands().add::<Polling>();
         app.commands().add::<Restart>();
+    }
+
+    async fn boot(&self, _: &Container) -> laravel::Result<()> {
+        Ok(tenant::visits().await?)
     }
 }
 
@@ -687,6 +692,8 @@ enum Want {
     Soon,
     After(i64),
     Outage,
+    Later,
+    Gone,
     Failed {
         part: String,
         error: String,
@@ -707,10 +714,14 @@ impl Outcome {
         let delay = match want {
             Want::Nothing => None,
             Want::Now => Some(0),
+            Want::Gone => {
+                self.ended = true;
+                Some(0)
+            }
             Want::After(retry_in) => Some(retry_in.max(1)),
-            Want::Soon | Want::Outage => {
+            Want::Soon | Want::Outage | Want::Later => {
                 self.keep = true;
-                self.ended |= want == Want::Outage;
+                self.ended |= want != Want::Soon;
                 Some(SOON_MILLISECONDS)
             }
             Want::Failed { part, error, ends } => {
@@ -846,21 +857,31 @@ fn of_step(step: laravel::Result<Positioned>, driver: Driver) -> Want {
             End::Limits => Want::Now,
             End::Held | End::Busy => Want::Soon,
         },
-        Err(error) if of_the_environment(&error, driver) => Want::Outage,
-        Err(error) => failed("the step", &error),
+        Err(error) => unfailed(&error, driver).unwrap_or_else(|| failed("the step", &error)),
+    }
+}
+
+fn unfailed(error: &laravel::Error, driver: Driver) -> Option<Want> {
+    match error.downcast_ref::<Error>() {
+        Some(Error::TenantUnreachable {
+            reach: Reach::Gone, ..
+        }) => Some(Want::Gone),
+        Some(Error::TenantUnreachable { .. }) => Some(Want::Later),
+        _ if of_the_environment(error, driver) => Some(Want::Outage),
+        _ => None,
     }
 }
 
 fn of_projector(name: &str, part: laravel::Result<Part>, driver: Driver) -> Want {
     match part {
         Ok(part) => match part.ran.end {
-            Ended::Done | Ended::Stopped => Want::Nothing,
+            Ended::Done | Ended::Stopped | Ended::NoHead => Want::Nothing,
             Ended::Limits => Want::Now,
             Ended::Held | Ended::Busy => Want::Soon,
             Ended::Waits => Want::After(part.wait),
         },
-        Err(error) if of_the_environment(&error, driver) => Want::Outage,
-        Err(error) => part_failed(&format!("the projector `{name}`"), &error),
+        Err(error) => unfailed(&error, driver)
+            .unwrap_or_else(|| part_failed(&format!("the projector `{name}`"), &error)),
     }
 }
 
@@ -1214,6 +1235,50 @@ mod tests {
         let mut after = Outcome::of(Want::After(9_000));
         after.add(Want::Soon);
         assert_eq!(after.delay, Some(1_000));
+    }
+
+    fn unreachable(reach: Reach, work: crate::error::Work) -> laravel::Error {
+        Error::TenantUnreachable {
+            tenant: "acme".into(),
+            reach,
+            work,
+        }
+        .into()
+    }
+
+    #[test]
+    fn a_hold_that_gives_later_ends_the_visit_and_keeps_the_attempts_and_gone_wants_a_visit_now() {
+        let driver = Driver::Sqlite;
+        let order = crate::error::Work::Order;
+        let projector = crate::error::Work::Projector("p");
+        assert_eq!(
+            of_step(Err(unreachable(Reach::Later, order)), driver),
+            Want::Later
+        );
+        assert_eq!(
+            of_step(Err(unreachable(Reach::Gone, order)), driver),
+            Want::Gone
+        );
+        assert_eq!(
+            of_projector("p", Err(unreachable(Reach::Later, projector)), driver),
+            Want::Later
+        );
+        assert_eq!(
+            of_projector("p", Err(unreachable(Reach::Gone, projector)), driver),
+            Want::Gone
+        );
+        assert_eq!(
+            of_projector("p", Ok(part(Ended::NoHead, 0)), driver),
+            Want::Nothing
+        );
+
+        let later = Outcome::of(Want::Later);
+        assert_eq!(
+            (later.delay, later.keep, later.ended),
+            (Some(1_000), true, true)
+        );
+        let gone = Outcome::of(Want::Gone);
+        assert_eq!((gone.delay, gone.keep, gone.ended), (Some(0), false, true));
     }
 
     #[test]

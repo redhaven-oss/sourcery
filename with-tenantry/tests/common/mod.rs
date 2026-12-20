@@ -234,6 +234,39 @@ impl Deployment {
         configure(builder).create()
     }
 
+    /// The application, as `app` gives it, whose sessions on the application's database start at
+    /// `level`.
+    pub fn app_at(&self, level: Level) -> Application {
+        self.app_starting(&["projected"], level.statements(self.driver()))
+    }
+
+    /// The application, as `app_naming` gives it with `tables`, whose sessions on the
+    /// application's database start with `statements`.
+    pub fn app_starting(
+        &self,
+        tables: &[&'static str],
+        statements: Vec<&'static str>,
+    ) -> Application {
+        self.app_naming(tables, move |app| {
+            app.with_config(move |config, _| {
+                let app = config.database.connections.get_mut("app").unwrap();
+                for statement in &statements {
+                    *app = app.clone().initialize(*statement);
+                }
+            })
+        })
+    }
+
+    /// The server's driver: SQLite without a server.
+    pub fn driver(&self) -> Driver {
+        match self.server.as_deref().and_then(|url| url.split(':').next()) {
+            Some("postgres") => Driver::Postgres,
+            Some("mysql") => Driver::MySql,
+            Some("mariadb") => Driver::MariaDb,
+            _ => Driver::Sqlite,
+        }
+    }
+
     /// Runs `test` in `app`, on new databases, after the application's migrations.
     pub async fn run(&self, app: Application, test: impl AsyncFnOnce() -> laravel::Result<()>) {
         app.clone()
@@ -310,4 +343,139 @@ impl Deployment {
 
         Ok(has)
     }
+}
+
+/// The isolation of the application's sessions, and of their transactions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    /// SQLite's one level, and PostgreSQL's SERIALIZABLE.
+    Serializable,
+    ReadCommitted,
+    RepeatableRead,
+    /// MariaDB at REPEATABLE READ with `innodb_snapshot_isolation`: a write of a row that another
+    /// transaction changed after the read view fails with error 1020.
+    Snapshot,
+}
+
+impl Level {
+    /// Each level of `driver`.
+    pub fn each(driver: Driver) -> &'static [Self] {
+        match driver {
+            Driver::Sqlite => &[Self::Serializable],
+            Driver::MariaDb => &[Self::ReadCommitted, Self::RepeatableRead, Self::Snapshot],
+            _ => &[Self::ReadCommitted, Self::RepeatableRead],
+        }
+    }
+
+    /// The statements that start a session at the level. Each lock wait ends after 5 seconds, so a
+    /// test whose writer waits for the delete fails at once.
+    pub fn statements(self, driver: Driver) -> Vec<&'static str> {
+        let read_committed = self == Self::ReadCommitted;
+        match driver {
+            Driver::Sqlite => Vec::new(),
+            Driver::Postgres => vec![
+                match self {
+                    Self::ReadCommitted => {
+                        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED"
+                    }
+                    Self::Serializable => {
+                        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+                    }
+                    Self::RepeatableRead | Self::Snapshot => {
+                        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+                    }
+                },
+                "SET lock_timeout = '5s'",
+            ],
+            Driver::MySql | Driver::MariaDb => {
+                let mut statements = vec![
+                    if read_committed {
+                        "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"
+                    } else {
+                        "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+                    },
+                    "SET SESSION innodb_lock_wait_timeout = 5",
+                ];
+                if driver == Driver::MariaDb {
+                    statements.push(if self == Self::Snapshot {
+                        "SET SESSION innodb_snapshot_isolation = ON"
+                    } else {
+                        "SET SESSION innodb_snapshot_isolation = OFF"
+                    });
+                }
+                statements
+            }
+        }
+    }
+
+    /// A name for the databases of a test at the level.
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Serializable => "sqlite",
+            Self::ReadCommitted => "rc",
+            Self::RepeatableRead => "rr",
+            Self::Snapshot => "snapshot",
+        }
+    }
+}
+
+/// The locks that the transactions of the application's database wait for: on PostgreSQL, the
+/// `wait_event` of each, such as `advisory` or `tuple`; on MySQL and MariaDB, the table of each.
+pub async fn lock_waits() -> laravel::Result<BTreeSet<String>> {
+    let connection = db::default_connection()?;
+    if connection.driver() == Driver::Postgres {
+        let sql = "SELECT CAST(wait_event AS TEXT) FROM pg_stat_activity \
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        let waiting = connection.query(sql).select_as::<String>().await?;
+        return Ok(waiting.into_iter().collect());
+    }
+    let status: Vec<(String, String, String)> = connection
+        .query("SHOW ENGINE INNODB STATUS")
+        .select_as()
+        .await?;
+    let database = connection
+        .query("SELECT CAST(DATABASE() AS CHAR)")
+        .scalar::<String>()
+        .await?
+        .unwrap_or_default();
+    let ours = format!("table `{database}`.`");
+    let mut tables = BTreeSet::new();
+    for (.., status) in &status {
+        let transactions = status.split("\nTRANSACTIONS\n").nth(1).unwrap_or_default();
+        for transaction in transactions.split("---TRANSACTION") {
+            let Some((_, waiting)) = transaction.split_once("FOR THIS LOCK TO BE GRANTED") else {
+                continue;
+            };
+            if let Some((_, table)) = waiting.split_once(&ours) {
+                tables.insert(table.split('`').next().unwrap_or_default().to_owned());
+            }
+        }
+    }
+    Ok(tables)
+}
+
+/// What a transaction waits for while it waits for the gate of a tenant: an advisory lock on
+/// PostgreSQL, a row of `tenant_gates` on MySQL and MariaDB.
+pub fn the_gate(driver: Driver) -> BTreeSet<String> {
+    let lock = match driver {
+        Driver::Postgres => "advisory",
+        _ => "tenant_gates",
+    };
+    BTreeSet::from([lock.to_owned()])
+}
+
+/// Waits until a transaction waits for a lock, 2 seconds at most, and returns what the
+/// transactions wait for, as `lock_waits` says. The test fails when `delete` ends first.
+pub async fn until_a_lock_waits(
+    delete: &tokio::task::JoinHandle<laravel::Result<()>>,
+) -> laravel::Result<BTreeSet<String>> {
+    for _ in 0..2_000 {
+        let waits = lock_waits().await?;
+        if !waits.is_empty() {
+            return Ok(waits);
+        }
+        assert!(!delete.is_finished(), "the delete waits for no lock");
+        laravel::task::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    panic!("no transaction waits for a lock");
 }

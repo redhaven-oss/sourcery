@@ -76,8 +76,13 @@ fn moved(events: u64, full: bool) -> Round {
 /// Runs steps of `tenant` until no event of it waits for a position. Returns how many events got
 /// positions.
 async fn drain(tenant: &str) -> laravel::Result<u64> {
+    let started = Instant::now();
     let mut events = 0;
     loop {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the step reached the end of the order of `{tenant}` within 15 seconds"
+        );
         let positioned = position(tenant, LIMITS).await?;
         events += positioned.events;
         match positioned.end {
@@ -545,6 +550,10 @@ async fn positions_follow_versions_when_event_ids_are_out_of_order_and_a_batch_c
 
             let mut rounds = Vec::new();
             loop {
+                assert!(
+                    rounds.len() < 10,
+                    "the step reached the end in 6 rounds: {rounds:?}"
+                );
                 let positioned = position("", limits(7, 1, Duration::from_secs(1))).await?;
                 rounds.push(positioned.events);
                 if positioned.end != End::Limits {

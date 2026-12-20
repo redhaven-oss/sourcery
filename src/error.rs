@@ -24,6 +24,15 @@ impl std::fmt::Display for Work {
     }
 }
 
+/// What the tenancy package's hold gave, when it didn't let work commit in a tenant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// A delete or a create of the tenant holds it.
+    Later,
+    /// The tenant is gone, or its ID names another tenant.
+    Gone,
+}
+
 /// Why Sourcery stopped some work.
 ///
 /// Each error reaches the caller in a [`laravel::Error`], so `?` returns it from a handler with
@@ -423,9 +432,11 @@ pub enum Error {
         own_database: bool,
     },
     /// The tenancy package can't run background work in its tenants: its `Tenancy` of
-    /// `redhaven-tenant` has no `visits`. So a visit of a tenant runs nothing.
+    /// `redhaven-tenant` has no `visits`. So no visit could run work in a tenant, and no hold could
+    /// let a transaction of a tenant commit.
     ///
-    /// A visit that meets it counts as a failure of the visit.
+    /// [`SourceryServiceProvider`](crate::SourceryServiceProvider) returns it when the application
+    /// boots, before any SQL, and the application doesn't start. Tenantry 0.12 is such a package.
     #[error(
         "the tenancy package `{package}` can't run background work in its tenants; Sourcery's \
          poller needs a release built on redhaven-tenant 1.1 with `Tenancy::visits` \
@@ -434,6 +445,30 @@ pub enum Error {
     NoVisits {
         /// The name of the tenancy package.
         package: &'static str,
+    },
+    /// The tenancy package didn't let the work commit in the tenant: another transaction is deleting
+    /// or creating it, or the tenant is gone. So the work wrote nothing. The tenancy package's hold
+    /// is the last statement of each transaction that writes the tenant's rows, and the transaction
+    /// commits only when the hold gives `Yes`.
+    ///
+    /// `reach` is [`Reach::Later`] while a delete or a create holds the tenant, and
+    /// [`Reach::Gone`] when the tenant is gone, or its ID names another tenant. A delete ends with
+    /// the tenant gone, so `execute` doesn't run the work again.
+    ///
+    /// A hold that fails with a serialization failure, 40001, or MariaDB's error 1020 gives no
+    /// answer. The server ended the transaction, as it can for other work than a delete, such as a
+    /// write skew at SERIALIZABLE. So Sourcery runs its own transaction again, and the next hold
+    /// gives the answer. Inside a transaction of the caller, the call returns the database's own
+    /// error.
+    #[error("{}", unreachable(tenant, *reach, *work))]
+    #[status(409)]
+    TenantUnreachable {
+        /// The tenant's ID.
+        tenant: String,
+        /// What the tenancy package's hold gave: `Later` or `Gone`.
+        reach: Reach,
+        /// The work that wrote nothing.
+        work: Work,
     },
     /// The visits of a tenant failed 5 times in a row, outside the projectors' own failures.
     /// Sourcery reports it through `laravel::report` at the 5th failure, then at every 12th.
@@ -469,6 +504,19 @@ pub enum Error {
     },
 }
 
+fn unreachable(tenant: &str, reach: Reach, work: Work) -> String {
+    let held = if reach == Reach::Gone {
+        "was deleted, or its ID now names another tenant"
+    } else {
+        "is being deleted or created"
+    };
+    let nothing = match work {
+        Work::Stream(_) => "nothing was appended".to_owned(),
+        work => format!("{work} changed nothing"),
+    };
+    format!("the tenant `{tenant}` {held}; {nothing}")
+}
+
 fn other_connection(tenant: &str, found: &str, expected: &str, own_database: bool) -> String {
     if own_database {
         format!(
@@ -495,6 +543,32 @@ fn other_connection(tenant: &str, found: &str, expected: &str, own_database: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tenant_unreachable_says_what_held_the_tenant_and_what_changed_nothing() {
+        let text = |reach, work| {
+            Error::TenantUnreachable {
+                tenant: "acme".to_owned(),
+                reach,
+                work,
+            }
+            .to_string()
+        };
+        assert_eq!(
+            text(Reach::Later, Work::Stream("order")),
+            "the tenant `acme` is being deleted or created; nothing was appended"
+        );
+        assert_eq!(
+            text(Reach::Gone, Work::Order),
+            "the tenant `acme` was deleted, or its ID now names another tenant; the step of the \
+             order changed nothing"
+        );
+        assert_eq!(
+            text(Reach::Gone, Work::Projector("sales")),
+            "the tenant `acme` was deleted, or its ID now names another tenant; the run of the \
+             projector `sales` changed nothing"
+        );
+    }
 
     #[test]
     fn other_connection_names_the_fix_of_its_cause() {

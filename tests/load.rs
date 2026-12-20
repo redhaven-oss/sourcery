@@ -277,6 +277,22 @@ fn work(
     tasks
 }
 
+/// Runs steps of `tenant` until no event of it waits for a position, within 15 seconds: a step that
+/// never reaches an end, as one that never creates the head, fails the test instead of hanging it.
+async fn step_to_the_end(tenant: &str) -> laravel::Result<()> {
+    let started = Instant::now();
+    loop {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the step reached the end of the order of `{tenant}` within 15 seconds"
+        );
+        let end = position(tenant, LIMITS).await?.end;
+        if end == End::Done {
+            return Ok(());
+        }
+    }
+}
+
 /// Runs the projector to the end of the order of `tenant`, without failures, within 15 seconds:
 /// a run that never reaches an end fails the test instead of hanging it.
 async fn drain(projector: &str, tenant: &str) -> laravel::Result<()> {
@@ -380,7 +396,7 @@ async fn under_load(deployment: &'static Deployment, seconds: u64) {
 
             let mut wrong = Vec::new();
             for tenant in TENANTS {
-                while position(tenant, LIMITS).await?.end != End::Done {}
+                step_to_the_end(tenant).await?;
                 for projector in PROJECTORS {
                     drain(projector, tenant).await?;
                     wrong.extend(self::wrong(projector, tenant).await?);

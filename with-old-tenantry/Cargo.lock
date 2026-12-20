@@ -905,7 +905,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2845,7 +2845,7 @@ dependencies = [
 [[package]]
 name = "redhaven-tenant"
 version = "1.1.0"
-source = "git+https://github.com/redhaven-oss/tenantry?rev=a18ace8cb8ccf8102eed82a32e9448c90ee6c2b7#a18ace8cb8ccf8102eed82a32e9448c90ee6c2b7"
+source = "git+https://github.com/redhaven-oss/tenantry?rev=fe01f55eaaaded7efe7985909d31a9cf8aece90b#fe01f55eaaaded7efe7985909d31a9cf8aece90b"
 dependencies = [
  "inventory",
  "tokio",
@@ -3031,7 +3031,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3097,7 +3097,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3517,7 +3517,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

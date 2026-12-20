@@ -46,7 +46,7 @@ pub async fn project() -> laravel::Result<()> {
                 return Err(failure);
             }
             match part.ran.end {
-                Ended::Done => break,
+                Ended::Done | Ended::NoHead => break,
                 Ended::Limits | Ended::Waits => {}
                 Ended::Held | Ended::Busy => busy = retried(busy, name)?,
                 Ended::Stopped => return Err(projector::stopped_at(name).await?.into()),

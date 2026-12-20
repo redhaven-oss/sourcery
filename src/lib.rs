@@ -143,8 +143,7 @@
 //!   ends as busy.
 //! - A tenancy package that deletes a tenant at READ COMMITTED makes no other tenant wait.
 //!
-//! A row whose event is gone gets no position: the step removes it. The delete of a tenant leaves
-//! such a row when an append to the tenant commits during the delete.
+//! A row whose event is gone gets no position: the step removes it.
 //!
 //! The poller of [`SourceryServiceProvider`] runs the step in the background, in a visit of the
 //! tenant, before each projector. In a test, [`testing::project`] runs it.
@@ -162,10 +161,14 @@
 //! - On MySQL and MariaDB, the first step of a tenant inserts the tenant's head. During the delete
 //!   of the tenant, that insert waits for the delete to end. At REPEATABLE READ, it waits during
 //!   the delete of a tenant beside it too.
-//! - On MariaDB with `innodb_snapshot_isolation`, Tenantry 0.12.1 reads the tenant's row before
-//!   it deletes the tenant's rows, without a lock. So MariaDB fails its delete with error 1020 when
-//!   a step, an append, or a round of a projector changed one of those rows since. The delete
-//!   changes nothing then, and returns the error. Run it again.
+//! - Each transaction of Sourcery that writes a tenant's rows ends with the tenancy package's
+//!   hold, through `redhaven-tenant`. It commits only when the hold gives `Yes`. During the delete
+//!   or the create of the tenant, the hold gives `Later`, and once the tenant is gone, `Gone`. Then
+//!   the transaction rolls back, and the call returns [`Error::TenantUnreachable`]. So the delete
+//!   removes each row that such a transaction committed, and none commits after. A hold that fails
+//!   with a serialization failure or MariaDB's error 1020 gives no answer: Sourcery runs its own
+//!   transaction again, and inside a transaction of the caller, the call returns the database's
+//!   own error.
 //!
 //! # Projectors
 //!
@@ -356,16 +359,17 @@
 //!
 //! A checkpoint keeps the ID of the event at its position. When the order holds another event
 //! there, or none, the projector stops for the tenant at once. Sourcery reports
-//! [`Error::CheckpointNotInOrder`] through `laravel::report`, once. A run that raced the delete
-//! of a tenant leaves such a checkpoint for a new tenant with the same ID, with rows in the
-//! projector's tables. So does a writer other than Sourcery that changes `sourcery_positions`.
-//! Delete the projector's rows of the tenant, then start the projector over from position 0.
+//! [`Error::CheckpointNotInOrder`] through `laravel::report`, once. A writer other than Sourcery
+//! that changes `sourcery_positions` leaves such a checkpoint. Delete the projector's rows of the
+//! tenant, then start the projector over from position 0.
 //!
 //! # Tenants
 //!
 //! A tenancy package runs each piece of work in a tenant, or in central, which is work for the
 //! platform and for no tenant. It says so through the crate `redhaven-tenant`, which Sourcery
-//! reads. Sourcery needs Tenantry 0.12.1 or later. An earlier Tenantry says nothing there. Adding a
+//! reads. Sourcery needs Tenantry 0.13 or later. Tenantry 0.12.1 can't let Sourcery's poller run
+//! work in its tenants: an application with it fails to boot with [`Error::NoVisits`], before any
+//! SQL. A Tenantry before 0.12.1 says nothing through `redhaven-tenant`. Adding a
 //! crate doesn't update the lock file, so an application that already has Tenantry can keep an
 //! earlier one when it adds Sourcery. The provider of an earlier Tenantry sets a section of the
 //! application's config, and Sourcery finds the section. Then each [`state`](Stream::state), each
@@ -440,18 +444,13 @@
 //!   SQLite, each writer waits for it.
 //! - Run a projector in its tenant, as with Tenantry's `run`. Then its handler writes on the
 //!   tenant's connection, and the tenancy package checks each query of a tenant table.
-//! - The delete of a tenant can run beside a round of a projector in the tenant. By default,
-//!   Tenantry 0.12.1 deletes the rows of the application's tables first, then Sourcery's. So the
-//!   round can write rows that the delete already passed. On PostgreSQL, those rows outlive the
-//!   delete. On MySQL and MariaDB, the database ends the round or the delete in a deadlock, or
-//!   MariaDB fails the delete with error 1020. Tenantry deletes the rows of the tables that the
-//!   application names in the reverse order of the names. So name `sourcery_checkpoints` after
-//!   the projector's tables, as
-//!   `.tenant_table("daily_sales").tenant_table("sourcery_checkpoints")`. Then the delete deletes
-//!   the checkpoints first, and waits for a round that holds one. Once the round commits, the
-//!   delete deletes the rows that it wrote, on each database. On MariaDB with
-//!   `innodb_snapshot_isolation`, Tenantry 0.12.1 can still fail the delete with error 1020. Run
-//!   it again.
+//! - The delete of a tenant can run beside a round of a projector in the tenant. Tenantry locks
+//!   the tenant's gate first. Then it deletes the tenant's rows of `sourcery_checkpoints` and
+//!   `sourcery_heads`, which Sourcery marks to be deleted first, and then those of the other
+//!   tables. A round that held before the lock commits, and the delete waits for it, then deletes
+//!   what it wrote. A round that holds after finds the gate locked: it rolls back with what its
+//!   handler wrote. So no row of the deleted tenant remains, from Sourcery or from a handler that
+//!   writes in its round.
 
 #![warn(
     missing_docs,
@@ -482,7 +481,7 @@ mod tenant;
 pub mod testing;
 
 pub use self::aggregate::{Aggregate, fold};
-pub use self::error::{Error, Work};
+pub use self::error::{Error, Reach, Work};
 pub use self::event::{Event, EventSet, projector};
 pub use self::poller::SourceryServiceProvider;
 pub use self::projector::Recorded;

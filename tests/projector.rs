@@ -320,7 +320,12 @@ async fn append<A: Aggregate<Event = OrderEvent>>(
 
 /// Runs steps of `tenant` until no event of it waits for a position.
 async fn drain(tenant: &str) -> laravel::Result<()> {
+    let started = Instant::now();
     loop {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the step reached the end of the order of `{tenant}` within 15 seconds"
+        );
         match position(tenant, LIMITS).await?.end {
             redhaven_sourcery::__private::End::Done => return Ok(()),
             redhaven_sourcery::__private::End::Limits => {}
@@ -485,11 +490,21 @@ async fn each_event_reaches_its_projector_once_in_order_with_where_it_was_record
 }
 
 #[laravel::test]
-async fn a_run_creates_the_checkpoint_at_0_and_one_with_no_event_reads_nothing() {
+async fn a_run_creates_the_checkpoint_only_for_a_tenant_with_a_head_and_one_with_no_event_reads_nothing()
+ {
     deployed("projector_create", async || {
         assert_eq!(checkpoint("create", "sales").await?, None);
+        assert_eq!(
+            run("sales", "create", LIMITS).await?,
+            ran(0, Ended::NoHead),
+            "a tenant without a head has no event in the order, and gets no checkpoint"
+        );
+        assert_eq!(checkpoint("create", "sales").await?, None);
+        append::<Order>("create", "1", 1, false).await?;
+        drain("create").await?;
+        assert_eq!(run("sales", "create", LIMITS).await?, ran(1, Ended::Done));
+        assert_eq!(checkpoint_of("create", "sales").await?, Checkpoint::at(1));
         assert_eq!(run("sales", "create", LIMITS).await?, ran(0, Ended::Done));
-        assert_eq!(checkpoint_of("create", "sales").await?, Checkpoint::at(0));
         assert_eq!(checkpoint("create", "shipments").await?, None);
         assert_eq!(checkpoint("create_2", "sales").await?, None);
         Ok(())
@@ -1247,11 +1262,22 @@ async fn the_first_statement_of_each_transaction_of_a_run_is_the_lock_of_its_che
             .collect();
         assert_eq!(
             transactions.len(),
-            4,
-            "the round that finds no checkpoint, the round, its cut, the failure: {sent:#?}"
+            5,
+            "the round that finds no checkpoint, the create of the checkpoint, the round, its \
+             cut, the failure: {sent:#?}"
         );
-        for at in transactions {
-            assert_eq!(normalized[at + 1], lock, "{sent:#?}");
+        let head = match driver() {
+            Driver::Postgres => "select position from sourcery_heads where tenant_id = $1 limit 1",
+            _ => "select position from sourcery_heads where tenant_id = ? limit 1",
+        };
+        for (n, at) in transactions.into_iter().enumerate() {
+            let first = if n == 1 { head } else { lock };
+            assert_eq!(
+                normalized[at + 1],
+                first,
+                "the create of the checkpoint reads the head first, and each round locks its \
+                 checkpoint first: {sent:#?}"
+            );
         }
         assert!(!normalized.iter().any(|sql| sql.contains("nowait")));
         let order_locks = normalized.iter().filter(|sql| {
@@ -1330,12 +1356,15 @@ async fn a_run_that_fails_at_any_statement_of_sourcery_changes_nothing_it_did_no
         let sent = statements.lock().unwrap().split_off(0);
         let count = sent.iter().filter(|sql| of_a_run(sql)).count();
         assert_eq!(
-            count, 10,
-            "the round that finds no checkpoint, the check and the insert of the checkpoint, 2 \
-             rounds, the failure"
+            count, 11,
+            "the round that finds no checkpoint, the check, the read of the head and the insert \
+             of the checkpoint, 2 rounds, the failure"
         );
         let begins = std::mem::take(&mut *begun.lock().unwrap());
-        assert_eq!(begins, 4, "3 rounds and the failure");
+        assert_eq!(
+            begins, 5,
+            "3 rounds, the create of the checkpoint, and the failure"
+        );
 
         let next = Arc::new(Mutex::new(None));
         fail_after(&next);
@@ -1563,9 +1592,13 @@ async fn runs_steps_and_appends_at_once_for_seconds_give_each_event_to_each_proj
                         assert!(
                             matches!(
                                 done.end,
-                                Ended::Done | Ended::Limits | Ended::Held | Ended::Busy
+                                Ended::Done
+                                    | Ended::Limits
+                                    | Ended::Held
+                                    | Ended::Busy
+                                    | Ended::NoHead
                             ),
-                            "{done:?}"
+                            "{done:?}: before the first step of the tenant, it has no head"
                         );
                         runs += 1;
                     }
@@ -1669,14 +1702,24 @@ async fn a_first_run_whose_checkpoint_another_run_creates_at_the_same_moment_goe
             append::<Order>("created", "1", 3, false).await?;
             drain("created").await?;
             let thread = std::thread::current().id();
+            let checked = Arc::new(Mutex::new(false));
             let raced = Arc::new(Mutex::new(false));
             db::manager().before_executing({
-                let raced = Arc::clone(&raced);
+                let checked = Arc::clone(&checked);
                 move |query| {
                     let sql = query.sql.to_lowercase();
-                    let creates = sql.starts_with("insert") && sql.contains("sourcery_checkpoints");
+                    if sql.starts_with("select exists") && sql.contains("sourcery_checkpoints") {
+                        *checked.lock().unwrap() = std::thread::current().id() == thread;
+                    }
+                    Ok(())
+                }
+            });
+            db::manager().before_starting_transaction({
+                let raced = Arc::clone(&raced);
+                move |_, _| {
                     let mut raced = raced.lock().unwrap();
-                    if creates && !*raced && std::thread::current().id() == thread {
+                    if *checked.lock().unwrap() && !*raced && std::thread::current().id() == thread
+                    {
                         *raced = true;
                         run_to_the_end_elsewhere(deployment, "created");
                     }
@@ -1702,9 +1745,9 @@ async fn a_failure_whose_checkpoint_another_run_moved_since_is_never_recorded() 
         .run(app(deployment), async || {
             create_read_tables().await?;
             let cases = [
-                ("moved_before_the_record", 1, 3, 0),
-                ("moved_before_the_cut", 3, 3, 0),
-                ("moved_after_the_cut", 3, 4, 2),
+                ("moved_before_the_record", 1, 4, 0),
+                ("moved_before_the_cut", 3, 4, 0),
+                ("moved_after_the_cut", 3, 5, 2),
             ];
             for (tenant, at, between, cut) in cases {
                 append::<Order>(tenant, "1", 4, false).await?;

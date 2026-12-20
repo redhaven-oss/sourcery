@@ -12,10 +12,11 @@ use laravel::time::Timestamp;
 
 use crate::error::{Error, Work};
 use crate::event::{self, EventSet};
-use crate::order::{self, Limits, Ordered};
-use crate::tenant::{CHECKPOINTS, COLUMN, Tenant};
+use crate::order::{self, Hold, Limits, Ordered};
+use crate::tenant::{CHECKPOINTS, COLUMN, HEADS, Tenant};
 
 const MOST_ATTEMPTS: u32 = 10;
+const CLEAR_ATTEMPTS: u32 = 3;
 const IDLE: Duration = Duration::from_secs(10);
 const FIRST_WAIT_MILLISECONDS: i64 = 1_000;
 const LONGEST_WAIT_MILLISECONDS: i64 = 300_000;
@@ -226,6 +227,9 @@ pub enum Ended {
     Waits,
     /// The projector is stopped for the tenant, until it is restarted.
     Stopped,
+    /// The tenant had no head, so no event has a position, and the run created no checkpoint. A
+    /// tenant that was deleted has none.
+    NoHead,
 }
 
 enum Round {
@@ -264,6 +268,7 @@ pub(crate) struct Part {
 struct Seen {
     start: Option<i64>,
     failed: Option<u64>,
+    hold: Hold,
 }
 
 type CheckpointRow = (i64, Option<Uuid>, i32, Option<i64>, bool, i64);
@@ -285,7 +290,10 @@ struct Checkpoint {
 /// [`Error::Outside`] with one.
 ///
 /// It runs on the default connection, which holds the tenant's tables. It creates the checkpoint
-/// when the tenant has none, at position 0. It runs rounds, each in a transaction of its own,
+/// when the tenant has none, at position 0, if the tenant has a head. A tenant without a head has
+/// no event in the order, so the call creates nothing and ends [`Ended::NoHead`]. Each transaction
+/// that writes ends with the tenancy package's hold, and commits only when it gives `Yes`. It runs
+/// rounds, each in a transaction of its own,
 /// while each round fills `limits.events`, up to the limits. A round locks the checkpoint, reads
 /// the events after it, runs the handler on each in order, and moves the checkpoint to the last.
 /// A round whose checkpoint another transaction holds changes nothing, and the call ends, and
@@ -301,7 +309,8 @@ struct Checkpoint {
 /// # Errors
 ///
 /// [`Error::ProjectorInTransaction`] inside a transaction, [`Error::UnknownProjector`],
-/// [`Error::SameProjectorName`], an error of the scope, or the database's error, as when the
+/// [`Error::SameProjectorName`], an error of the scope, [`Error::TenantUnreachable`] when the
+/// tenancy package's hold doesn't let a transaction commit, or the database's error, as when the
 /// insert of the checkpoint waits past the lock wait timeout. Each round that fails changes
 /// nothing.
 pub async fn run(projector: &str, limits: Limits) -> laravel::Result<Ran> {
@@ -366,7 +375,12 @@ pub(crate) async fn run_in(projector: &str, limits: Limits, waits: Waits) -> lar
 /// tenant, so that its next run tries the event after its checkpoint again. A tenant without a
 /// checkpoint keeps none.
 ///
-/// It updates the checkpoint, so it waits for a round that holds the checkpoint to end.
+/// It updates the checkpoint, so it waits for a round that holds the checkpoint to end. When it
+/// updated the checkpoint, the tenancy package's hold is the last statement of its transaction,
+/// and it commits only when the hold gives `Yes`. A deadlock, a serialization failure, or
+/// MariaDB's error 1020, of the hold or of the update, runs the transaction again, 3 times in all.
+/// So an update that waited for the delete of the tenant at REPEATABLE READ runs again, and finds
+/// no checkpoint.
 ///
 /// It works for the tenant of the scope that it runs in: the tenant's ID in a tenant's scope, and
 /// no tenant in central. Outside both, it is no tenant without a tenancy package, and
@@ -375,7 +389,8 @@ pub(crate) async fn run_in(projector: &str, limits: Limits, waits: Waits) -> lar
 /// # Errors
 ///
 /// [`Error::ProjectorInTransaction`] inside a transaction, [`Error::UnknownProjector`],
-/// [`Error::SameProjectorName`], an error of the scope, or the database's error.
+/// [`Error::SameProjectorName`], an error of the scope, [`Error::TenantUnreachable`] when the
+/// tenancy package's hold doesn't let the update commit, or the database's error.
 pub async fn restart(projector: &str) -> laravel::Result<()> {
     clear(projector, false).await
 }
@@ -385,7 +400,12 @@ pub async fn restart(projector: &str) -> laravel::Result<()> {
 /// the tenant from the first. It changes no table of the projector. A later release replays
 /// projectors with it. A tenant without a checkpoint keeps none.
 ///
-/// It updates the checkpoint, so it waits for a round that holds the checkpoint to end.
+/// It updates the checkpoint, so it waits for a round that holds the checkpoint to end. When it
+/// updated the checkpoint, the tenancy package's hold is the last statement of its transaction,
+/// and it commits only when the hold gives `Yes`. A deadlock, a serialization failure, or
+/// MariaDB's error 1020, of the hold or of the update, runs the transaction again, 3 times in all.
+/// So an update that waited for the delete of the tenant at REPEATABLE READ runs again, and finds
+/// no checkpoint.
 ///
 /// It works for the tenant of the scope that it runs in: the tenant's ID in a tenant's scope, and
 /// no tenant in central. Outside both, it is no tenant without a tenancy package, and
@@ -394,7 +414,8 @@ pub async fn restart(projector: &str) -> laravel::Result<()> {
 /// # Errors
 ///
 /// [`Error::ProjectorInTransaction`] inside a transaction, [`Error::UnknownProjector`],
-/// [`Error::SameProjectorName`], an error of the scope, or the database's error.
+/// [`Error::SameProjectorName`], an error of the scope, [`Error::TenantUnreachable`] when the
+/// tenancy package's hold doesn't let the update commit, or the database's error.
 pub async fn start_over(projector: &str) -> laravel::Result<()> {
     clear(projector, true).await
 }
@@ -406,33 +427,56 @@ async fn clear(projector: &str, from_0: bool) -> laravel::Result<()> {
     let projector = find(projector)?;
     let tenant = Tenant::current(Work::Projector(projector.name))?;
     let tenant = tenant.as_str();
-    if !exists(tenant, projector.name).await? {
-        return Ok(());
+    let mut attempt = 1;
+    loop {
+        let mut hold = Hold::default();
+        let done = cleared(projector, tenant, from_0, &mut hold).await;
+        match hold.after(done) {
+            Err(error) if ended_the_transaction(&error) && attempt < CLEAR_ATTEMPTS => {
+                attempt += 1;
+            }
+            done => return done,
+        }
     }
-    let checkpoint =
-        db::table(CHECKPOINTS).filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name));
-    if from_0 {
-        checkpoint
-            .update(values! {
-                position: 0_i64,
-                event_id: None::<Uuid>,
-                attempts: 0_i32,
-                last_error: None::<String>,
-                next_attempt_at: None::<i64>,
-                stopped: false,
-            })
-            .await?;
-    } else {
-        checkpoint
-            .update(values! {
-                attempts: 0_i32,
-                last_error: None::<String>,
-                next_attempt_at: None::<i64>,
-                stopped: false,
-            })
-            .await?;
-    }
-    Ok(())
+}
+
+async fn cleared(
+    projector: &Projector,
+    tenant: &str,
+    from_0: bool,
+    hold: &mut Hold,
+) -> laravel::Result<()> {
+    db::transaction(async |_| {
+        let checkpoint = db::table(CHECKPOINTS)
+            .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name));
+        let updated = if from_0 {
+            checkpoint
+                .update(values! {
+                    position: 0_i64,
+                    event_id: None::<Uuid>,
+                    attempts: 0_i32,
+                    last_error: None::<String>,
+                    next_attempt_at: None::<i64>,
+                    stopped: false,
+                })
+                .await?
+        } else {
+            checkpoint
+                .update(values! {
+                    attempts: 0_i32,
+                    last_error: None::<String>,
+                    next_attempt_at: None::<i64>,
+                    stopped: false,
+                })
+                .await?
+        };
+        if updated > 0 {
+            hold.last(tenant, Work::Projector(projector.name), false)
+                .await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 async fn first_round(
@@ -454,11 +498,16 @@ async fn first_round(
     if !none || exists(tenant, projector.name).await? {
         return Ok(Some(first));
     }
-    let created = create(tenant, projector.name).await.map(|()| true);
-    if !unless_busy(created, false)? {
-        return Ok(None);
+    match unless_busy(create(tenant, projector.name).await, Created::Busy)? {
+        Created::Busy => Ok(None),
+        Created::NoHead => Ok(Some(Round::Ended {
+            events: 0,
+            end: Ended::NoHead,
+            wait: 0,
+            failure: None,
+        })),
+        Created::Yes => Ok(Some(round(projector, tenant, events, waits).await?)),
     }
-    Ok(Some(round(projector, tenant, events, waits).await?))
 }
 
 async fn round(
@@ -487,7 +536,7 @@ async fn round(
             wait: 0,
             failure: None,
         };
-        let error = match unless_busy(done, Batch::Ended(Ended::Busy)) {
+        let error = match unless_busy(seen.hold.answer(done)?, Batch::Ended(Ended::Busy)) {
             Ok(Batch::Handled {
                 events: handled,
                 position,
@@ -596,6 +645,9 @@ async fn round_of(
                 stopped: true,
             })
             .await?;
+        seen.hold
+            .last(tenant, Work::Projector(projector.name), false)
+            .await?;
         return Ok(Batch::NotInOrder(report));
     }
     if waits == Waits::Kept && wait_left(checkpoint.next_attempt_at, checkpoint.clock) > 0 {
@@ -624,6 +676,9 @@ async fn round_of(
         handled += 1;
     }
     move_to(tenant, projector.name, last.0, last.1).await?;
+    seen.hold
+        .last(tenant, Work::Projector(projector.name), false)
+        .await?;
     Ok(Batch::Handled {
         events: handled,
         position: last.0,
@@ -707,6 +762,7 @@ async fn record(
     failure: String,
     stops: Stops,
 ) -> laravel::Result<(Ended, i64)> {
+    let mut hold = Hold::default();
     let done = db::transaction(async |_| {
         order::first_of_round().await?;
         let Some(checkpoint) = lock(tenant, projector.name).await? else {
@@ -734,6 +790,8 @@ async fn record(
                 stopped: stopped,
             })
             .await?;
+        hold.last(tenant, Work::Projector(projector.name), false)
+            .await?;
         if !stopped {
             return Ok(((Ended::Waits, wait(attempts)), None));
         }
@@ -747,7 +805,7 @@ async fn record(
         Ok(((Ended::Stopped, 0), Some(report)))
     })
     .await;
-    let (end, report) = unless_busy(done, ((Ended::Busy, 0), None))?;
+    let (end, report) = unless_busy(hold.after(done), ((Ended::Busy, 0), None))?;
     if let Some(report) = report {
         laravel::report(report);
     }
@@ -920,17 +978,39 @@ async fn exists(tenant: &str, projector: &str) -> laravel::Result<bool> {
         .await
 }
 
-async fn create(tenant: &str, projector: &str) -> laravel::Result<()> {
-    let checkpoint = values! {
-        tenant_id: tenant,
-        projector: projector,
-        position: 0_i64,
-        attempts: 0_i32,
-        stopped: false,
-    };
-    match db::table(CHECKPOINTS).insert(checkpoint).await {
-        Err(error) if !db::is_unique_violation(&error) => Err(error),
-        _ => Ok(()),
+enum Created {
+    Yes,
+    NoHead,
+    Busy,
+}
+
+async fn create(tenant: &str, projector: &'static str) -> laravel::Result<Created> {
+    let mut hold = Hold::default();
+    let done = db::transaction(async |_| {
+        let head: Option<i64> = db::table(HEADS)
+            .select(["position"])
+            .filter(col(COLUMN).eq(tenant))
+            .use_write_connection()
+            .first()
+            .await?;
+        if head.is_none() {
+            return Ok(Created::NoHead);
+        }
+        let checkpoint = values! {
+            tenant_id: tenant,
+            projector: projector,
+            position: 0_i64,
+            attempts: 0_i32,
+            stopped: false,
+        };
+        db::table(CHECKPOINTS).insert(checkpoint).await?;
+        hold.last(tenant, Work::Projector(projector), false).await?;
+        Ok(Created::Yes)
+    })
+    .await;
+    match hold.after(done) {
+        Err(error) if db::is_unique_violation(&error) => Ok(Created::Yes),
+        done => done,
     }
 }
 
@@ -1015,6 +1095,32 @@ fn ends_the_transaction(kind: ErrorKind, number: Option<u16>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_a_lost_connection_in_the_hold_is_an_outage() {
+        let reset = || {
+            DatabaseError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset",
+            ))
+        };
+        let plain = of_the_environment(&laravel::Error::from(reset()), Driver::Postgres);
+        let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(reset());
+        let through_the_hold = order::held_back("acme", false, &*boxed);
+        let wrapped: Box<dyn std::error::Error + Send + Sync> =
+            laravel::Error::from(reset()).into();
+        let wrapped_hold = order::held_back("acme", false, &*wrapped);
+        assert_eq!(
+            (
+                plain,
+                of_the_environment(&through_the_hold, Driver::Postgres),
+                of_the_environment(&wrapped_hold, Driver::Postgres),
+            ),
+            (true, true, true),
+            "the same reset is an outage in any other statement; through the hold it is \
+             {through_the_hold:?}"
+        );
+    }
 
     #[test]
     fn a_lock_wait_timeout_is_55p03_1205_or_sqlite_s_busy() {

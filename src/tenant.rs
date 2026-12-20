@@ -30,8 +30,8 @@ static LAST_CONFIG: Mutex<Option<Arc<Config>>> = Mutex::new(None);
 redhaven_tenant::tenant_table!(TenantTable::new(EVENTS, COLUMN));
 redhaven_tenant::tenant_table!(TenantTable::new(UNPOSITIONED, COLUMN));
 redhaven_tenant::tenant_table!(TenantTable::new(POSITIONS, COLUMN));
-redhaven_tenant::tenant_table!(TenantTable::new(HEADS, COLUMN));
-redhaven_tenant::tenant_table!(TenantTable::new(CHECKPOINTS, COLUMN));
+redhaven_tenant::tenant_table!(TenantTable::new(HEADS, COLUMN).locked_first());
+redhaven_tenant::tenant_table!(TenantTable::new(CHECKPOINTS, COLUMN).locked_first());
 
 pub(crate) struct Tenant(Option<Id>);
 
@@ -89,17 +89,22 @@ pub(crate) async fn visit(
     };
     match redhaven_tenant::run(current, work).await {
         Ok(reach) => Ok(reached(reach)),
-        Err(error) => {
-            let probe = redhaven_tenant::run(Current::Central, Box::pin(async {})).await;
-            match (probe, redhaven_tenant::tenancy()) {
-                (Err(_), Some(tenancy)) => Err(Error::NoVisits {
-                    package: tenancy.name(),
-                }
-                .into()),
-                _ => Err(laravel::Error::msg(error.to_string())),
-            }
-        }
+        Err(error) => Err(laravel::Error::msg(error.to_string())),
     }
+}
+
+pub(crate) async fn visits() -> Result<(), Error> {
+    let probe = redhaven_tenant::run(Current::Central, Box::pin(async {})).await;
+    match (probe, redhaven_tenant::tenancy()) {
+        (Err(_), Some(tenancy)) => Err(Error::NoVisits {
+            package: tenancy.name(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) async fn hold() -> Result<Reached, Box<dyn std::error::Error + Send + Sync>> {
+    redhaven_tenant::hold().await.map(reached)
 }
 
 fn reached(reach: Reach) -> Reached {

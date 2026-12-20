@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use common::*;
 use laravel::db::{self, Driver, col, values};
-use redhaven_sourcery::__private::{Ended, LIMITS, Ran, position, run as project, start_over};
+use redhaven_sourcery::__private::{Ended, LIMITS, Ran, position, run as project};
 use redhaven_sourcery::{Recorded, projector, stream};
 use redhaven_tenantry::{central, run, tenants};
 use tokio::sync::Notify;
@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 #[projector(name = "sales")]
 async fn sales(event: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
     let OrderEvent::Placed(placed) = event;
-    gate(&recorded.tenant, recorded.position).await;
+    gate(&database().await?, &recorded.tenant, recorded.position).await;
     db::table("projected")
         .insert(values! {
             tenant_id: recorded.tenant.as_str(),
@@ -34,34 +34,62 @@ struct Gate {
     release: Notify,
 }
 
-/// The events at which the handler waits: the tenant and the position. Each test has a database
-/// of its own, and a tenant ID of its own.
-static GATES: Mutex<Vec<(String, i64, Arc<Gate>)>> = Mutex::new(Vec::new());
+/// The events at which the handler waits: the database, the tenant and the position. Each test
+/// has a database of its own, and the tests that run at once use the same tenant IDs.
+static GATES: Mutex<Vec<GateAt>> = Mutex::new(Vec::new());
 
-async fn gate(tenant: &str, position: i64) {
+/// A gate, at its database, tenant and position.
+type GateAt = (String, String, i64, Arc<Gate>);
+
+/// How long a test waits for a handler at its gate, and a handler for its release.
+const GATE_WAIT: Duration = Duration::from_secs(30);
+
+/// The name of the database of the default connection: the test's own. The tests with gates
+/// skip SQLite, so there it is empty.
+async fn database() -> laravel::Result<String> {
+    let connection = db::default_connection()?;
+    let sql = match connection.driver() {
+        Driver::Sqlite => return Ok(String::new()),
+        Driver::Postgres => "SELECT CAST(current_database() AS TEXT)",
+        _ => "SELECT DATABASE()",
+    };
+    Ok(connection
+        .query(sql)
+        .scalar::<String>()
+        .await?
+        .unwrap_or_default())
+}
+
+async fn gate(database: &str, tenant: &str, position: i64) {
     let gate = {
         let mut gates = GATES.lock().unwrap();
         let at = gates
             .iter()
-            .position(|(t, p, _)| t == tenant && *p == position);
-        at.map(|at| gates.remove(at).2)
+            .position(|(d, t, p, _)| d == database && t == tenant && *p == position);
+        at.map(|at| gates.remove(at).3)
     };
     if let Some(gate) = gate {
         gate.entered.notify_one();
-        gate.release.notified().await;
+        tokio::select! {
+            () = gate.release.notified() => {}
+            () = laravel::task::sleep(GATE_WAIT) => {
+                panic!("the test never released the handler at {tenant} {position}")
+            }
+        }
     }
 }
 
-fn gate_at(tenant: &str, position: i64) -> Arc<Gate> {
+async fn gate_at(tenant: &str, position: i64) -> laravel::Result<Arc<Gate>> {
     let gate = Arc::new(Gate {
         entered: Notify::new(),
         release: Notify::new(),
     });
+    let database = database().await?;
     GATES
         .lock()
         .unwrap()
-        .push((tenant.to_owned(), position, Arc::clone(&gate)));
-    gate
+        .push((database, tenant.to_owned(), position, Arc::clone(&gate)));
+    Ok(gate)
 }
 
 /// Creates `projected` on the default connection.
@@ -219,17 +247,13 @@ async fn a_run_in_a_tenant_writes_its_rows_and_the_delete_of_the_tenant_deletes_
     }
 }
 
-/// Whether the database is MySQL or MariaDB, which lock the gaps beside the rows that a delete
-/// deletes, at REPEATABLE READ.
-fn innodb() -> laravel::Result<bool> {
-    let driver = db::default_connection()?.driver();
-    Ok(matches!(driver, Driver::MySql | Driver::MariaDb))
-}
-
 /// Holds a round of `acme` at the position `at`, then deletes `acme`, and releases the round
 /// when the delete waits for its checkpoint. `earlier` events of `acme` already have their rows of
-/// `projected`. Returns the end of the run and of the delete.
-async fn delete_during_a_round(earlier: u64, at: i64) -> laravel::Result<(Ran, String)> {
+/// `projected`. Returns what the run returned, and the end of the delete.
+async fn delete_during_a_round(
+    earlier: u64,
+    at: i64,
+) -> laravel::Result<(laravel::Result<Ran>, String)> {
     central(create_projected).await?;
     create("acme", Mode::OneDatabase).await?;
     create("globex", Mode::OneDatabase).await?;
@@ -241,13 +265,16 @@ async fn delete_during_a_round(earlier: u64, at: i64) -> laravel::Result<(Ran, S
     run(tenant_id("acme"), || project("sales", LIMITS)).await?;
     append("acme", "7", 2).await?;
 
-    let gate = gate_at("acme", at);
+    let gate = gate_at("acme", at).await?;
     let round = laravel::task::spawn(run(tenant_id("acme"), || project("sales", LIMITS)));
-    gate.entered.notified().await;
+    tokio::select! {
+        () = gate.entered.notified() => {}
+        () = laravel::task::sleep(GATE_WAIT) => panic!("the round never reached {at}: {round:?}"),
+    }
     let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
     until_a_transaction_waits(&delete, "sourcery_checkpoints").await?;
     gate.release.notify_one();
-    let ran = round.await??;
+    let ran = round.await?;
     let deleted = match delete.await? {
         Ok(()) => "deleted".to_owned(),
         Err(error) => error.to_string(),
@@ -255,8 +282,24 @@ async fn delete_during_a_round(earlier: u64, at: i64) -> laravel::Result<(Ran, S
     Ok((ran, deleted))
 }
 
+/// Says that the run `ran` rolled back because Tenantry's hold gave `Later` in `acme`.
+fn held_back(ran: laravel::Result<Ran>) {
+    let error = ran.expect_err("the round is held back");
+    assert!(
+        matches!(
+            sourcery(&error),
+            redhaven_sourcery::Error::TenantUnreachable {
+                tenant,
+                reach: redhaven_sourcery::Reach::Later,
+                ..
+            } if tenant == "acme"
+        ),
+        "{error}"
+    );
+}
+
 #[laravel::test]
-async fn the_delete_of_a_tenant_during_a_round_that_holds_its_checkpoint_succeeds() {
+async fn the_delete_of_a_tenant_during_a_round_that_holds_its_checkpoint_leaves_no_row() {
     for (earlier, at) in [(3, 4), (0, 1)] {
         let deployment = Deployment::new(
             if earlier > 0 {
@@ -274,37 +317,15 @@ async fn the_delete_of_a_tenant_during_a_round_that_holds_its_checkpoint_succeed
                 let (ran, deleted) = delete_during_a_round(earlier, at).await?;
                 assert_eq!(deleted, "deleted", "{earlier} earlier events: {ran:?}");
 
-                let globex = (projected("globex", [1]), vec![checkpoint("globex", 1)]);
-                if innodb()? {
-                    assert_eq!(
-                        ran,
-                        Ran {
-                            events: 0,
-                            end: Ended::Busy
-                        }
-                    );
-                    assert_eq!(rows().await?, globex);
-                } else {
-                    assert_eq!(
-                        ran,
-                        Ran {
-                            events: 2,
-                            end: Ended::Done
-                        }
-                    );
-                    let mut left = globex;
-                    let positions = [at, at + 1];
-                    left.0.splice(0..0, projected("acme", positions));
-                    assert_eq!(
-                        rows().await?,
-                        left,
-                        "\nOn PostgreSQL, Tenantry 0.12.1 deletes the rows of the application's \
-                         tables before the checkpoints, and no gap lock stops a later insert. So \
-                         the rows that the round wrote after the delete of `projected` stay, as \
-                         the rows of any writer in the tenant during its delete do. The \
-                         checkpoint is gone.\n"
-                    );
-                }
+                held_back(ran);
+                assert_eq!(
+                    rows().await?,
+                    (projected("globex", [1]), vec![checkpoint("globex", 1)]),
+                    "\nThe delete locks the tenant's gate first, then waits for the round's \
+                     checkpoint. The round's last statement is the hold, which finds the gate \
+                     locked: so the round rolls back, with the rows that its handler wrote, and \
+                     the delete deletes the rest.\n"
+                );
                 Ok(())
             })
             .await;
@@ -329,74 +350,25 @@ async fn a_first_run_during_the_delete_of_its_tenant_leaves_no_checkpoint_that_s
             }
             let (ran, waited) = first_run_during_the_delete().await?;
 
-            if innodb()? {
-                assert!(waited, "the insert of the checkpoint waits");
-                assert_eq!(
-                    ran,
-                    Ran {
-                        events: 0,
-                        end: Ended::Done
-                    }
-                );
-                assert_eq!(rows().await?, (vec![], vec![checkpoint("acme", 0)]));
-            } else {
-                assert_eq!(
-                    ran,
-                    Ran {
-                        events: 3,
-                        end: Ended::Done
-                    }
-                );
-                assert_eq!(
-                    rows().await?,
-                    (projected("acme", [1, 2, 3]), vec![checkpoint("acme", 3)]),
-                    "\nOn PostgreSQL, the delete of the checkpoints saw no row, and the run read \
-                     the events that the delete had not committed. Both rows outlive the delete.\n"
-                );
-            }
+            assert!(!waited, "the run waits for no lock of the delete");
+            held_back(ran);
+            assert_eq!(
+                rows().await?,
+                (vec![], vec![]),
+                "\nThe run read the head that the delete hadn't committed the delete of, and \
+                 created the checkpoint. Its hold found the gate locked, so it rolled back.\n"
+            );
             create("acme", Mode::OneDatabase).await?;
             append("acme", "8", 4).await?;
             let again = run(tenant_id("acme"), || project("sales", LIMITS)).await?;
-            let done = Ran {
-                events: 4,
-                end: Ended::Done,
-            };
-            if innodb()? {
-                assert_eq!(again, done);
-                assert!(REPORTED.lock().unwrap().is_empty());
-            } else {
-                assert_eq!(
-                    again,
-                    Ran {
-                        events: 0,
-                        end: Ended::Stopped
-                    },
-                    "\nThe checkpoint of the deleted tenant holds the ID of the event at its \
-                     position. The new tenant has another event there, and the deleted tenant's \
-                     rows are still in `projected`. So the projector stops for the tenant.\n"
-                );
-                let reported = REPORTED.lock().unwrap().clone();
-                assert_eq!(reported.len(), 1, "{reported:?}");
-                assert!(
-                    reported[0].contains("for the tenant `acme` is at position 3, but"),
-                    "{reported:?}"
-                );
-                assert_eq!(
-                    rows().await?,
-                    (projected("acme", [1, 2, 3]), vec![checkpoint("acme", 3)])
-                );
-                central(|| async {
-                    db::table("projected")
-                        .filter(col("tenant_id").eq("acme"))
-                        .delete()
-                        .await
-                })
-                .await?;
-                run(tenant_id("acme"), || start_over("sales")).await?;
-                let fixed = run(tenant_id("acme"), || project("sales", LIMITS)).await?;
-                assert_eq!(fixed, done);
-                assert_eq!(REPORTED.lock().unwrap().len(), 1);
-            }
+            assert_eq!(
+                again,
+                Ran {
+                    events: 4,
+                    end: Ended::Done,
+                }
+            );
+            assert!(REPORTED.lock().unwrap().is_empty());
             assert_eq!(
                 rows().await?,
                 (projected("acme", [1, 2, 3, 4]), vec![checkpoint("acme", 4)])
@@ -407,8 +379,8 @@ async fn a_first_run_during_the_delete_of_its_tenant_leaves_no_checkpoint_that_s
 }
 
 /// Creates the tenant `acme` with 3 events, and runs `sales` for it for the first time while
-/// Tenantry deletes it. Says how the run ended, and whether it waited for the delete.
-async fn first_run_during_the_delete() -> laravel::Result<(Ran, bool)> {
+/// Tenantry deletes it. Returns what the run returned, and whether it waited for the delete.
+async fn first_run_during_the_delete() -> laravel::Result<(laravel::Result<Ran>, bool)> {
     central(create_projected).await?;
     create("acme", Mode::OneDatabase).await?;
     append("acme", "7", 3).await?;
@@ -435,7 +407,7 @@ async fn first_run_during_the_delete() -> laravel::Result<(Ran, bool)> {
 
     let mut during = laravel::task::spawn(run(tenant_id("acme"), || project("sales", LIMITS)));
     let ended_during_the_delete = tokio::select! {
-        ran = &mut during => Some(ran??),
+        ran = &mut during => Some(ran?),
         () = laravel::task::sleep(Duration::from_millis(500)) => None,
     };
     release.notify_one();
@@ -444,7 +416,7 @@ async fn first_run_during_the_delete() -> laravel::Result<(Ran, bool)> {
     let waited = ended_during_the_delete.is_none();
     let ran = match ended_during_the_delete {
         Some(ran) => ran,
-        None => during.await??,
+        None => during.await?,
     };
     Ok((ran, waited))
 }
@@ -527,12 +499,12 @@ async fn a_run_works_for_the_tenant_of_its_scope_and_nothing_outside_a_scope() {
                     in_central,
                     Ran {
                         events: 0,
-                        end: Ended::Done
+                        end: Ended::NoHead
                     },
-                    "{mode:?}"
+                    "{mode:?}: central has no event, so no head and no checkpoint"
                 );
                 let central_rows = central(|| rows_where(Some(""))).await?;
-                assert_eq!(central_rows, (vec![], vec![checkpoint("", 0)]), "{mode:?}");
+                assert_eq!(central_rows, (vec![], vec![]), "{mode:?}");
 
                 for outside in [
                     project("sales", LIMITS).await.map(|_| ()),
@@ -565,8 +537,7 @@ async fn a_run_works_for_the_tenant_of_its_scope_and_nothing_outside_a_scope() {
 }
 
 #[laravel::test]
-async fn with_the_checkpoints_named_after_the_projector_s_tables_a_delete_during_a_round_leaves_no_row()
- {
+async fn with_the_checkpoints_named_by_the_application_a_delete_during_a_round_leaves_no_row() {
     for (earlier, at) in [(3, 4), (0, 1)] {
         let deployment = Deployment::new(
             if earlier > 0 {
@@ -583,30 +554,14 @@ async fn with_the_checkpoints_named_after_the_projector_s_tables_a_delete_during
                     return Ok(());
                 }
                 let (ran, deleted) = delete_during_a_round(earlier, at).await?;
-                assert_eq!(
-                    ran,
-                    Ran {
-                        events: 2,
-                        end: Ended::Done
-                    },
-                    "the delete waits for the round's checkpoint before it reaches `projected`, so \
-                     nothing ends the round"
-                );
-                if deleted != "deleted" {
-                    assert!(
-                        deleted.starts_with("Record has changed since last read"),
-                        "\nOn MariaDB with `innodb_snapshot_isolation`, Tenantry 0.12.1 reads \
-                         without a lock first, so the change of the checkpoint fails the delete, \
-                         which changes nothing. Any other failure is wrong: {deleted}\n"
-                    );
-                    tenants::delete(tenant_id("acme")).await?;
-                }
+                assert_eq!(deleted, "deleted", "{earlier} earlier events: {ran:?}");
+
+                held_back(ran);
                 assert_eq!(
                     rows().await?,
                     (projected("globex", [1]), vec![checkpoint("globex", 1)]),
-                    "\nThe delete deletes the checkpoints first, so it waits for the round, and \
-                     then deletes the rows that the round wrote. Name `sourcery_checkpoints` to \
-                     Tenantry after the projector's tables, as the crate docs say.\n"
+                    "\nAn application that names `sourcery_checkpoints` to Tenantry keeps its \
+                     mark: the delete locks the gate, then deletes the checkpoints first.\n"
                 );
                 Ok(())
             })
