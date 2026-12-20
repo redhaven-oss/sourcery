@@ -578,3 +578,35 @@ async fn with_tenantry_0_12_a_visit_of_a_tenant_fails_with_no_visits_and_counts(
         })
         .await;
 }
+
+/// Tenantry 0.12.1 runs a tenant with a database of its own on another connection, and its
+/// `redhaven_tenant::connection()` is `None`. So Sourcery refuses the append because it runs on
+/// another connection than the application's default, before any SQL.
+#[laravel::test]
+async fn with_tenantry_0_12_an_append_in_a_tenant_with_a_database_of_its_own_is_refused() {
+    let deployment = Deployment::new("refused", Mode::DatabaseForEachTenant);
+    deployment
+        .run(deployment.app(|app| app), async || {
+            create_acme_and_globex().await?;
+            let refused = run(tenant_id("acme"), || execute::<Order>(100)).await;
+
+            let error = refused.unwrap_err();
+            assert!(
+                matches!(
+                    sourcery(&error),
+                    redhaven_sourcery::Error::OtherConnection { tenant, expected, .. }
+                        if tenant == "acme" && expected == "app"
+                ),
+                "{error}"
+            );
+            assert_eq!(run(tenant_id("acme"), || rows("order")).await?, NONE);
+            assert_eq!(central(|| rows("order")).await?, NONE);
+            let signals: Vec<String> = db::table("sourcery_signals").pluck("tenant_id").await?;
+            assert!(signals.is_empty(), "the refused append signals nothing");
+            assert_eq!(run(tenant_id("acme"), state::<Order>).await?.total, 0);
+            central(|| execute::<Plan>(20)).await?;
+            assert_eq!(central(|| rows("plan")).await?, [row("", 1)]);
+            Ok(())
+        })
+        .await;
+}

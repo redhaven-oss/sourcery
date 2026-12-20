@@ -19,11 +19,16 @@ pub(crate) fn provided() -> bool {
     !tenant::in_application() || laravel::config().get::<Settings>().is_some()
 }
 
-pub(crate) async fn signal(tenant: &str) -> laravel::Result<()> {
+pub(crate) fn other_connection() -> laravel::Result<Option<(String, String)>> {
     let connection = db::default_connection()?;
-    if !polled(connection.name(), &laravel::config().database.default) {
-        return Ok(());
+    let expected = laravel::config().database.default.clone();
+    if polled(connection.name(), &expected) {
+        return Ok(None);
     }
+    Ok(Some((connection.name().to_owned(), expected)))
+}
+
+pub(crate) async fn signal(tenant: &str) -> laravel::Result<()> {
     db::table(SIGNALS)
         .insert(values! { tenant_id: tenant })
         .await?;
@@ -347,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_append_on_the_application_s_default_connection_or_a_slot_s_signals_its_tenant() {
+    fn only_the_application_s_default_connection_or_a_slot_s_takes_appends() {
         assert!(polled("app", "app"));
         assert!(polled("sourcery_visit_0_0", "app"));
         assert!(!polled("tenant", "app"));

@@ -129,7 +129,10 @@ pub enum Mode {
     DatabaseForEachTenant,
 }
 
-pub const MODES: [Mode; 2] = [Mode::OneDatabase, Mode::DatabaseForEachTenant];
+/// The modes whose tenants append. Sourcery refuses an append in a tenant with a database of its
+/// own, with `Error::OtherConnection`, so the tests of appends run with one database for all
+/// tenants. `tests/tenantry.rs` tests the refusal.
+pub const MODES: [Mode; 1] = [Mode::OneDatabase];
 
 /// The databases of one test in one mode: on the server of `SOURCERY_TEST_DATABASE`, or SQLite
 /// files. Each test has its own, so the tests run at the same time. The application is in the

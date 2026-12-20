@@ -390,21 +390,25 @@ pub enum Error {
          application's providers"
     )]
     NoProvider,
-    /// The tenant has a database of its own. This release of Sourcery keeps every tenant's events
-    /// in the application's database.
+    /// The work would reach a connection other than the application's default. This release of
+    /// Sourcery keeps every tenant's events in the application's database, on its default
+    /// connection, where the poller reads the signals.
     ///
-    /// [`state`](crate::Stream::state), [`execute`](crate::Stream::execute), and each visit of the
-    /// tenant return it before any SQL.
+    /// [`execute`](crate::Stream::execute) returns it before any SQL in two cases: it runs on
+    /// another connection, as inside `laravel::db::using_connection`, or the tenant has a database
+    /// of its own. [`state`](crate::Stream::state) and each visit of the tenant return it for a
+    /// tenant with a database of its own.
     #[error(
-        "Sourcery {} keeps every tenant's events in the application's database, and the tenant \
-         `{tenant}` has a database of its own on the connection `{found}`; a database for each \
-         tenant needs a later release of Sourcery",
+        "Sourcery {} keeps every tenant's events in the application's database, on the connection \
+         `{expected}`, and the work of the tenant `{tenant}` runs on the connection `{found}`; run \
+         an append outside `using_connection`, since a database for each tenant needs a later \
+         release of Sourcery",
         env!("CARGO_PKG_VERSION")
     )]
     OtherConnection {
         /// The tenant's ID.
         tenant: String,
-        /// The connection that the tenancy package names for the tenant.
+        /// The connection that the work runs on, or that the tenancy package names for the tenant.
         found: String,
         /// The connection that Sourcery runs on.
         expected: String,

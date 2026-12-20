@@ -187,9 +187,10 @@ macro_rules! create_tables {
 /// The ID is the text of `id`'s `Display`, so a string, a `laravel::str::Uuid`, a
 /// `laravel::str::Ulid`, or an integer names a stream. It has 1 to 255 characters.
 ///
-/// The stream holds no connection. Each read and each append runs on the default connection at
-/// the time of the call, so `laravel::db::using_connection` chooses the database. The delete of a
-/// tenant leaves its events on another database, as the [crate docs](crate#tenants) say.
+/// The stream holds no connection. Each read runs on the default connection at the time of the
+/// call, so `laravel::db::using_connection` chooses the database. An append runs only on the
+/// application's default connection: elsewhere it returns [`Error::OtherConnection`], as the
+/// [crate docs](crate#tenants) say.
 ///
 /// The stream holds no tenant either. Each read and each append finds the stream's tenant at the
 /// time of the call, as the [crate docs](crate#tenants) say.
@@ -305,6 +306,14 @@ impl<A: Aggregate> Stream<A> {
         E: Into<laravel::Error>,
     {
         let tenant = self.check()?;
+        if let Some((found, expected)) = queue::other_connection()? {
+            return Err(Error::OtherConnection {
+                tenant: tenant.as_str().to_owned(),
+                found,
+                expected,
+            }
+            .into());
+        }
         let owned = !db::in_transaction()?;
         let mut attempt = 1;
         loop {

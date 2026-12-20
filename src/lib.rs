@@ -399,12 +399,13 @@
 //! - An event that a step gave a position keeps it in the order of no tenant. The move above
 //!   leaves the event's row of `sourcery_positions` there, and the tenant's order never gets the
 //!   event. So move each stream before any step runs for no tenant.
-//! - `laravel::db::using_connection` to another database inside a tenant is your own choice.
-//!   Sourcery uses that connection, and writes the tenant's ID there too. The tenancy package
-//!   deletes a tenant's events on the application's connection, or with the tenant's database. So
-//!   the events on the other database stay. Delete them yourself. The poller reads the signals of
-//!   the application's connection alone, so an append on another connection writes no signal,
-//!   and no visit projects it.
+//! - Sourcery keeps every tenant's events in the application's database, on its default
+//!   connection, where the poller reads the signals. An append that runs on another connection, as
+//!   inside `laravel::db::using_connection`, returns [`Error::OtherConnection`] before any SQL: run
+//!   it outside `using_connection`. So does an append in a tenant with a database of its own: a
+//!   database for each tenant needs a later release of Sourcery. A Tenantry older than 0.13 runs a
+//!   tenant with a database of its own on another connection, so its appends are refused too.
+//!   A read runs on the connection of the call.
 //! - The rules above hold in a program with a tenancy package. A test is a program of its own,
 //!   and has one only when it uses the tenancy package. A test without it passes work that fails
 //!   in production, such as work outside a tenant. So test an aggregate's work in tenants in a
