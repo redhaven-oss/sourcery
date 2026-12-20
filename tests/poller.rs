@@ -32,7 +32,15 @@ static RAN: Mutex<Vec<(&str, String, i64, u64)>> = Mutex::new(Vec::new());
 /// How long `slow` takes for each event of the tenant `budget`.
 static SLOW: Mutex<Duration> = Mutex::new(Duration::ZERO);
 
+/// Where each handler ran: the tenant, the thread, and the name of the default connection.
+static WHERE: Mutex<Vec<(String, std::thread::ThreadId, String)>> = Mutex::new(Vec::new());
+
 async fn ran(projector: &'static str, recorded: &Recorded) -> laravel::Result<()> {
+    WHERE.lock().unwrap().push((
+        recorded.tenant.clone(),
+        std::thread::current().id(),
+        db::default_connection()?.name().to_owned(),
+    ));
     let memo = laravel::once(|| async { fastrand_u64() }).await;
     RAN.lock()
         .unwrap()
@@ -1070,4 +1078,214 @@ async fn stops() -> laravel::Result<Vec<(String, i32, bool)>> {
         .order_by("tenant_id")
         .get()
         .await
+}
+
+#[laravel::test]
+async fn a_take_that_read_a_beat_that_moved_before_its_update_takes_nothing() {
+    let deployment = Deployment::new("poller_take_race");
+    let one = deployment.configure().create();
+    let two = deployment.configure().create();
+    deployment
+        .run(one.clone(), async || {
+            let start = Instant::now();
+            let (first, second) = (poller(&one).await, poller(&two).await);
+            first.lease_at(start, Duration::ZERO).await?;
+            second.lease_at(start, Duration::ZERO).await?;
+
+            let (at_take, go) = (
+                Arc::new(tokio::sync::Notify::new()),
+                Arc::new(std::sync::Barrier::new(2)),
+            );
+            let armed = Arc::new(AtomicUsize::new(1));
+            db::manager().before_executing({
+                let (at_take, go, armed) =
+                    (Arc::clone(&at_take), Arc::clone(&go), Arc::clone(&armed));
+                move |query| {
+                    let sql = query.sql.to_ascii_lowercase().replace(['`', '"'], "");
+                    if sql.starts_with("update sourcery_poller set holder")
+                        && armed.swap(0, Ordering::Relaxed) == 1
+                    {
+                        at_take.notify_one();
+                        go.wait();
+                    }
+                    Ok(())
+                }
+            });
+            let context = laravel::context::Context::current().unwrap();
+            let handle = tokio::runtime::Handle::current();
+            let (sent, taken) = tokio::sync::oneshot::channel();
+            let standby = second.clone();
+            std::thread::spawn(move || {
+                let done = handle
+                    .block_on(context.scope(standby.lease_at(start + SECOND * 20, Duration::ZERO)));
+                drop(sent.send(done.map(|()| standby.holds())));
+            });
+            at_take.notified().await;
+            first.lease_at(start + SECOND, Duration::ZERO).await?;
+            go.wait();
+
+            assert!(
+                !taken.await??,
+                "the standby read the beat of 20 seconds ago, and the holder renewed it since"
+            );
+            assert_eq!(lease().await?, (first.me(), 2));
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_release_by_a_holder_that_lost_the_lease_leaves_the_new_holder_s() {
+    let deployment = Deployment::new("poller_stale_release");
+    let one = deployment.configure().create();
+    let two = deployment.configure().create();
+    deployment
+        .run(one.clone(), async || {
+            let start = Instant::now();
+            let (first, second) = (poller(&one).await, poller(&two).await);
+            first.lease_at(start, Duration::ZERO).await?;
+            second.lease_at(start, Duration::ZERO).await?;
+            second.lease_at(start + SECOND * 20, Duration::ZERO).await?;
+            assert!(
+                first.holds() && second.holds(),
+                "the first hasn't looked since"
+            );
+
+            first.release().await?;
+            assert_eq!(
+                lease().await?,
+                (second.me(), 2),
+                "the release of a lease that another process took changes nothing"
+            );
+            Ok(())
+        })
+        .await;
+}
+
+/// The threads and the connections that the handlers of `tenant` ran on, each once.
+fn where_of(tenant: &str) -> Vec<(std::thread::ThreadId, String)> {
+    let mut found: Vec<_> = WHERE
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(of, _, _)| of == tenant)
+        .map(|(_, thread, connection)| (*thread, connection.clone()))
+        .collect();
+    found.dedup();
+    found
+}
+
+#[laravel::test]
+async fn a_slot_visits_one_tenant_at_a_time_on_its_own_thread_and_connection() {
+    let deployment = Deployment::new("poller_slots");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            for tenant in ["slot_a", "slot_b", "slot_c"] {
+                redhaven_tenant::enter(scope(tenant), async {
+                    stream::<Order>("7").execute(|order| order.place(1)).await
+                })
+                .await?;
+            }
+            take(&app).await;
+            slot(&app, 0).await;
+            assert_eq!(ran_for("slot_a").len(), 3);
+            assert_eq!(
+                (signals("slot_b").await?, signals("slot_c").await?),
+                (vec![(0, 0)], vec![(0, 0)]),
+                "the visit of one tenant claims its own signals alone"
+            );
+            slot(&app, 0).await;
+            let (a, b) = (where_of("slot_a"), where_of("slot_b"));
+            assert_eq!(
+                a.len(),
+                1,
+                "each visit runs on one thread and one connection: {a:?}"
+            );
+            assert_eq!(
+                a, b,
+                "slot 0 runs each of its visits on its thread and its connection"
+            );
+            assert_ne!(a[0].0, std::thread::current().id());
+
+            let started = Instant::now();
+            slot(&app, 1).await;
+            let c = where_of("slot_c");
+            if driver() == Driver::Sqlite {
+                assert_eq!(
+                    a[0].1, "app",
+                    "on SQLite, the visit runs on the application's connection"
+                );
+                assert_eq!(c, [], "on SQLite, one slot alone visits");
+                assert!(
+                    started.elapsed() >= SECOND,
+                    "and the others wait a second at each tick"
+                );
+            } else {
+                assert_eq!(a[0].1, "sourcery_visit_0_0");
+                assert_eq!(c.len(), 1);
+                assert_ne!(c[0].0, a[0].0, "slot 1 has a thread of its own");
+                assert_eq!(c[0].1, "sourcery_visit_1_0");
+            }
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_slot_with_nothing_due_waits_a_second_for_a_signal_and_visits_it() {
+    let deployment = Deployment::new("poller_wait");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            take(&app).await;
+            let tick = laravel::task::spawn({
+                let app = app.clone();
+                async move { app.tick("sourcery:slot:0").await }
+            });
+            laravel::task::sleep(Duration::from_millis(300)).await;
+            redhaven_tenant::enter(scope("waited"), async {
+                stream::<Order>("7").execute(|order| order.place(1)).await
+            })
+            .await?;
+            tick.await??;
+            assert_eq!(
+                ran_for("waited").len(),
+                3,
+                "the tick polled again within its second, and visited the tenant"
+            );
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_claim_that_fails_returns_the_database_s_error_and_claims_nothing() {
+    let deployment = Deployment::new("poller_claim_error");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            redhaven_tenant::enter(scope("claim_error"), async {
+                stream::<Order>("7").execute(|order| order.place(1)).await
+            })
+            .await?;
+            db::manager().before_executing(|query| {
+                let sql = query.sql.to_ascii_lowercase().replace(['`', '"'], "");
+                if sql.starts_with("insert into sourcery_signals") {
+                    return Err(laravel::Error::msg("the test fails the continuation"));
+                }
+                Ok(())
+            });
+            let claimed = claim(read_signals("claim_error").await?).await;
+            let error = claimed.expect_err("the error, not `Lost`");
+            assert!(
+                error
+                    .to_string()
+                    .contains("the test fails the continuation"),
+                "{error}"
+            );
+            assert_eq!(signals("claim_error").await?, [(0, 0)]);
+            Ok(())
+        })
+        .await;
 }
