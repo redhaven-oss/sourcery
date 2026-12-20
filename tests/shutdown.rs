@@ -22,7 +22,7 @@ const STARTED: &str = "SOURCERY_SHUTDOWN_STARTED";
 /// How long the child's handler runs after it starts.
 const HANDLER: Duration = Duration::from_secs(3);
 /// How long the test waits for each thing that it waits for.
-const PATIENCE: Duration = Duration::from_secs(30);
+const PATIENCE: Duration = Duration::from_secs(15);
 
 #[derive(EventSet, Debug)]
 enum Placed {
@@ -37,12 +37,43 @@ async fn drains(_: Placed, _: &Recorded) -> laravel::Result<()> {
     Ok(())
 }
 
+/// The name of the one test of this binary, as `--list` gives it to a test runner.
+const TEST: &str = "the_visit_in_progress_ends_before_the_shutdown_releases_the_lease";
+
+/// Runs the test, or `sourcery:work` in the child. It answers a test runner as libtest does:
+/// `--list` names the test without running it, and a filter that names no part of it skips it.
 fn main() -> ExitCode {
     if let Ok(url) = std::env::var(CHILD) {
         return work(url);
     }
-    the_visit_in_progress_ends_before_the_shutdown_releases_the_lease();
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let ignored = arguments.iter().any(|argument| argument == "--ignored");
+    if arguments.iter().any(|argument| argument == "--list") {
+        if !ignored {
+            println!("{TEST}: test");
+        }
+        return ExitCode::SUCCESS;
+    }
+    let mut filters = arguments
+        .iter()
+        .filter(|argument| !argument.starts_with('-'))
+        .peekable();
+    let chosen = filters.peek().is_none() || filters.any(|filter| TEST.contains(filter.as_str()));
+    if chosen && !ignored {
+        the_visit_in_progress_ends_before_the_shutdown_releases_the_lease();
+    }
     ExitCode::SUCCESS
+}
+
+/// The child process, which a failure of the test kills: a child left running would hold the
+/// test runner's output open.
+struct Child(std::process::Child);
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        drop(self.0.kill());
+        drop(self.0.wait());
+    }
 }
 
 /// Runs `sourcery:work`, the command of the child's arguments, on the database at `url`.
@@ -82,12 +113,14 @@ fn the_visit_in_progress_ends_before_the_shutdown_releases_the_lease() {
                     std::process::id()
                 ));
                 drop(std::fs::remove_file(&started));
-                let mut child = Command::new(std::env::current_exe()?)
-                    .arg("sourcery:work")
-                    .env(CHILD, deployment.url(60_000))
-                    .env(STARTED, &started)
-                    .stdout(Stdio::null())
-                    .spawn()?;
+                let mut child = Child(
+                    Command::new(std::env::current_exe()?)
+                        .arg("sourcery:work")
+                        .env(CHILD, deployment.url(60_000))
+                        .env(STARTED, &started)
+                        .stdout(Stdio::null())
+                        .spawn()?,
+                );
 
                 let waiting = Instant::now();
                 while !started.exists() {
@@ -99,7 +132,7 @@ fn the_visit_in_progress_ends_before_the_shutdown_releases_the_lease() {
                 }
                 assert_ne!(holder().await?, "", "the child holds the lease");
                 let interrupted = Command::new("kill")
-                    .args(["-INT", &child.id().to_string()])
+                    .args(["-INT", &child.0.id().to_string()])
                     .status()?;
                 assert!(interrupted.success());
 
@@ -118,7 +151,7 @@ fn the_visit_in_progress_ends_before_the_shutdown_releases_the_lease() {
                      `sourcery:work` leaves the release to the shutdown's lease tick, which runs \
                      after the visits drain"
                 );
-                assert!(child.wait()?.success(), "the child stops with success");
+                assert!(child.0.wait()?.success(), "the child stops with success");
                 drop(std::fs::remove_file(&started));
                 Ok(())
             })
