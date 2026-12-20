@@ -379,6 +379,68 @@ pub enum Error {
         /// The message of the panic.
         message: String,
     },
+    /// The application has no [`SourceryServiceProvider`](crate::SourceryServiceProvider). So no
+    /// process would give the appended events their positions or run the projectors on them.
+    ///
+    /// [`state`](crate::Stream::state) and [`execute`](crate::Stream::execute) return it before
+    /// any SQL.
+    #[error(
+        "the application has no `SourceryServiceProvider`, so no process would project the events \
+         that it appends; add `providers.add(redhaven_sourcery::SourceryServiceProvider)` to the \
+         application's providers"
+    )]
+    NoProvider,
+    /// The tenant has a database of its own. This release of Sourcery keeps every tenant's events
+    /// in the application's database.
+    ///
+    /// [`state`](crate::Stream::state), [`execute`](crate::Stream::execute), and each visit of the
+    /// tenant return it before any SQL.
+    #[error(
+        "Sourcery {} keeps every tenant's events in the application's database, and the tenant \
+         `{tenant}` has a database of its own on the connection `{found}`; a database for each \
+         tenant needs a later release of Sourcery",
+        env!("CARGO_PKG_VERSION")
+    )]
+    OtherConnection {
+        /// The tenant's ID.
+        tenant: String,
+        /// The connection that the tenancy package names for the tenant.
+        found: String,
+        /// The connection that Sourcery runs on.
+        expected: String,
+    },
+    /// The tenancy package can't run background work in its tenants: its `Tenancy` of
+    /// `redhaven-tenant` has no `visits`. So a visit of a tenant runs nothing.
+    ///
+    /// A visit that meets it counts as a failure of the visit.
+    #[error(
+        "the tenancy package `{package}` can't run background work in its tenants; Sourcery's \
+         poller needs a release built on redhaven-tenant 1.1 with `Tenancy::visits` \
+         (redhaven-tenantry 0.13 or later)"
+    )]
+    NoVisits {
+        /// The name of the tenancy package.
+        package: &'static str,
+    },
+    /// The visits of a tenant failed 5 times in a row, outside the projectors' own failures.
+    /// Sourcery reports it through `laravel::report` at the 5th failure, then at every 12th.
+    ///
+    /// Each failed visit waits longer before the next one, as a failed projector does, up to 5
+    /// minutes.
+    #[error(
+        "the visits of the tenant `{tenant}` failed {attempts} times in a row, at {part}: \
+         {error}; fix the cause, and the next visit runs the tenant's work"
+    )]
+    VisitFailing {
+        /// The tenant's ID. It is empty for the events of no tenant.
+        tenant: String,
+        /// Where the last visit failed: the step, a projector by its name, or the visit itself.
+        part: String,
+        /// How many visits in a row failed.
+        attempts: u32,
+        /// The error of the last failure.
+        error: String,
+    },
     /// A stored payload doesn't deserialize into the struct of its event.
     #[error(
         "a stream of `{aggregate}` holds an event `{event}` whose payload doesn't deserialize into \

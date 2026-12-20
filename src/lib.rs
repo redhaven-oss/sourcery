@@ -446,8 +446,11 @@
 mod aggregate;
 mod error;
 mod event;
+mod lease;
 mod order;
+mod poller;
 mod projector;
+mod queue;
 mod store;
 mod tenant;
 pub mod testing;
@@ -455,6 +458,7 @@ pub mod testing;
 pub use self::aggregate::{Aggregate, fold};
 pub use self::error::{Error, Work};
 pub use self::event::{Event, EventSet, projector};
+pub use self::poller::SourceryServiceProvider;
 pub use self::projector::Recorded;
 pub use self::store::{Executed, Stream, stream};
 
@@ -464,9 +468,11 @@ pub mod __private {
     pub use crate::order::{
         End, LIMITS, Limits, Ordered, Positioned, Round, position, read, round,
     };
+    pub use crate::poller::Poller;
     pub use crate::projector::{
         Ended, Handle, Handled, Handling, Projector, Ran, Returned, Takes, handled, inventory,
         projectors, recorded, restart, run, start_over,
     };
+    pub use crate::queue::{Claimed, Next, Read, claim, finish, read as read_signals};
     pub use serde_json;
 }

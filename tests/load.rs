@@ -160,6 +160,9 @@ fn app(deployment: &Deployment) -> Application {
     connection.max_connections = 48;
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(redhaven_sourcery::SourceryServiceProvider);
+        })
         .with_env("APP_ENV", "production")
         .with_migrations(common::migrations())
         .with_config(move |config, _| {

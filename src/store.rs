@@ -9,6 +9,7 @@ use crate::aggregate::{Aggregate, Named, fold};
 use crate::error::Error;
 use crate::event::EventSet;
 use crate::order::{self, still_open};
+use crate::queue;
 use crate::tenant::{COLUMN, EVENTS, Tenant};
 
 const ATTEMPTS: u32 = 3;
@@ -251,9 +252,9 @@ impl<A: Aggregate> Stream<A> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidName`], [`Error::InvalidId`], an error of the tenant, such as
-    /// [`Error::Outside`], [`Error::UnknownEvent`], [`Error::InvalidPayload`], or the database's
-    /// error.
+    /// [`Error::NoProvider`], [`Error::InvalidName`], [`Error::InvalidId`], an error of the tenant,
+    /// such as [`Error::Outside`] or [`Error::OtherConnection`], [`Error::UnknownEvent`],
+    /// [`Error::InvalidPayload`], or the database's error.
     pub async fn state(&self) -> laravel::Result<A> {
         let tenant = self.check()?;
         Ok(self.load(&tenant).await?.state)
@@ -292,9 +293,10 @@ impl<A: Aggregate> Stream<A> {
     /// # Errors
     ///
     /// The command's own error, in a [`laravel::Error`] that keeps its type and its status. Else
-    /// [`Error::Conflict`], [`Error::InvalidName`], [`Error::InvalidId`], an error of the tenant,
-    /// such as [`Error::Outside`], [`Error::UnknownEvent`], [`Error::InvalidEvent`],
-    /// [`Error::InvalidPayload`], or the database's error.
+    /// [`Error::Conflict`], [`Error::NoProvider`], [`Error::InvalidName`], [`Error::InvalidId`],
+    /// an error of the tenant, such as [`Error::Outside`] or [`Error::OtherConnection`],
+    /// [`Error::UnknownEvent`], [`Error::InvalidEvent`], [`Error::InvalidPayload`], or the
+    /// database's error.
     pub async fn execute<E>(
         &self,
         command: impl Fn(&A) -> Result<Vec<A::Event>, E>,
@@ -330,6 +332,9 @@ impl<A: Aggregate> Stream<A> {
     }
 
     fn check(&self) -> Result<Tenant, Error> {
+        if !queue::provided() {
+            return Err(Error::NoProvider);
+        }
         let name = A::NAME.chars().count();
         if !(1..=LONGEST_NAME).contains(&name) {
             return Err(Error::InvalidName { name: A::NAME });
@@ -428,6 +433,7 @@ impl<A: Aggregate> Stream<A> {
         added.store(true, Ordering::Relaxed);
         order::add(tenant, &ids).await?;
         added.store(false, Ordering::Relaxed);
+        queue::signal(tenant.as_str()).await?;
 
         Ok(Executed {})
     }

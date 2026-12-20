@@ -1,0 +1,640 @@
+//! The poller: the lease, the signals, and the visits. Each test has an application in the
+//! `production` environment, on a database of its own, as in `tests/production.rs`. A test that
+//! stands for two processes has two applications on one database, each with a poller of its own.
+//! No test compares a clock: each passes the instants that the lease reads.
+
+mod common;
+
+use std::hash::{BuildHasher, RandomState};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use common::deployment::{Deployment, driver};
+use common::{Order, OrderPlaced, OrderShipped};
+use laravel::db::{self, Driver, col, values};
+use laravel::foundation::Application;
+use redhaven_sourcery::__private::{Claimed, Poller, claim, finish, read_signals};
+use redhaven_sourcery::{EventSet, Recorded, projector, stream};
+
+const SECOND: Duration = Duration::from_secs(1);
+
+#[derive(EventSet, Debug)]
+enum Placed {
+    Placed(OrderPlaced),
+    Shipped(OrderShipped),
+}
+
+/// Each handler that ran, in order: the projector, the tenant, the position, and the memo of its
+/// visit's context. The handlers write nothing else.
+static RAN: Mutex<Vec<(&str, String, i64, u64)>> = Mutex::new(Vec::new());
+
+/// How long `slow` takes for each event of the tenant `budget`.
+static SLOW: Mutex<Duration> = Mutex::new(Duration::ZERO);
+
+async fn ran(projector: &'static str, recorded: &Recorded) -> laravel::Result<()> {
+    let memo = laravel::once(|| async { fastrand_u64() }).await;
+    RAN.lock()
+        .unwrap()
+        .push((projector, recorded.tenant.clone(), recorded.position, memo));
+    Ok(())
+}
+
+/// A number that differs from call to call.
+fn fastrand_u64() -> u64 {
+    RandomState::new().hash_one(Instant::now())
+}
+
+#[projector(name = "a_first")]
+async fn first(_: Placed, recorded: &Recorded) -> laravel::Result<()> {
+    ran("a_first", recorded).await
+}
+
+#[projector(name = "b_slow")]
+async fn slow(_: Placed, recorded: &Recorded) -> laravel::Result<()> {
+    if recorded.tenant == "budget" {
+        let pause = *SLOW.lock().unwrap();
+        laravel::task::sleep(pause).await;
+    }
+    ran("b_slow", recorded).await
+}
+
+#[projector(name = "c_second")]
+async fn second(_: Placed, recorded: &Recorded) -> laravel::Result<()> {
+    ran("c_second", recorded).await
+}
+
+/// The handlers that ran for `tenant`, in order.
+fn ran_for(tenant: &str) -> Vec<(&'static str, i64, u64)> {
+    RAN.lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, of, _, _)| of == tenant)
+        .map(|(projector, _, position, memo)| (*projector, *position, *memo))
+        .collect()
+}
+
+/// The signals of `tenant`: each one's `not_before` and `attempts`, in the order of their IDs.
+async fn signals(tenant: &str) -> laravel::Result<Vec<(i64, i32)>> {
+    db::table("sourcery_signals")
+        .select(["not_before", "attempts"])
+        .filter(col("tenant_id").eq(tenant))
+        .order_by("id")
+        .get()
+        .await
+}
+
+/// The lease's row: its holder and its beat.
+async fn lease() -> laravel::Result<(String, i64)> {
+    Ok(db::table("sourcery_poller")
+        .select(["holder", "beat"])
+        .filter(col("id").eq(1_i16))
+        .first()
+        .await?
+        .unwrap())
+}
+
+/// The database's clock, in milliseconds since 1970, as the signals store it.
+async fn clock() -> laravel::Result<i64> {
+    let sql = match driver() {
+        Driver::Postgres => "SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)",
+        Driver::MySql | Driver::MariaDb => {
+            "SELECT CAST(TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', UTC_TIMESTAMP(6)) DIV \
+             1000 AS SIGNED)"
+        }
+        Driver::Sqlite => "SELECT CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)",
+    };
+    Ok(db::default_connection()?
+        .query(sql)
+        .scalar()
+        .await?
+        .unwrap())
+}
+
+async fn poller(app: &Application) -> Poller {
+    Poller::clone(&*app.resolve::<Poller>().await)
+}
+
+/// Runs the slot `n` of `app` once: it polls if it is time, and visits one tenant.
+async fn slot(app: &Application, n: usize) {
+    app.tick(&format!("sourcery:slot:{n}")).await.unwrap();
+}
+
+async fn take(app: &Application) {
+    let poller = poller(app).await;
+    poller
+        .lease_at(Instant::now(), Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(
+        poller.holds(),
+        "the poller of the test takes the free lease"
+    );
+}
+
+#[laravel::test]
+async fn the_provider_adds_the_signals_and_the_lease_with_its_one_row() {
+    let deployment = Deployment::new("poller_tables");
+    let app = deployment.configure().create();
+    deployment
+        .run(app, async || {
+            assert_eq!(lease().await?, (String::new(), 0));
+            assert_eq!(signals("").await?, []);
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn an_append_signals_its_tenant_in_its_own_transaction() {
+    let deployment = Deployment::new("poller_signal");
+    let app = deployment.configure().create();
+    deployment
+        .run(app, async || {
+            stream::<Order>("7")
+                .execute(|order| order.place(100))
+                .await?;
+            assert_eq!(signals("").await?, [(0, 0)]);
+
+            let rolled_back = db::transaction(async |_| {
+                stream::<Order>("8").execute(|order| order.place(1)).await?;
+                Err::<(), _>(laravel::Error::msg("roll back"))
+            })
+            .await;
+            assert!(rolled_back.is_err());
+            assert_eq!(
+                signals("").await?,
+                [(0, 0)],
+                "a rolled back append signals nothing"
+            );
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn one_process_holds_the_lease_and_another_waits() {
+    let deployment = Deployment::new("poller_one_holder");
+    let one = deployment.configure().create();
+    let two = deployment.configure().create();
+    deployment
+        .run(one.clone(), async || {
+            let start = Instant::now();
+            let (first, second) = (poller(&one).await, poller(&two).await);
+            first.lease_at(start, Duration::ZERO).await?;
+            second.lease_at(start, Duration::ZERO).await?;
+
+            assert!(first.holds());
+            assert!(!second.holds());
+            assert_eq!(lease().await?, (first.me(), 1));
+            for beat in 1..=19 {
+                let now = start + SECOND * beat;
+                first.lease_at(now, Duration::ZERO).await?;
+                second.lease_at(now, Duration::ZERO).await?;
+                assert!(first.holds() && first.valid(now));
+                assert!(!second.holds(), "a renewed lease stays with its holder");
+            }
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_lease_whose_beat_stood_still_for_20_seconds_goes_to_another_process() {
+    let deployment = Deployment::new("poller_takeover");
+    let one = deployment.configure().create();
+    let two = deployment.configure().create();
+    deployment
+        .run(one.clone(), async || {
+            let start = Instant::now();
+            let (first, second) = (poller(&one).await, poller(&two).await);
+            first.lease_at(start, Duration::ZERO).await?;
+            second.lease_at(start, Duration::ZERO).await?;
+
+            second.lease_at(start + SECOND * 19, Duration::ZERO).await?;
+            assert!(!second.holds(), "19 seconds of the same beat aren't enough");
+            second.lease_at(start + SECOND * 20, Duration::ZERO).await?;
+            assert!(second.holds());
+            assert_eq!(lease().await?.0, second.me());
+
+            assert!(
+                !first.valid(start + SECOND * 20),
+                "the old holder's lease ran out 5 seconds after its last renew, long before"
+            );
+            first.lease_at(start + SECOND * 20, Duration::ZERO).await?;
+            assert!(
+                !first.holds(),
+                "its renew finds another holder, and it lets go"
+            );
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn two_processes_never_both_hold_a_valid_lease() {
+    let deployment = Deployment::new("poller_validity");
+    let one = deployment.configure().create();
+    let two = deployment.configure().create();
+    deployment
+        .run(one.clone(), async || {
+            let start = Instant::now();
+            let (first, second) = (poller(&one).await, poller(&two).await);
+            first.lease_at(start, Duration::ZERO).await?;
+            let renewed = start + SECOND * 3;
+            first.lease_at(renewed, Duration::ZERO).await?;
+            second.lease_at(renewed, Duration::ZERO).await?;
+            let mut now = renewed;
+            while !second.holds() {
+                now += Duration::from_millis(250);
+                second.lease_at(now, Duration::ZERO).await?;
+                assert!(
+                    !(first.valid(now) && second.valid(now)),
+                    "at {:?} after the start, both leases are valid",
+                    now - start
+                );
+            }
+            assert!(now - renewed >= SECOND * 20);
+            assert!(!first.valid(now));
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_free_lease_goes_to_the_process_whose_wait_is_shortest() {
+    let deployment = Deployment::new("poller_preference");
+    let server = deployment.configure().create();
+    let command = deployment.configure().create();
+    deployment
+        .run(server.clone(), async || {
+            let start = Instant::now();
+            let (server, command) = (poller(&server).await, poller(&command).await);
+            server.lease_at(start, SECOND * 6).await?;
+            command.lease_at(start, Duration::ZERO).await?;
+            server.lease_at(start + SECOND * 6, SECOND * 6).await?;
+            assert!(command.holds());
+            assert!(!server.holds());
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_process_that_stops_releases_its_lease_and_the_next_takes_it_at_once() {
+    let deployment = Deployment::new("poller_release");
+    let one = deployment.configure().create();
+    let two = deployment.configure().create();
+    deployment
+        .run(one.clone(), async || {
+            let start = Instant::now();
+            let (first, second) = (poller(&one).await, poller(&two).await);
+            first.lease_at(start, Duration::ZERO).await?;
+            second.lease_at(start, Duration::ZERO).await?;
+            first.release().await?;
+            assert!(!first.holds());
+            assert_eq!(lease().await?, (String::new(), 2));
+
+            second.lease_at(start + SECOND, Duration::ZERO).await?;
+            assert!(
+                second.holds(),
+                "a process with no wait takes the free lease at first sight"
+            );
+            first.release().await?;
+            assert_eq!(
+                lease().await?.0,
+                second.me(),
+                "a release of no lease changes nothing"
+            );
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_holder_whose_poll_loop_stopped_for_30_seconds_lets_the_lease_go() {
+    let deployment = Deployment::new("poller_stuck");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            let start = Instant::now();
+            let poller = poller(&app).await;
+            poller.lease_at(start, Duration::ZERO).await?;
+            poller.lease_at(start + SECOND * 29, Duration::ZERO).await?;
+            assert!(poller.holds());
+            poller.lease_at(start + SECOND * 30, SECOND * 6).await?;
+            assert!(!poller.holds());
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_visit_runs_the_step_then_each_projector_in_the_order_of_their_names() {
+    let deployment = Deployment::new("poller_visit");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            redhaven_tenant::enter(redhaven_tenant::Current::Tenant("visit".into()), async {
+                stream::<Order>("7").execute(|order| order.place(1)).await?;
+                stream::<Order>("7").execute(Order::ship).await
+            })
+            .await?;
+            take(&app).await;
+            slot(&app, 0).await;
+
+            let ran: Vec<_> = ran_for("visit")
+                .into_iter()
+                .map(|(projector, position, _)| (projector, position))
+                .collect();
+            assert_eq!(
+                ran,
+                [
+                    ("a_first", 1),
+                    ("a_first", 2),
+                    ("b_slow", 1),
+                    ("b_slow", 2),
+                    ("c_second", 1),
+                    ("c_second", 2)
+                ],
+                "the step gave both events their positions, then each projector ran on them"
+            );
+            assert_eq!(
+                signals("visit").await?,
+                [],
+                "a visit that ends its work leaves no signal"
+            );
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn each_visit_runs_in_a_new_context_of_the_application() {
+    let deployment = Deployment::new("poller_context");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            let tenant = redhaven_tenant::Current::Tenant("context".into());
+            take(&app).await;
+            for total in [1, 2] {
+                redhaven_tenant::enter(tenant.clone(), async {
+                    stream::<Order>(total)
+                        .execute(|order| order.place(total))
+                        .await
+                })
+                .await?;
+                slot(&app, 0).await;
+            }
+
+            let memos: Vec<_> = ran_for("context")
+                .into_iter()
+                .filter(|(projector, _, _)| *projector == "a_first")
+                .map(|(_, _, memo)| memo)
+                .collect();
+            assert_eq!(memos.len(), 2);
+            assert_ne!(
+                memos.first(),
+                memos.last(),
+                "a `laravel::once` of one visit is gone in the next"
+            );
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn no_part_starts_after_the_visit_spent_its_2_seconds_and_the_rest_wants_a_visit_now() {
+    let deployment = Deployment::new("poller_budget");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            *SLOW.lock().unwrap() = Duration::from_millis(700);
+            let tenant = redhaven_tenant::Current::Tenant("budget".into());
+            redhaven_tenant::enter(tenant, async {
+                for id in ["1", "2", "3"] {
+                    stream::<Order>(id).execute(|order| order.place(1)).await?;
+                }
+                Ok::<_, laravel::Error>(())
+            })
+            .await?;
+            take(&app).await;
+            let started = Instant::now();
+            slot(&app, 0).await;
+            *SLOW.lock().unwrap() = Duration::ZERO;
+
+            assert!(started.elapsed() < SECOND * 4);
+            let ran: Vec<_> = ran_for("budget")
+                .into_iter()
+                .map(|(projector, _, _)| projector)
+                .collect();
+            assert_eq!(
+                ran,
+                [
+                    "a_first", "a_first", "a_first", "b_slow", "b_slow", "b_slow"
+                ],
+                "`b_slow` spent the visit's 2 seconds in one round, so `c_second` didn't start"
+            );
+            assert_eq!(
+                signals("budget").await?,
+                [(0, 0)],
+                "the part left wants a visit now"
+            );
+
+            slot(&app, 0).await;
+            assert_eq!(ran_for("budget").len(), 9, "the next visit ends the work");
+            assert_eq!(signals("budget").await?, []);
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn the_claim_leaves_a_continuation_30_seconds_ahead_with_one_more_attempt() {
+    let deployment = Deployment::new("poller_continuation");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            stream::<Order>("7").execute(|order| order.place(1)).await?;
+            let before = clock().await?;
+            let Claimed::Visit {
+                continuation,
+                attempts,
+            } = claim(read_signals("").await?).await?
+            else {
+                panic!("the claim of one signal visits");
+            };
+            let after = clock().await?;
+
+            assert_eq!(attempts, 0);
+            let rows: Vec<(i64, i64, i32)> = db::table("sourcery_signals")
+                .select(["id", "not_before", "attempts"])
+                .get()
+                .await?;
+            let [(id, not_before, attempts)] = rows[..] else {
+                panic!("one continuation replaces the signal: {rows:?}");
+            };
+            assert_eq!((id, attempts), (continuation, 1));
+            assert!((before + 30_000..=after + 30_000).contains(&not_before));
+
+            finish("", continuation, None).await?;
+            assert_eq!(signals("").await?, []);
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_crash_between_the_claim_and_the_finish_visits_the_tenant_again() {
+    let deployment = Deployment::new("poller_crash");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            redhaven_tenant::enter(redhaven_tenant::Current::Tenant("crash".into()), async {
+                stream::<Order>("7").execute(|order| order.place(1)).await
+            })
+            .await?;
+            let Claimed::Visit { .. } = claim(read_signals("crash").await?).await? else {
+                panic!("the claim of one signal visits");
+            };
+            db::table("sourcery_signals")
+                .update(values! { not_before: clock().await? - 1 })
+                .await?;
+
+            take(&app).await;
+            slot(&app, 0).await;
+
+            assert_eq!(
+                ran_for("crash").len(),
+                3,
+                "the continuation came due and woke the tenant"
+            );
+            assert_eq!(signals("crash").await?, []);
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn of_two_holders_that_read_the_same_signals_one_claims_and_the_other_rolls_back() {
+    let deployment = Deployment::new("poller_claims");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            stream::<Order>("7").execute(|order| order.place(1)).await?;
+            stream::<Order>("8").execute(|order| order.place(1)).await?;
+            let (first, second) = (read_signals("").await?, read_signals("").await?);
+
+            let won = claim(first).await?;
+            let lost = claim(second).await?;
+
+            let Claimed::Visit { continuation, .. } = won else {
+                panic!("the first claim visits: {won:?}");
+            };
+            assert_eq!(lost, Claimed::Lost);
+            let rows: Vec<i64> = db::table("sourcery_signals").pluck("id").await?;
+            assert_eq!(rows, [continuation], "the lost claim inserted nothing");
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_signal_of_a_tenant_that_backs_off_is_absorbed_and_no_wake_is_lost_with_two_holders() {
+    let deployment = Deployment::new("poller_absorb");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            let later = clock().await? + 60_000;
+            db::table("sourcery_signals")
+                .insert(values! { tenant_id: "", not_before: later, attempts: 3_i32 })
+                .await?;
+            stream::<Order>("7").execute(|order| order.place(1)).await?;
+            let (first, second) = (read_signals("").await?, read_signals("").await?);
+
+            assert_eq!(claim(first).await?, Claimed::Absorbed);
+            assert_eq!(
+                signals("").await?,
+                [(later, 3)],
+                "one copy keeps the wait and the attempts"
+            );
+            assert_eq!(claim(second).await?, Claimed::Lost);
+            assert_eq!(signals("").await?, [(later, 3)]);
+
+            stream::<Order>("8").execute(|order| order.place(1)).await?;
+            let third = read_signals("").await?;
+            stream::<Order>("9").execute(|order| order.place(1)).await?;
+            assert_eq!(claim(third).await?, Claimed::Absorbed);
+            assert_eq!(
+                signals("").await?,
+                [(0, 0), (later, 3)],
+                "the append after the read keeps its own signal"
+            );
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_visit_that_fails_outside_the_projectors_counts_and_waits_longer() {
+    let deployment = Deployment::new("poller_failure");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            redhaven_tenant::enter(redhaven_tenant::Current::Tenant("failure".into()), async {
+                stream::<Order>("7").execute(|order| order.place(1)).await
+            })
+            .await?;
+            db::table("sourcery_signals")
+                .update(values! { attempts: 4_i32 })
+                .await?;
+            db::default_connection()?
+                .query("DROP TABLE sourcery_unpositioned")
+                .statement()
+                .await?;
+            let before = clock().await?;
+            take(&app).await;
+            slot(&app, 0).await;
+
+            assert_eq!(
+                ran_for("failure"),
+                [],
+                "the step failed, so no projector ran"
+            );
+            let rows = signals("failure").await?;
+            let [(not_before, attempts)] = rows[..] else {
+                panic!("the failed visit leaves one signal: {rows:?}");
+            };
+            assert_eq!(attempts, 5);
+            assert!(
+                not_before >= before + 16_000,
+                "the 5th failure waits 16 seconds"
+            );
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn the_poller_projects_an_append_with_no_call_of_the_test() {
+    let deployment = Deployment::new("poller_serve");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            let served = laravel::task::spawn(app.clone().serve("127.0.0.1:0"));
+            redhaven_tenant::enter(redhaven_tenant::Current::Tenant("served".into()), async {
+                stream::<Order>("7").execute(|order| order.place(1)).await
+            })
+            .await?;
+            let started = Instant::now();
+            while ran_for("served").len() < 3 {
+                assert!(
+                    started.elapsed() < SECOND * 20,
+                    "the server takes the free lease after 6 seconds and visits the tenant"
+                );
+                laravel::task::sleep(Duration::from_millis(50)).await;
+            }
+            served.abort();
+            Ok(())
+        })
+        .await;
+}

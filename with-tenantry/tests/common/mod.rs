@@ -210,6 +210,9 @@ impl Deployment {
         let central = self.url(&self.central());
         let builder = Application::configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(|providers| {
+                providers.add(redhaven_sourcery::SourceryServiceProvider);
+            })
             .with_env("APP_ENV", "production")
             .with_env("CENTRAL_DOMAINS", "app.test")
             .with_env("TENANT_DATABASE_PREFIX", self.prefix())

@@ -58,11 +58,14 @@ laravel-rust = { version = "0.4", default-features = false, features = ["databas
 inventory = "0.3"
 redhaven-sourcery-macros = { version = "0.1.0", path = "crates/macros" }
 # Which tenant the running work is for, from the application's tenancy package, if it has one.
-redhaven-tenant = "1"
+redhaven-tenant = "1.1"
 serde = "1"
 # The payload of an event: the JSON that `EventSet` writes and reads.
 serde_json = "1"
 thiserror = "2"
+# A slot's thread runs its visit on the application's runtime, through its `Handle`, and hands the
+# result back on a oneshot channel. The framework already runs on Tokio.
+tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
 
 # An application's own `laravel-rust` selects the database driver. The framework doesn't compile
 # without one, so a build of this crate alone selects one here.

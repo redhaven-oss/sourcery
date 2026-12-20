@@ -9,20 +9,23 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 8] = [
+const LAYERS: [&str; 11] = [
     "event",
     "aggregate",
     "error",
     "tenant",
     "order",
     "projector",
+    "queue",
+    "lease",
     "store",
+    "poller",
     "testing",
 ];
 
 /// The framework's surfaces and the crates of `crates/`, with the only modules that use each one,
 /// and what the others do instead.
-const SURFACES: [(&str, &[&str], &str); 7] = [
+const SURFACES: [(&str, &[&str], &str); 10] = [
     (
         "redhaven_sourcery_macros",
         &["event"],
@@ -31,11 +34,12 @@ const SURFACES: [(&str, &[&str], &str); 7] = [
     ),
     (
         "laravel::db",
-        &["order", "projector", "store"],
+        &["order", "projector", "queue", "lease", "store", "poller"],
         "Only `src/store.rs`, with the streams, `src/order.rs`, with the order of each tenant's \
-         events, and `src/projector.rs`, with the checkpoints, reach the database. Add what you \
-         need to one of them, and give the other modules plain values, such as an aggregate's \
-         state.",
+         events, `src/projector.rs`, with the checkpoints, `src/queue.rs`, with the signals, \
+         `src/lease.rs`, with the lease, and `src/poller.rs`, with the slots' connections and the \
+         migration, reach the database. Add what you need to one of them, and give the other \
+         modules plain values, such as an aggregate's state.",
     ),
     (
         "inventory",
@@ -51,17 +55,36 @@ const SURFACES: [(&str, &[&str], &str); 7] = [
     ),
     (
         "laravel::config",
-        &["tenant"],
-        "Only `src/tenant.rs` reads the application's config: it tells a Tenantry older than \
-         0.12.1 by its config section. Sourcery has no config of its own. Give the other modules \
-         what they need as plain values.",
+        &["tenant", "queue", "poller"],
+        "Only `src/tenant.rs`, `src/queue.rs` and `src/poller.rs` read the application's config. \
+         `src/tenant.rs` tells a Tenantry older than 0.12.1 by its config section. Sourcery's one \
+         section is `queue::Settings`: `src/poller.rs` sets it in the provider's `config`, and \
+         `src/queue.rs` reads it. Give the other modules what they need as plain values.",
     ),
     (
         "laravel::context",
-        &["tenant"],
-        "Only `src/tenant.rs` reads the framework's context: it looks for an older Tenantry only \
-         inside an application. Other modules call helpers of the framework, which find the \
-         context themselves.",
+        &["tenant", "poller"],
+        "Only `src/tenant.rs` and `src/poller.rs` read the framework's context. `src/tenant.rs` \
+         looks for an older Tenantry only inside an application. `src/poller.rs` hands the \
+         context of a slot's tick to the slot's thread. Other modules call helpers of the \
+         framework, which find the context themselves.",
+    ),
+    (
+        "laravel::foundation",
+        &["poller"],
+        "Only `src/poller.rs` meets the application itself: its provider, and the host that tells \
+         how long a process waits for a free lease. Add what you need there.",
+    ),
+    (
+        "laravel::container",
+        &["poller"],
+        "Only `src/poller.rs` registers with the application: the migration, the ticks, the \
+         command, and the poller's state. Add what you need there.",
+    ),
+    (
+        "laravel::console",
+        &["poller"],
+        "Only `src/poller.rs` has a command: `sourcery:work`. Add what you need there.",
     ),
     (
         "laravel_database",

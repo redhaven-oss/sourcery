@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use laravel::config::Config;
 use laravel::context::Context;
-use redhaven_tenant::{Current, Id, TenantTable};
+use redhaven_tenant::{Current, Id, Reach, TenantTable};
 
 use crate::aggregate::Aggregate;
 use crate::error::{Error, Work};
@@ -39,7 +39,9 @@ impl Tenant {
     pub(crate) fn of<A: Aggregate>() -> Result<Self, Error> {
         let tenancy = redhaven_tenant::tenancy().is_some();
         refuse_old_tenantry(tenancy, old_tenantry, Work::Stream(A::NAME))?;
-        tenant_of(redhaven_tenant::current(), tenancy, A::CENTRAL, A::NAME)
+        let tenant = tenant_of(redhaven_tenant::current(), tenancy, A::CENTRAL, A::NAME)?;
+        one_database(tenant.as_str(), redhaven_tenant::connection())?;
+        Ok(tenant)
     }
 
     pub(crate) fn current(work: Work) -> Result<Self, Error> {
@@ -50,6 +52,60 @@ impl Tenant {
 
     pub(crate) fn as_str(&self) -> &str {
         self.0.as_ref().map_or("", Id::as_str)
+    }
+}
+
+pub(crate) fn one_database(tenant: &str, found: Option<String>) -> Result<(), Error> {
+    match found {
+        Some(found) => Err(Error::OtherConnection {
+            tenant: tenant.to_owned(),
+            found,
+            expected: laravel::config().database.default.clone(),
+        }),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn own_database() -> Option<String> {
+    redhaven_tenant::connection()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reached {
+    Yes,
+    Later,
+    Gone,
+}
+
+pub(crate) async fn visit(
+    tenant: &str,
+    work: redhaven_tenant::Work,
+) -> Result<Reached, laravel::Error> {
+    let current = if tenant.is_empty() {
+        Current::Central
+    } else {
+        Current::Tenant(Id::from(tenant))
+    };
+    match redhaven_tenant::run(current, work).await {
+        Ok(reach) => Ok(reached(reach)),
+        Err(error) => {
+            let probe = redhaven_tenant::run(Current::Central, Box::pin(async {})).await;
+            match (probe, redhaven_tenant::tenancy()) {
+                (Err(_), Some(tenancy)) => Err(Error::NoVisits {
+                    package: tenancy.name(),
+                }
+                .into()),
+                _ => Err(laravel::Error::msg(error.to_string())),
+            }
+        }
+    }
+}
+
+fn reached(reach: Reach) -> Reached {
+    match reach {
+        Reach::Yes => Reached::Yes,
+        Reach::Gone => Reached::Gone,
+        _ => Reached::Later,
     }
 }
 
@@ -65,6 +121,10 @@ fn refuse_old_tenantry(
         Some(tenantry) => Err(Error::OldTenantry { work, tenantry }),
         None => Ok(()),
     }
+}
+
+pub(crate) fn in_application() -> bool {
+    Context::current().is_some()
 }
 
 fn old_tenantry() -> Option<&'static str> {

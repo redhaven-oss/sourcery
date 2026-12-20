@@ -2819,6 +2819,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -2843,9 +2844,8 @@ dependencies = [
 
 [[package]]
 name = "redhaven-tenant"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc8fb1238c2771534e5bc13aafced2c8bcf46088e5c1a3bbc7f641d19d9f1e0a"
+version = "1.1.0"
+source = "git+https://github.com/redhaven-oss/tenantry?rev=a18ace8cb8ccf8102eed82a32e9448c90ee6c2b7#a18ace8cb8ccf8102eed82a32e9448c90ee6c2b7"
 dependencies = [
  "inventory",
  "tokio",
