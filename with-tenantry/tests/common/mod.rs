@@ -149,13 +149,14 @@ impl Deployment {
         let server = std::env::var("SOURCERY_TEST_DATABASE").ok();
 
         Self {
-            name: format!("{name}_{suffix}"),
+            name: format!("{name}_{suffix}_{}", std::process::id()),
             mode,
             server,
         }
     }
 
-    /// The application's database.
+    /// The application's database. Its name holds the process's ID, so two processes that run
+    /// one test at once each have databases of their own.
     pub fn central(&self) -> String {
         format!("sourcery_wt_{}", self.name)
     }
