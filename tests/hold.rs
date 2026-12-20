@@ -373,6 +373,34 @@ async fn a_serialization_failure_or_a_snapshot_conflict_in_the_hold_is_gone_with
             );
             assert_eq!(rows("conflict_owned").await?, counted([0; 5]));
 
+            gives("conflict_owned_snapshot", Gives::Snapshot);
+            let error = execute("conflict_owned_snapshot", 1)
+                .await
+                .expect_err("the append is held back");
+            let found = unreachable(
+                &error,
+                "conflict_owned_snapshot",
+                Reach::Gone,
+                Work::Stream("order"),
+            );
+            assert!(
+                matches!(
+                    found,
+                    Error::TenantUnreachable {
+                        rolled_back: false,
+                        ..
+                    }
+                ),
+                "error 1020 in an append's own transaction rolls back no transaction of the \
+                 application: {found:?}"
+            );
+            assert_eq!(
+                found.to_string(),
+                "the tenant `conflict_owned_snapshot` was deleted, or its ID now names another \
+                 tenant; nothing was appended"
+            );
+            assert_eq!(rows("conflict_owned_snapshot").await?, counted([0; 5]));
+
             gives("conflict_joined", Gives::Snapshot);
             let joined = db::transaction(async |_| {
                 execute("conflict_joined_yes", 1).await?;

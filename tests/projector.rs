@@ -320,7 +320,12 @@ async fn append<A: Aggregate<Event = OrderEvent>>(
 
 /// Runs steps of `tenant` until no event of it waits for a position.
 async fn drain(tenant: &str) -> laravel::Result<()> {
+    let started = Instant::now();
     loop {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the step reached the end of the order of `{tenant}` within 15 seconds"
+        );
         match position(tenant, LIMITS).await?.end {
             redhaven_sourcery::__private::End::Done => return Ok(()),
             redhaven_sourcery::__private::End::Limits => {}
