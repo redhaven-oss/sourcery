@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use common::deployment::{Deployment, driver};
 use common::{Order, OrderPlaced, OrderShipped};
-use laravel::db::{self, Driver, col, values};
+use laravel::db::{self, Driver, ErrorKind, col, values};
 use laravel::foundation::Application;
 use redhaven_sourcery::__private::{Claimed, Poller, claim, finish, read_signals, watch_at};
 use redhaven_sourcery::{EventSet, Recorded, projector, stream};
@@ -1417,6 +1417,110 @@ async fn a_poll_skips_the_signals_of_a_tenant_in_flight_so_a_page_of_them_blocks
                 "the visit of `in_flight` was in flight all along"
             );
             visit.await??;
+            Ok(())
+        })
+        .await;
+}
+
+/// Runs `testing::project` for `tenant`.
+async fn project_of(tenant: &str) -> laravel::Result<()> {
+    redhaven_tenant::enter(scope(tenant), redhaven_sourcery::testing::project()).await
+}
+
+#[laravel::test]
+async fn project_runs_a_busy_round_again_3_times_and_then_names_the_part_that_stayed_busy() {
+    let deployment = Deployment::new("poller_project_busy");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            let append = async |total| {
+                redhaven_tenant::enter(scope("project_busy"), async {
+                    stream::<Order>("7")
+                        .execute(|order| order.place(total))
+                        .await
+                })
+                .await
+            };
+            append(1).await?;
+            let base = common::unique_violation().await;
+            let busy = Arc::new(AtomicUsize::new(0));
+            db::manager().before_executing({
+                let busy = Arc::clone(&busy);
+                move |query| {
+                    let sql = query.sql.to_ascii_lowercase().replace(['`', '"'], "");
+                    if !sql.starts_with("update sourcery_checkpoints set position") {
+                        return Ok(());
+                    }
+                    if busy
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                            left.checked_sub(1)
+                        })
+                        .is_ok()
+                    {
+                        return Err(common::server_error(&base, ErrorKind::Deadlock, Some(1213)));
+                    }
+                    Ok(())
+                }
+            });
+
+            busy.store(3, Ordering::Relaxed);
+            project_of("project_busy").await?;
+            assert_eq!(
+                checkpoints("project_busy").await?,
+                [1, 1, 1],
+                "3 busy rounds, then it ran"
+            );
+
+            append(2).await?;
+            busy.store(10, Ordering::Relaxed);
+            let error = project_of("project_busy").await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "a_first stayed busy for 3 rounds in a row; another transaction of the test holds \
+                 its rows"
+            );
+            assert_eq!(
+                busy.load(Ordering::Relaxed),
+                6,
+                "the first round and 3 more"
+            );
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn project_of_a_stopped_projector_returns_its_own_stop() {
+    let deployment = Deployment::new("poller_project_stopped");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            for tenant in ["a_other", "stopped_one"] {
+                redhaven_tenant::enter(scope(tenant), async {
+                    stream::<Order>("7").execute(|order| order.place(1)).await
+                })
+                .await?;
+                project_of(tenant).await?;
+            }
+            db::table("sourcery_checkpoints")
+                .filter(col("tenant_id").eq("stopped_one") & col("projector").eq("b_slow"))
+                .update(values! { attempts: 7_i32, last_error: "it failed", stopped: true })
+                .await?;
+
+            let error = project_of("stopped_one").await.unwrap_err();
+            assert!(
+                matches!(
+                    error.downcast_ref::<redhaven_sourcery::Error>(),
+                    Some(redhaven_sourcery::Error::ProjectorStopped {
+                        projector: "b_slow",
+                        tenant,
+                        position: 1,
+                        attempts: 7,
+                        error,
+                    }) if tenant == "stopped_one" && error == "it failed"
+                ),
+                "{error:?}"
+            );
             Ok(())
         })
         .await;
