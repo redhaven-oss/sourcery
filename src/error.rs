@@ -390,6 +390,18 @@ pub enum Error {
          application's providers"
     )]
     NoProvider,
+    /// No process renewed the lease for 60 seconds, so no process polls the signals, and no visit
+    /// projects the appends.
+    ///
+    /// An append checks the lease in the background, at most once a minute in each process, and
+    /// reports it through `laravel::report` when the lease's beat stood still since a check at
+    /// least 60 seconds older. A handover changes the beat, so a deploy never reports it. The
+    /// `testing` environment never checks.
+    #[error(
+        "no process has polled for 60 s; run a web server, a queue worker or `sourcery:work` with \
+         `SourceryServiceProvider`"
+    )]
+    NoPoller,
     /// The work would reach a connection other than the application's default. This release of
     /// Sourcery keeps every tenant's events in the application's database, on its default
     /// connection, where the poller reads the signals.

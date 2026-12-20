@@ -1,8 +1,12 @@
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use laravel::db::{self, Values, col};
 
+use crate::error::Error;
+
 pub(crate) const POLLER: &str = "sourcery_poller";
+const SILENCE: Duration = Duration::from_secs(60);
 const VALIDITY: Duration = Duration::from_secs(5);
 const TAKEOVER: Duration = Duration::from_secs(20);
 const STUCK: Duration = Duration::from_secs(30);
@@ -119,6 +123,79 @@ impl Lease {
     }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct Watch(Mutex<Watched>);
+
+#[derive(Debug, Default)]
+struct Watched {
+    checked: Option<Instant>,
+    kept: Option<(i64, Instant)>,
+}
+
+impl Watched {
+    fn due(&mut self, now: Instant) -> bool {
+        if self
+            .checked
+            .is_some_and(|checked| now.saturating_duration_since(checked) < SILENCE)
+        {
+            return false;
+        }
+        self.checked = Some(now);
+        true
+    }
+
+    fn silent(&mut self, now: Instant, beat: i64) -> bool {
+        match self.kept {
+            Some((kept, since)) if kept == beat => now.saturating_duration_since(since) >= SILENCE,
+            _ => {
+                self.kept = Some((beat, now));
+                false
+            }
+        }
+    }
+}
+
+impl Watch {
+    fn watched(&self) -> std::sync::MutexGuard<'_, Watched> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+pub(crate) async fn watch() {
+    let Ok(watch) = laravel::container::resolve::<Watch>().await else {
+        return;
+    };
+    let now = Instant::now();
+    if !watch.watched().due(now) {
+        return;
+    }
+    drop(laravel::task::background(
+        async move { seen(&watch, now).await },
+    ));
+}
+
+/// Checks the lease at `now`, as an append does in the background: it reports
+/// [`Error::NoPoller`] when the lease's beat stood still since a check at least 60 seconds older.
+///
+/// # Errors
+///
+/// The database's error.
+pub async fn watch_at(now: Instant) -> laravel::Result<()> {
+    let watch = laravel::container::resolve::<Watch>().await?;
+    if !watch.watched().due(now) {
+        return Ok(());
+    }
+    seen(&watch, now).await
+}
+
+async fn seen(watch: &Watch, now: Instant) -> laravel::Result<()> {
+    let (_, beat) = read().await?;
+    if watch.watched().silent(now, beat) {
+        laravel::report(Error::NoPoller);
+    }
+    Ok(())
+}
+
 pub(crate) async fn read() -> laravel::Result<(String, i64)> {
     let row: Option<(String, i64)> = db::table(POLLER)
         .select(["holder", "beat"])
@@ -178,6 +255,46 @@ mod tests {
             holder: holder.to_owned(),
             beat,
         }
+    }
+
+    #[test]
+    fn a_check_runs_at_most_once_a_minute() {
+        let start = Instant::now();
+        let mut watched = Watched::default();
+        assert!(watched.due(start));
+        assert!(!watched.due(start + S(59)));
+        assert!(watched.due(start + S(60)));
+        assert!(!watched.due(start + S(60)));
+        assert!(
+            !watched.due(start),
+            "a check never runs for an earlier instant"
+        );
+        assert!(watched.due(start + S(121)));
+    }
+
+    #[test]
+    fn a_beat_that_stood_still_for_60_seconds_is_silent_and_a_new_beat_starts_again() {
+        let start = Instant::now();
+        let mut watched = Watched::default();
+        assert!(!watched.silent(start, 7), "the first check keeps the beat");
+        assert!(!watched.silent(start + S(59), 7));
+        assert!(watched.silent(start + S(60), 7));
+        assert!(
+            watched.silent(start + S(120), 7),
+            "it stays silent while the beat stands"
+        );
+        assert!(
+            !watched.silent(start + S(121), 8),
+            "a renewal or a handover moves the beat"
+        );
+        assert!(!watched.silent(start + S(180), 8));
+        assert!(watched.silent(start + S(181), 8));
+        assert!(
+            !watched.silent(start + S(240), 7),
+            "a beat seen before counts from now"
+        );
+        assert!(!watched.silent(start + S(299), 7));
+        assert!(watched.silent(start + S(300), 7));
     }
 
     #[test]

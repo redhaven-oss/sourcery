@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use laravel::config::app::Environment;
 use laravel::config::{Config, Env};
 use laravel::console::{Console, clap};
 use laravel::container::{Inject, Registrar};
@@ -16,7 +17,7 @@ use laravel::foundation::{Host, ServiceProvider};
 use laravel::time::ToSpan;
 
 use crate::error::Error;
-use crate::lease::{self, Lease, Plan, Step};
+use crate::lease::{self, Lease, Plan, Step, Watch};
 use crate::order::{self, End, LIMITS, Positioned, SLOT};
 use crate::projector::{self, Ended, Part, Waits, of_the_environment, wait};
 use crate::queue::{self, Claimed, Due, Next, PAGE, Settings};
@@ -67,7 +68,8 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// renewed for 20 seconds goes to another process. A process that stops releases its lease, and
 /// the next takes it within a few seconds. The server waits 6 seconds for a free lease, a queue
 /// worker 3, and `sourcery:work` none, so the first that is up takes it. Other commands never
-/// poll.
+/// poll. An append checks the lease in the background, once a minute at most, and reports
+/// [`Error::NoPoller`] when no process renewed it for 60 seconds.
 ///
 /// The holder visits each tenant whose signal is due, one visit at a time for each tenant. A visit
 /// runs the step that gives the tenant's new events their positions, then each projector, in the
@@ -96,6 +98,9 @@ impl ServiceProvider for SourceryServiceProvider {
             .get::<Settings>()
             .map_or(VISITS, |settings| settings.visits);
         app.instance(Poller::started());
+        if app.config().app.env != Environment::Testing {
+            app.instance(Watch::default());
+        }
         app.migrations().add(migrations());
         app.ticks()
             .every(1.second(), lease_tick)

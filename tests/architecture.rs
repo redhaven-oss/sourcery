@@ -77,9 +77,10 @@ const SURFACES: [(&str, &[&str], &str); 10] = [
     ),
     (
         "laravel::container",
-        &["poller"],
+        &["lease", "poller"],
         "Only `src/poller.rs` registers with the application: the migration, the ticks, the \
-         command, and the poller's state. Add what you need there.",
+         command, and the poller's state. `src/lease.rs` resolves the watch of the lease, which an \
+         append runs. Add what you need there.",
     ),
     (
         "laravel::console",

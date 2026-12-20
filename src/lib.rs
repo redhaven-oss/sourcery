@@ -472,6 +472,7 @@ pub use self::store::{Executed, Stream, stream};
 #[doc(hidden)]
 pub mod __private {
     pub use crate::event::same_name;
+    pub use crate::lease::watch_at;
     pub use crate::order::{
         End, LIMITS, Limits, Ordered, Positioned, Round, position, read, round,
     };

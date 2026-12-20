@@ -9,8 +9,8 @@ use crate::aggregate::{Aggregate, Named, fold};
 use crate::error::Error;
 use crate::event::EventSet;
 use crate::order::{self, still_open};
-use crate::queue;
 use crate::tenant::{COLUMN, EVENTS, Tenant};
+use crate::{lease, queue};
 
 const ATTEMPTS: u32 = 3;
 const LONGEST_ID: usize = 255;
@@ -314,6 +314,7 @@ impl<A: Aggregate> Stream<A> {
             }
             .into());
         }
+        lease::watch().await;
         let owned = !db::in_transaction()?;
         let mut attempt = 1;
         loop {

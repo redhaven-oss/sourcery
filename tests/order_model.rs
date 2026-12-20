@@ -48,6 +48,12 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
          timeout. It locks no row and reads no table of the order.",
     ),
     (
+        "lease::watch",
+        "It resolves the watch of the lease and, at most once a minute, starts a background task \
+         that reads the one row of `sourcery_poller`, before the append's transaction. It locks \
+         no row and reads no table of the order.",
+    ),
+    (
         "queue::signal",
         "It inserts one row of `sourcery_signals`, a central table that no statement of the step \
          reads or locks. The row of each append is new, so it waits on no other row.",
@@ -300,7 +306,7 @@ const AWAITS: &[(&str, &[&str])] = &[
     ),
     (
         "store::Stream::execute",
-        &["transaction(decide)", "decide", "sleep"],
+        &["watch", "transaction(decide)", "decide", "sleep"],
     ),
     ("store::Stream::load", &["get"]),
 ];

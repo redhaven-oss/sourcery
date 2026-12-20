@@ -6,14 +6,15 @@
 mod common;
 
 use std::hash::{BuildHasher, RandomState};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::deployment::{Deployment, driver};
 use common::{Order, OrderPlaced, OrderShipped};
 use laravel::db::{self, Driver, col, values};
 use laravel::foundation::Application;
-use redhaven_sourcery::__private::{Claimed, Poller, claim, finish, read_signals};
+use redhaven_sourcery::__private::{Claimed, Poller, claim, finish, read_signals, watch_at};
 use redhaven_sourcery::{EventSet, Recorded, projector, stream};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -874,4 +875,95 @@ async fn on_mysql_and_mariadb_a_round_on_a_session_whose_lock_wait_changed_fails
             Ok(())
         })
         .await;
+}
+
+/// The `NoPoller` reports of `REPORTED`.
+fn no_poller() -> usize {
+    REPORTED
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|error| error.starts_with("no process has polled for 60 s"))
+        .count()
+}
+
+#[laravel::test]
+async fn an_append_checks_the_lease_and_a_beat_that_stood_still_60_seconds_reports_no_poller() {
+    let deployment = Deployment::new("poller_watch");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let app = deployment
+        .configure()
+        .with_errors(|errors, _| {
+            errors.report::<redhaven_sourcery::Error>(|error| {
+                REPORTED.lock().unwrap().push(error.to_string());
+            });
+        })
+        .create();
+    deployment
+        .run(app.clone(), async || {
+            db::manager().before_executing({
+                let reads = Arc::clone(&reads);
+                move |query| {
+                    let sql = query.sql.to_ascii_lowercase().replace(['`', '"'], "");
+                    if sql.starts_with("select holder, beat from sourcery_poller") {
+                        reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(())
+                }
+            });
+            let start = Instant::now();
+            redhaven_tenant::enter(redhaven_tenant::Current::Tenant("watch".into()), async {
+                stream::<Order>("7").execute(|order| order.place(1)).await?;
+                stream::<Order>("7").execute(Order::ship).await
+            })
+            .await?;
+            while reads.load(Ordering::Relaxed) == 0 {
+                assert!(start.elapsed() < SECOND * 5, "the append checks the lease");
+                laravel::task::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                reads.load(Ordering::Relaxed),
+                1,
+                "the second append within a minute checks nothing"
+            );
+            assert_eq!(no_poller(), 0, "one check alone reports nothing");
+
+            let later = Instant::now() + SECOND * 60;
+            watch_at(later).await?;
+            assert_eq!(no_poller(), 1, "the beat stood still for 60 seconds");
+            watch_at(later + SECOND * 59).await?;
+            assert_eq!(
+                reads.load(Ordering::Relaxed),
+                2,
+                "a check runs once a minute"
+            );
+
+            take(&app).await;
+            poller(&app).await.release().await?;
+            watch_at(later + SECOND * 60).await?;
+            assert_eq!(
+                no_poller(),
+                1,
+                "the handover moved the beat, so a check right after it reports nothing"
+            );
+            watch_at(later + SECOND * 120).await?;
+            assert_eq!(
+                no_poller(),
+                2,
+                "no process renewed the lease in the minute after its release"
+            );
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test(app = common::create)]
+async fn the_testing_environment_never_checks_the_lease() -> laravel::Result<()> {
+    stream::<Order>("7").execute(|order| order.place(1)).await?;
+    let error = watch_at(Instant::now()).await.unwrap_err();
+    assert!(
+        error.to_string().contains("Watch"),
+        "the provider registers no watch in `testing`: {error}"
+    );
+    Ok(())
 }
