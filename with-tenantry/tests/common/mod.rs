@@ -237,8 +237,17 @@ impl Deployment {
     /// The application, as `app` gives it, whose sessions on the application's database start at
     /// `level`.
     pub fn app_at(&self, level: Level) -> Application {
-        let statements = level.statements(self.driver());
-        self.app(move |app| {
+        self.app_starting(&["projected"], level.statements(self.driver()))
+    }
+
+    /// The application, as `app_naming` gives it with `tables`, whose sessions on the
+    /// application's database start with `statements`.
+    pub fn app_starting(
+        &self,
+        tables: &[&'static str],
+        statements: Vec<&'static str>,
+    ) -> Application {
+        self.app_naming(tables, move |app| {
             app.with_config(move |config, _| {
                 let app = config.database.connections.get_mut("app").unwrap();
                 for statement in &statements {
@@ -360,7 +369,7 @@ impl Level {
 
     /// The statements that start a session at the level. Each lock wait ends after 5 seconds, so a
     /// test whose writer waits for the delete fails at once.
-    fn statements(self, driver: Driver) -> Vec<&'static str> {
+    pub fn statements(self, driver: Driver) -> Vec<&'static str> {
         let read_committed = self == Self::ReadCommitted;
         match driver {
             Driver::Sqlite => Vec::new(),

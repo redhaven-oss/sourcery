@@ -10,8 +10,10 @@ mod common;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use common::*;
+use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::foundation::Application;
 use redhaven_sourcery::__private::{
@@ -43,6 +45,17 @@ async fn failing(_: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
         return Err(laravel::Error::msg("the handler fails"));
     }
     statement().await
+}
+
+#[projector(name = "e_children")]
+async fn children(_: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
+    db::table("projected_children")
+        .insert(values! {
+            tenant_id: recorded.tenant.as_str(),
+            position: recorded.position,
+        })
+        .await?;
+    Ok(())
 }
 
 #[projector(name = "d_new")]
@@ -661,4 +674,344 @@ async fn a_hold_that_a_write_skew_ends_at_serializable_runs_the_append_again_or_
             })
             .await;
     }
+}
+
+/// A transaction of central that holds the checkpoint of `a_held` of `tenant` until it is
+/// released. That row is the first that the delete of the tenant deletes: so the delete waits
+/// there, after it locked the tenant's gate and before it deleted anything.
+async fn hold_the_first_checkpoint(
+    tenant: &str,
+) -> laravel::Result<(tokio::task::JoinHandle<laravel::Result<()>>, Arc<Notify>)> {
+    let tenant = tenant.to_owned();
+    central({
+        let tenant = tenant.clone();
+        move || async move {
+            db::table("sourcery_checkpoints")
+                .insert(values! {
+                    tenant_id: tenant.as_str(),
+                    projector: "a_held",
+                    position: 0_i64,
+                    attempts: 0_i32,
+                    stopped: false,
+                })
+                .await
+                .map(drop)
+        }
+    })
+    .await?;
+    let (holding, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let task = laravel::task::spawn({
+        let (holding, release) = (Arc::clone(&holding), Arc::clone(&release));
+        central(move || {
+            db::transaction(async move |_| {
+                db::table("sourcery_checkpoints")
+                    .select(["tenant_id"])
+                    .filter(col("tenant_id").eq(tenant.as_str()) & col("projector").eq("a_held"))
+                    .lock_for_update()
+                    .get::<(String,)>()
+                    .await?;
+                holding.notify_one();
+                release.notified().await;
+                Ok(())
+            })
+        })
+    });
+    holding.notified().await;
+    Ok((task, release))
+}
+
+#[laravel::test]
+async fn a_checkpoint_created_after_the_gate_lock_is_held_back_before_its_round_writes_a_child() {
+    let driver = Deployment::new("foreign_key", Mode::OneDatabase).driver();
+    if driver == Driver::Sqlite {
+        return;
+    }
+    for &level in Level::each(driver) {
+        let name = format!("foreign_key_{}", level.suffix());
+        let deployment = Deployment::new(&name, Mode::OneDatabase);
+        let app = deployment.app_starting(
+            &["projected", "projected_children"],
+            level.statements(driver),
+        );
+        deployment
+            .run(app, async || {
+                central(create_projected).await?;
+                central(|| async {
+                    db::default_connection()?
+                        .query(
+                            "CREATE TABLE projected_children (tenant_id VARCHAR(255) NOT NULL, position \
+                             BIGINT NOT NULL, PRIMARY KEY (tenant_id, position), FOREIGN KEY \
+                             (tenant_id) REFERENCES tenants (id))",
+                        )
+                        .statement()
+                        .await
+                        .map(drop)
+                })
+                .await?;
+                create("acme").await?;
+                append("acme", 1).await?;
+                run(tenant_id("acme"), || position(LIMITS)).await?;
+
+                let (holder, release) = hold_the_first_checkpoint("acme").await?;
+                let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
+                let waits = central(|| until_a_lock_waits(&delete)).await?;
+                let checkpoints = match driver {
+                    Driver::Postgres => "transactionid",
+                    _ => "sourcery_checkpoints",
+                };
+                assert_eq!(waits, BTreeSet::from([checkpoints.to_owned()]));
+                let first = run(tenant_id("acme"), || project("e_children", LIMITS)).await;
+                release.notify_one();
+                holder.await??;
+                delete.await?.expect(
+                    "the delete ends: no round of the new checkpoint holds a child of the \
+                     tenant's row",
+                );
+
+                held_back(first, "acme", Work::Projector("e_children"));
+                assert_eq!(rows("acme").await?, none(), "{level:?}");
+                let children = central(|| db::table("projected_children").count()).await?;
+                assert_eq!(children, 0, "{level:?}");
+                Ok(())
+            })
+            .await;
+    }
+}
+
+/// Whether the delete of a tenant runs at REPEATABLE READ on the application's sessions: MySQL
+/// and MariaDB refuse a write at READ COMMITTED when the binary log takes statements, so
+/// Tenantry keeps the level of the session then.
+async fn the_delete_keeps_repeatable_read() -> laravel::Result<bool> {
+    let kept = db::default_connection()?
+        .query(
+            "SELECT CAST(@@SESSION.sql_log_bin AND @@GLOBAL.log_bin AND \
+             @@SESSION.binlog_format = 'STATEMENT' AS SIGNED)",
+        )
+        .scalar::<i64>()
+        .await?;
+    Ok(kept == Some(1))
+}
+
+/// Says that the writer `done` changed nothing: it moved no event, or the hold held it back.
+fn changed_nothing(writer: &str, done: laravel::Result<u64>) {
+    match done {
+        Ok(moved) => assert_eq!(moved, 0, "{writer}"),
+        Err(error) => assert!(
+            matches!(
+                error.downcast_ref::<Error>(),
+                Some(Error::TenantUnreachable { tenant, .. }) if tenant == "acme"
+            ),
+            "{writer}: {error:?}"
+        ),
+    }
+}
+
+#[laravel::test]
+async fn writers_at_repeatable_read_against_the_delete_at_repeatable_read_leave_no_row() {
+    let deployment = Deployment::new("statement_binlog", Mode::OneDatabase);
+    let driver = deployment.driver();
+    if !matches!(driver, Driver::MySql | Driver::MariaDb) {
+        return;
+    }
+    let mut statements = Level::RepeatableRead.statements(driver);
+    statements.push("SET SESSION binlog_format = 'STATEMENT'");
+    deployment
+        .run(
+            deployment.app_starting(&["projected"], statements),
+            async || {
+                if !central(the_delete_keeps_repeatable_read).await? {
+                    // Without the binary log, Tenantry's delete runs at READ COMMITTED, as the
+                    // other tests of this file run it. The server has no delete at REPEATABLE READ.
+                    return Ok(());
+                }
+                FAILING.lock().unwrap().clear();
+                central(create_projected).await?;
+                create("acme").await?;
+                append("acme", 1).await?;
+                run(tenant_id("acme"), || position(LIMITS)).await?;
+                for name in ["b_sales", "c_failing"] {
+                    run(tenant_id("acme"), || project(name, LIMITS)).await?;
+                }
+                append("acme", 2).await?;
+                run(tenant_id("acme"), || position(LIMITS)).await?;
+                append("acme", 3).await?;
+                FAILING.lock().unwrap().push("acme".into());
+
+                let writers = during_the_delete("acme", async || {
+                    let acme = || tenant_id("acme");
+                    let writers = [
+                        (
+                            "append",
+                            laravel::task::spawn(run(acme(), || async {
+                                stream::<Order>("7").execute(placed(4)).await.map(|_| 0)
+                            })),
+                        ),
+                        (
+                            "step",
+                            laravel::task::spawn(run(acme(), || async {
+                                position(LIMITS).await.map(|positioned| positioned.events)
+                            })),
+                        ),
+                        (
+                            "b_sales",
+                            laravel::task::spawn(run(acme(), || async {
+                                project("b_sales", LIMITS).await.map(|ran| ran.events)
+                            })),
+                        ),
+                        (
+                            "d_new",
+                            laravel::task::spawn(run(acme(), || async {
+                                project("d_new", LIMITS).await.map(|ran| ran.events)
+                            })),
+                        ),
+                        (
+                            "c_failing",
+                            laravel::task::spawn(run(acme(), || async {
+                                project("c_failing", LIMITS).await.map(|ran| ran.events)
+                            })),
+                        ),
+                        (
+                            "restart",
+                            laravel::task::spawn(run(acme(), || async {
+                                restart("c_failing").await.map(|()| 0)
+                            })),
+                        ),
+                    ];
+                    laravel::task::sleep(Duration::from_millis(200)).await;
+                    Ok(writers)
+                })
+                .await?;
+                for (writer, done) in writers {
+                    changed_nothing(writer, done.await?);
+                }
+
+                assert_eq!(rows("acme").await?, none());
+                Ok(())
+            },
+        )
+        .await;
+}
+
+#[laravel::test]
+async fn on_sqlite_writers_against_the_delete_leave_no_row_in_wal_and_in_rollback_journal_mode() {
+    let deployment = Deployment::new("sqlite_journal", Mode::OneDatabase);
+    if deployment.driver() != Driver::Sqlite {
+        return;
+    }
+    for journal in ["wal", "delete"] {
+        let name = format!("sqlite_journal_{journal}");
+        let deployment = Deployment::new(&name, Mode::OneDatabase);
+        let url = format!(
+            "{}&journal_mode={journal}",
+            deployment.url(&deployment.central())
+        );
+        let app = deployment.app(move |app| {
+            app.with_config(move |config, _| {
+                config
+                    .database
+                    .add_connection("app", ConnectionConfig::new(url.clone()));
+            })
+        });
+        deployment
+            .run(app, async || {
+                let mode = central(|| async {
+                    db::default_connection()?
+                        .query("PRAGMA journal_mode")
+                        .scalar::<String>()
+                        .await
+                })
+                .await?;
+                assert_eq!(mode.as_deref(), Some(journal));
+                central(create_projected).await?;
+                for round in 0..10 {
+                    for delete_first in [false, true] {
+                        let tenant = format!("t{round}_{delete_first}");
+                        create(&tenant).await?;
+                        append(&tenant, 1).await?;
+                        run(tenant_id(&tenant), || position(LIMITS)).await?;
+                        run(tenant_id(&tenant), || project("b_sales", LIMITS)).await?;
+                        append(&tenant, 2).await?;
+
+                        let delete = tenants::delete(tenant_id(&tenant));
+                        let writers = async {
+                            let id = || tenant_id(&tenant);
+                            let appended = run(id(), || async {
+                                stream::<Order>("7").execute(placed(3)).await.map(drop)
+                            })
+                            .await;
+                            let positioned = run(id(), || position(LIMITS)).await;
+                            let ran = run(id(), || project("b_sales", LIMITS)).await;
+                            (appended, positioned.map(drop), ran.map(drop))
+                        };
+                        let (deleted, (appended, positioned, ran)) = if delete_first {
+                            tokio::join!(delete, writers)
+                        } else {
+                            let (written, deleted) = tokio::join!(writers, delete);
+                            (deleted, written)
+                        };
+                        deleted?;
+                        for (writer, done) in
+                            [("append", appended), ("step", positioned), ("run", ran)]
+                        {
+                            if let Err(error) = done {
+                                assert!(
+                                    matches!(
+                                        error.downcast_ref::<Error>(),
+                                        Some(Error::TenantUnreachable { .. })
+                                    ),
+                                    "{journal} {tenant} {writer}: {error:?}"
+                                );
+                            }
+                        }
+                        assert_eq!(rows(&tenant).await?, none(), "{journal} {tenant}");
+                    }
+                }
+                Ok(())
+            })
+            .await;
+    }
+}
+
+#[laravel::test]
+async fn a_signal_that_the_delete_of_its_tenant_left_is_visited_and_writes_nothing() {
+    let deployment = Deployment::new("left_signal", Mode::OneDatabase);
+    let app = deployment.app_at(Level::each(deployment.driver())[0]);
+    let ticks = app.clone();
+    deployment
+        .run(app, async || {
+            central(create_projected).await?;
+            create("acme").await?;
+            append("acme", 1).await?;
+            tenants::delete(tenant_id("acme")).await?;
+            let signals = || async {
+                db::table("sourcery_signals")
+                    .filter(col("tenant_id").eq("acme"))
+                    .count()
+                    .await
+            };
+            assert_eq!(
+                signals().await?,
+                1,
+                "the delete leaves the signal of its append"
+            );
+
+            let poller = redhaven_sourcery::__private::Poller::clone(
+                &*ticks
+                    .resolve::<redhaven_sourcery::__private::Poller>()
+                    .await,
+            );
+            poller
+                .lease_at(std::time::Instant::now(), Duration::ZERO)
+                .await?;
+            ticks.tick("sourcery:slot:0").await?;
+
+            assert_eq!(
+                signals().await?,
+                0,
+                "the visit of a deleted tenant wants no other"
+            );
+            assert_eq!(rows("acme").await?, none());
+            Ok(())
+        })
+        .await;
 }
