@@ -124,8 +124,7 @@ struct Polling;
 #[laravel::console::command(with_ticks)]
 impl Polling {
     async fn handle(self, console: &mut Console, poller: Inject<Poller>) -> laravel::Result<()> {
-        console.shutdown().await;
-        poller.release().await
+        poller.work(console.shutdown()).await
     }
 }
 
@@ -274,6 +273,19 @@ impl Poller {
             }
         }
         Ok(())
+    }
+
+    /// The body of `sourcery:work`: it takes a free lease at once, as a process that waits for none,
+    /// and releases it when `shutdown` is done. The ticks renew the lease and run the visits in
+    /// between.
+    ///
+    /// # Errors
+    ///
+    /// The database's error.
+    pub async fn work(&self, shutdown: impl Future<Output = ()>) -> laravel::Result<()> {
+        self.lease_at(Instant::now(), Duration::ZERO).await?;
+        shutdown.await;
+        self.release().await
     }
 
     /// Releases the lease, if this poller holds it.

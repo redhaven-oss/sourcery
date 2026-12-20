@@ -703,3 +703,107 @@ async fn a_signal_that_waits_is_not_due_until_its_time_and_one_past_5_minutes_is
         })
         .await;
 }
+
+#[laravel::test]
+async fn sourcery_work_takes_a_free_lease_at_once_visits_and_releases_it_at_shutdown() {
+    let deployment = Deployment::new("poller_work");
+    let app = deployment.configure().create();
+    let worker = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            let start = Instant::now();
+            let standby = poller(&worker).await;
+            standby.lease_at(start, SECOND * 3).await?;
+            assert!(
+                !standby.holds(),
+                "a queue worker waits 3 seconds for a free lease"
+            );
+            redhaven_tenant::enter(redhaven_tenant::Current::Tenant("work".into()), async {
+                stream::<Order>("7").execute(|order| order.place(1)).await
+            })
+            .await?;
+
+            let work = poller(&app).await;
+            let mut during = None;
+            work.work(async {
+                let held = (work.holds(), lease().await.unwrap().0 == work.me());
+                slot(&app, 0).await;
+                during = Some((held, ran_for("work").len(), signals("work").await.unwrap()));
+            })
+            .await?;
+
+            assert_eq!(
+                during,
+                Some(((true, true), 3, vec![])),
+                "sourcery:work held the lease at once, and its slot visited the tenant"
+            );
+            assert!(!work.holds());
+            assert_eq!(
+                lease().await?,
+                (String::new(), 2),
+                "the shutdown released the lease"
+            );
+            standby.lease_at(start + SECOND * 4, SECOND * 3).await?;
+            standby.lease_at(start + SECOND * 7, SECOND * 3).await?;
+            assert!(
+                standby.holds(),
+                "the worker takes the released lease once it saw it free for 3 seconds"
+            );
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test(app = common::create)]
+async fn project_projects_in_the_test_s_transaction_and_rolls_back_with_it() -> laravel::Result<()>
+{
+    let tenant = redhaven_tenant::Current::Tenant("project".into());
+    let rolled_back = db::transaction(async |_| {
+        redhaven_tenant::enter(tenant.clone(), async {
+            stream::<Order>("7").execute(|order| order.place(1)).await?;
+            stream::<Order>("7").execute(Order::ship).await?;
+            redhaven_sourcery::testing::project().await
+        })
+        .await?;
+        let ran: Vec<_> = ran_for("project")
+            .into_iter()
+            .map(|(projector, position, _)| (projector, position))
+            .collect();
+        assert_eq!(
+            ran,
+            [
+                ("a_first", 1),
+                ("a_first", 2),
+                ("b_slow", 1),
+                ("b_slow", 2),
+                ("c_second", 1),
+                ("c_second", 2)
+            ]
+        );
+        assert_eq!(checkpoints("project").await?, [2, 2, 2]);
+        Err::<(), _>(laravel::Error::msg("the test rolls back"))
+    })
+    .await;
+
+    assert!(rolled_back.is_err());
+    assert_eq!(
+        checkpoints("project").await?,
+        [0_i64; 0],
+        "the checkpoints rolled back with the test's transaction"
+    );
+    let positions: Vec<i64> = db::table("sourcery_positions")
+        .filter(col("tenant_id").eq("project"))
+        .pluck("position")
+        .await?;
+    assert_eq!(positions, [0_i64; 0], "so did the positions");
+    Ok(())
+}
+
+/// The position of each checkpoint of `tenant`, in the order of the projectors' names.
+async fn checkpoints(tenant: &str) -> laravel::Result<Vec<i64>> {
+    db::table("sourcery_checkpoints")
+        .filter(col("tenant_id").eq(tenant))
+        .order_by("projector")
+        .pluck("position")
+        .await
+}
