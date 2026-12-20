@@ -180,6 +180,16 @@ async fn execute(id: &str, total: u64) -> laravel::Result<()> {
     .await
 }
 
+/// `work`, which ends within 10 seconds: a restart runs its transaction again 3 times at most.
+fn bounded<T>(work: impl Future<Output = T>) -> impl Future<Output = T> {
+    let work = Box::pin(work);
+    async move {
+        tokio::time::timeout(Duration::from_secs(10), work)
+            .await
+            .expect("a restart runs its transaction 3 times at most, and ends")
+    }
+}
+
 async fn in_tenant<T>(
     id: &str,
     work: impl Future<Output = laravel::Result<T>>,
@@ -528,13 +538,13 @@ async fn a_step_a_run_and_a_restart_whose_hold_meets_40001_or_1020_end_busy_or_r
 
             let before = held(id);
             gives(id, Gives::SnapshotOnce);
-            in_tenant(id, restart("totals")).await?;
+            bounded(in_tenant(id, restart("totals"))).await?;
             assert_eq!(held(id), before + 2, "the restart runs again");
             assert_eq!(checkpoint(id).await?, Some((2, 0, false)));
 
             gives(id, Gives::Serialization);
             let before = held(id);
-            let error = in_tenant(id, start_over("totals"))
+            let error = bounded(in_tenant(id, start_over("totals")))
                 .await
                 .expect_err("the hold fails each time");
             assert_eq!(server_error(&error), conflict_of(false));
@@ -685,8 +695,8 @@ async fn a_failure_whose_record_the_hold_holds_back_counts_nothing_and_a_restart
             in_tenant("record_later", run("totals", LIMITS)).await?;
             assert_eq!(checkpoint("record_later").await?, Some((1, 1, false)));
             gives("record_later", Gives::Gone);
-            let restarted = in_tenant("record_later", restart("totals")).await;
-            let started_over = in_tenant("record_later", start_over("totals")).await;
+            let restarted = bounded(in_tenant("record_later", restart("totals"))).await;
+            let started_over = bounded(in_tenant("record_later", start_over("totals"))).await;
             for done in [restarted, started_over] {
                 let error = done.expect_err("the update is held back");
                 unreachable(
