@@ -543,7 +543,7 @@ async fn round_of(
     waits: Waits,
     seen: &mut Seen,
 ) -> laravel::Result<Batch> {
-    order::first_on_slot().await?;
+    order::first_of_round().await?;
     let Some(checkpoint) = lock(tenant, projector.name).await? else {
         return Ok(Batch::Ended(Ended::Held));
     };
@@ -676,7 +676,7 @@ async fn record(
     stops: Stops,
 ) -> laravel::Result<(Ended, i64)> {
     let done = db::transaction(async |_| {
-        order::first_on_slot().await?;
+        order::first_of_round().await?;
         let Some(checkpoint) = lock(tenant, projector.name).await? else {
             return Ok(((Ended::Held, 0), None));
         };

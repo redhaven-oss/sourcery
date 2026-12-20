@@ -41,10 +41,11 @@ use stateright::{Checker, Expectation, Model, Property};
 #[expect(dead_code, reason = "tests/architecture.rs reads it")]
 const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
     (
-        "order::first_on_slot",
-        "It sends one statement only on PostgreSQL, on a slot's connection, first in the \
-         transaction: it reads the session's PID and the clock and sets the transaction's lock \
-         and idle limits. It locks no row and reads no table of the order.",
+        "order::first_of_round",
+        "It sends one statement only on a slot's connection, first in the round's transaction. \
+         On PostgreSQL it reads the session's PID and the clock and sets the transaction's lock \
+         and idle limits. On MySQL and MariaDB it reads the session's ID and its lock wait \
+         timeout. It locks no row and reads no table of the order.",
     ),
     (
         "queue::signal",
@@ -283,7 +284,7 @@ const AWAITS: &[(&str, &[&str])] = &[
     (
         "order::round_of",
         &[
-            "first_on_slot",
+            "first_of_round",
             "first",
             "exists",
             "get",

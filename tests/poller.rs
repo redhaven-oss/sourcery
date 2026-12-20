@@ -807,3 +807,71 @@ async fn checkpoints(tenant: &str) -> laravel::Result<Vec<i64>> {
         .pluck("position")
         .await
 }
+
+/// The errors that Sourcery reported, as text, in the tests that keep them.
+static REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[laravel::test]
+async fn on_mysql_and_mariadb_a_round_on_a_session_whose_lock_wait_changed_fails_the_visit() {
+    let deployment = Deployment::new("poller_session");
+    let app = deployment
+        .configure()
+        .with_errors(|errors, _| {
+            errors.report::<redhaven_sourcery::Error>(|error| {
+                REPORTED.lock().unwrap().push(error.to_string());
+            });
+        })
+        .create();
+    deployment
+        .run(app.clone(), async || {
+            if !matches!(driver(), Driver::MySql | Driver::MariaDb) {
+                return Ok(());
+            }
+            let append = async || {
+                redhaven_tenant::enter(redhaven_tenant::Current::Tenant("session".into()), async {
+                    stream::<Order>("7").execute(|order| order.place(1)).await
+                })
+                .await
+            };
+            append().await?;
+            take(&app).await;
+            slot(&app, 0).await;
+            assert_eq!(
+                ran_for("session").len(),
+                3,
+                "the slot's own session runs the visit"
+            );
+
+            db::using_connection("sourcery_visit_0_0", async {
+                db::default_connection()?
+                    .query("SET SESSION innodb_lock_wait_timeout = 50")
+                    .statement()
+                    .await
+            })
+            .await?;
+            append().await?;
+            db::table("sourcery_signals")
+                .update(values! { attempts: 4_i32 })
+                .await?;
+            slot(&app, 0).await;
+
+            assert_eq!(
+                ran_for("session").len(),
+                3,
+                "the step failed, so no projector ran"
+            );
+            let rows = signals("session").await?;
+            let [(_, attempts)] = rows[..] else {
+                panic!("the failed visit leaves one signal: {rows:?}");
+            };
+            assert_eq!(attempts, 5);
+            let reported = REPORTED.lock().unwrap().clone();
+            assert!(
+                reported.iter().any(|error| error.contains("`session`")
+                    && error.contains("a proxy that shares server sessions between clients")),
+                "{reported:?}"
+            );
+            Ok(())
+        })
+        .await;
+}

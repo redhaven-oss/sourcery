@@ -77,7 +77,9 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// `SOURCERY_VISITS` sets how many visits run at once, in slots: 4 by default. On SQLite, one runs
 /// at a time, on the application's connection. Elsewhere, each slot has a connection of its own,
 /// `sourcery_visit_<n>_0`, at READ COMMITTED on MySQL and MariaDB, with lock waits of 10 seconds at
-/// most. A slot runs its visits on a thread of its own, on the application's runtime. Each visit
+/// most. Each round on MySQL and MariaDB reads its session's lock wait first: a value other than 10
+/// seconds means a proxy that shares server sessions between clients, and fails the visit. A slot
+/// runs its visits on a thread of its own, on the application's runtime. Each visit
 /// runs in a new context of the application, so a `laravel::once` of a handler lasts one visit.
 pub struct SourceryServiceProvider;
 
