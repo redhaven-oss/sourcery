@@ -608,9 +608,16 @@ async fn a_projector_whose_hold_gives_later_creates_no_checkpoint_and_moves_none
             execute("projector_later", 2).await?;
             in_tenant("projector_later", position(LIMITS)).await?;
             gives("projector_later", Gives::Later);
+            let before = held("projector_later");
             let error = in_tenant("projector_later", run("totals", LIMITS))
                 .await
                 .expect_err("the round is held back");
+            assert_eq!(
+                held("projector_later") - before,
+                1,
+                "the run returns the hold's answer at once: no round of one event runs after it, \
+                 and no record of a failure"
+            );
             unreachable(
                 &error,
                 "projector_later",

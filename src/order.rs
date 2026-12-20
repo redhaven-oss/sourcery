@@ -682,6 +682,16 @@ impl Hold {
         self.conflict
     }
 
+    pub(crate) fn answer<T>(
+        &mut self,
+        done: laravel::Result<T>,
+    ) -> laravel::Result<laravel::Result<T>> {
+        match self.failed.take() {
+            Some(failed) if !self.conflict => Err(failed),
+            failed => Ok(failed.map_or(done, Err)),
+        }
+    }
+
     pub(crate) fn after<T>(&mut self, done: laravel::Result<T>) -> laravel::Result<T> {
         self.failed.take().map_or(done, Err)
     }

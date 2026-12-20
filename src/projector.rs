@@ -539,7 +539,7 @@ async fn round(
             wait: 0,
             failure: None,
         };
-        let error = match unless_busy(seen.hold.after(done), Batch::Ended(Ended::Busy)) {
+        let error = match unless_busy(seen.hold.answer(done)?, Batch::Ended(Ended::Busy)) {
             Ok(Batch::Handled {
                 events: handled,
                 position,
