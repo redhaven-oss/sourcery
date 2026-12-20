@@ -494,11 +494,11 @@ impl Poller {
         };
         let outcome = parts_of(tenant).await;
         let (next, failing) = next_signal(tenant, &outcome, attempts);
-        queue::finish(tenant, continuation, next).await?;
+        let finished = queue::finish(tenant, continuation, next).await;
         if let Some(failing) = failing {
             laravel::report(failing);
         }
-        Ok(())
+        finished
     }
 }
 
