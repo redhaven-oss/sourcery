@@ -40,10 +40,26 @@ pub fn configure() -> ApplicationBuilder {
 /// or MariaDB database. Without it, the connection gets a new, empty SQLite database.
 pub fn database() -> ConnectionConfig {
     match std::env::var("SOURCERY_TEST_DATABASE") {
+        Ok(url) if url.starts_with("mariadb:") => {
+            ConnectionConfig::new(url).initialize(AFTER_THE_LAST_CLAIM)
+        }
         Ok(url) => ConnectionConfig::new(url),
         Err(_) => memory(),
     }
 }
+
+/// Waits, on MariaDB, until the test before has ended its claim of the test database. A test of
+/// `refresh_database` claims its database by deleting the row of `refreshed_database` in its
+/// transaction, which never commits. When the test ends, the framework frees the database for
+/// the next test at once, but the server ends the transaction only once it sees the connection
+/// close. A claim that reads the row and deletes it while that transaction still holds the row
+/// fails with MariaDB's error 1020 under `innodb_snapshot_isolation`, and the application doesn't
+/// boot. So each connection first takes a shared lock of the table, outside any transaction,
+/// which waits for that transaction to end. A database with no such table yet passes at once.
+pub const AFTER_THE_LAST_CLAIM: &str = "BEGIN NOT ATOMIC \
+    DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; \
+    SELECT COUNT(*) INTO @claims FROM refreshed_database LOCK IN SHARE MODE; \
+    END";
 
 /// A new, empty SQLite database in memory. Each connection of a pool would have its own, so the
 /// pool has one.
