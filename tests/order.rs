@@ -21,7 +21,7 @@ use laravel::db::{self, AssertSqlSafe, Driver, col, values};
 use laravel::str::Uuid;
 use redhaven_sourcery::__private::{End, LIMITS, Limits, Positioned, Round};
 use redhaven_sourcery::{Error, stream};
-use redhaven_tenant::{Current, Id};
+use redhaven_tenant_contract::{Current, Id};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
@@ -51,7 +51,7 @@ async fn append(of: &str, id: &str, events: usize) -> laravel::Result<()> {
             .collect())
     };
     let execute = async move { stream::<Order>(id).execute(placed).await };
-    Box::pin(redhaven_tenant::enter(scope(of), execute)).await?;
+    Box::pin(redhaven_tenant_contract::enter(scope(of), execute)).await?;
     Ok(())
 }
 

@@ -138,10 +138,10 @@ pub enum Error {
         /// The number of characters of the tenant's ID.
         length: usize,
     },
-    /// The work is in a scope of `redhaven-tenant` that this version of Sourcery doesn't know. A
-    /// later 1.x release of `redhaven-tenant` can add one.
+    /// The work is in a scope of `redhaven-tenant-contract` that this version of Sourcery doesn't
+    /// know. A later 1.x release of `redhaven-tenant-contract` can add one.
     #[error(
-        "{work} is in a scope of `redhaven-tenant` that this \
+        "{work} is in a scope of `redhaven-tenant-contract` that this \
          version of Sourcery doesn't know; update `redhaven-sourcery`"
     )]
     UnknownScope {
@@ -149,7 +149,8 @@ pub enum Error {
         work: Work,
     },
     /// The application has the provider of a Tenantry older than 0.12.1, which doesn't say through
-    /// `redhaven-tenant` which tenant the work is for. So the tenants would share each stream.
+    /// `redhaven-tenant-contract` which tenant the work is for. So the tenants would share each
+    /// stream.
     ///
     /// Sourcery tells that Tenantry by the config section that its provider sets. The
     /// [crate docs](crate#tenants) say what it can't see.
@@ -432,15 +433,14 @@ pub enum Error {
         own_database: bool,
     },
     /// The tenancy package can't run background work in its tenants: its `Tenancy` of
-    /// `redhaven-tenant` has no `visits`. So no visit could run work in a tenant, and no hold could
-    /// let a transaction of a tenant commit.
+    /// `redhaven-tenant-contract` has no `visits`. So no visit could run work in a tenant, and no
+    /// hold could let a transaction of a tenant commit.
     ///
     /// [`SourceryServiceProvider`](crate::SourceryServiceProvider) returns it when the application
     /// boots, before any SQL, and the application doesn't start. Tenantry 0.12 is such a package.
     #[error(
         "the tenancy package `{package}` can't run background work in its tenants; Sourcery's \
-         poller needs a release built on redhaven-tenant 1.1 with `Tenancy::visits` \
-         (redhaven-tenantry 0.13 or later)"
+         poller needs a release with `Tenancy::visits` (redhaven-tenantry 0.13 or later)"
     )]
     NoVisits {
         /// The name of the tenancy package.

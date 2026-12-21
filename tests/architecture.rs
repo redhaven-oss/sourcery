@@ -48,10 +48,11 @@ const SURFACES: [(&str, &[&str], &str); 10] = [
          submits. Read the projectors from there, and give the other modules plain values.",
     ),
     (
-        "redhaven_tenant",
+        "redhaven_tenant_contract",
         &["tenant"],
-        "Only `src/tenant.rs` reads `redhaven-tenant`: where the work is, and whether the program \
-         has a tenancy package. Add what you need to it, and give the other modules its `Tenant`.",
+        "Only `src/tenant.rs` reads `redhaven-tenant-contract`: where the work is, and whether the \
+         program has a tenancy package. Add what you need to it, and give the other modules its \
+         `Tenant`.",
     ),
     (
         "laravel::config",
@@ -389,9 +390,9 @@ fn the_published_crate_never_depends_on_tenantry() {
     assert!(
         broken.is_empty(),
         "\nThe manifest of `redhaven-sourcery` names Tenantry:\n{}\nSourcery depends on \
-         `redhaven-tenant` alone, in each section, `[dev-dependencies]` too, so an application \
-         chooses its tenancy package. Put a test that needs Tenantry in `with-tenantry/`, which \
-         is never published, and remove the line.\n",
+         `redhaven-tenant-contract` alone, in each section, `[dev-dependencies]` too, so an \
+         application chooses its tenancy package. Put a test that needs Tenantry in \
+         `with-tenantry/`, which is never published, and remove the line.\n",
         broken.join("\n"),
     );
 }

@@ -2815,7 +2815,7 @@ dependencies = [
  "inventory",
  "laravel-rust",
  "redhaven-sourcery-macros",
- "redhaven-tenant",
+ "redhaven-tenant-contract",
  "serde",
  "serde_json",
  "thiserror",
@@ -2837,16 +2837,16 @@ version = "0.1.0"
 dependencies = [
  "laravel-rust",
  "redhaven-sourcery",
- "redhaven-tenant",
+ "redhaven-tenant-contract",
  "redhaven-tenantry",
  "serde",
 ]
 
 [[package]]
-name = "redhaven-tenant"
-version = "1.1.0"
+name = "redhaven-tenant-contract"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f392b03a85c8df2569f40f90f7f02cdababe9e7ce9e6b7eb9407e02c5bb935b9"
+checksum = "ab67cb7b62518562323995235bab227bd5f19d04f5e3d9f6308a163589ffb03c"
 dependencies = [
  "inventory",
  "tokio",

@@ -1,13 +1,13 @@
-//! A tenancy package built on `redhaven-tenant` without `Tenancy::visits`, as Tenantry 0.12.1 is:
+//! A tenancy package without `Tenancy::visits`, as Tenantry 0.12.1 is:
 //! it can't run background work in its tenants, and its hold can't let a transaction of a tenant
 //! commit. So the application doesn't boot.
 
 use laravel::config::database::ConnectionConfig;
 use laravel::foundation::Application;
 use redhaven_sourcery::Error;
-use redhaven_tenant::Tenancy;
+use redhaven_tenant_contract::Tenancy;
 
-redhaven_tenant::tenancy!(Tenancy::new("no_visits"));
+redhaven_tenant_contract::tenancy!(Tenancy::new("no_visits"));
 
 #[laravel::test]
 async fn an_application_with_a_tenancy_package_without_visits_fails_to_boot_before_any_sql() {
@@ -43,8 +43,8 @@ async fn an_application_with_a_tenancy_package_without_visits_fails_to_boot_befo
     assert!(
         error.to_string().contains(
             "the tenancy package `no_visits` can't run background work in its tenants; \
-             Sourcery's poller needs a release built on redhaven-tenant 1.1 with \
-             `Tenancy::visits` (redhaven-tenantry 0.13 or later)"
+             Sourcery's poller needs a release with `Tenancy::visits` (redhaven-tenantry 0.13 \
+             or later)"
         ),
         "{error}"
     );

@@ -103,9 +103,10 @@ fn the_visit_in_progress_ends_before_the_shutdown_releases_the_lease() {
         let app = deployment.configure().create();
         deployment
             .run(app.clone(), async || {
-                redhaven_tenant::enter(redhaven_tenant::Current::Tenant("drain".into()), async {
-                    stream::<Order>("7").execute(|order| order.place(1)).await
-                })
+                redhaven_tenant_contract::enter(
+                    redhaven_tenant_contract::Current::Tenant("drain".into()),
+                    async { stream::<Order>("7").execute(|order| order.place(1)).await },
+                )
                 .await?;
                 let started = PathBuf::from(format!(
                     "{}/shutdown-{}",

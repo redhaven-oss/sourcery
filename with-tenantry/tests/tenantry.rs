@@ -528,7 +528,8 @@ async fn the_poller_visits_a_tenant_through_tenantry() {
 }
 
 /// Tenantry 0.13 runs a tenant with a database of its own on another connection, and its
-/// `redhaven_tenant::connection()` names it. So Sourcery refuses the append before any SQL.
+/// `redhaven_tenant_contract::connection()` names it. So Sourcery refuses the append before any
+/// SQL.
 #[laravel::test]
 async fn an_append_in_a_tenant_with_a_database_of_its_own_is_refused() {
     let deployment = Deployment::new("refused", Mode::DatabaseForEachTenant);

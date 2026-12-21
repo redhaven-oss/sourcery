@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use laravel::config::Config;
 use laravel::context::Context;
-use redhaven_tenant::{Current, Id, Reach, TenantTable};
+use redhaven_tenant_contract::{Current, Id, Reach, TenantTable};
 
 use crate::aggregate::Aggregate;
 use crate::error::{Error, Work};
@@ -27,27 +27,32 @@ const _: () = assert!(align_of::<Config>() > ANSWER && OLD_TENANTRY.len() < ANSW
 static LAST_CHECKED: AtomicUsize = AtomicUsize::new(0);
 static LAST_CONFIG: Mutex<Option<Arc<Config>>> = Mutex::new(None);
 
-redhaven_tenant::tenant_table!(TenantTable::new(EVENTS, COLUMN));
-redhaven_tenant::tenant_table!(TenantTable::new(UNPOSITIONED, COLUMN));
-redhaven_tenant::tenant_table!(TenantTable::new(POSITIONS, COLUMN));
-redhaven_tenant::tenant_table!(TenantTable::new(HEADS, COLUMN).locked_first());
-redhaven_tenant::tenant_table!(TenantTable::new(CHECKPOINTS, COLUMN).locked_first());
+redhaven_tenant_contract::tenant_table!(TenantTable::new(EVENTS, COLUMN));
+redhaven_tenant_contract::tenant_table!(TenantTable::new(UNPOSITIONED, COLUMN));
+redhaven_tenant_contract::tenant_table!(TenantTable::new(POSITIONS, COLUMN));
+redhaven_tenant_contract::tenant_table!(TenantTable::new(HEADS, COLUMN).locked_first());
+redhaven_tenant_contract::tenant_table!(TenantTable::new(CHECKPOINTS, COLUMN).locked_first());
 
 pub(crate) struct Tenant(Option<Id>);
 
 impl Tenant {
     pub(crate) fn of<A: Aggregate>() -> Result<Self, Error> {
-        let tenancy = redhaven_tenant::tenancy().is_some();
+        let tenancy = redhaven_tenant_contract::tenancy().is_some();
         refuse_old_tenantry(tenancy, old_tenantry, Work::Stream(A::NAME))?;
-        let tenant = tenant_of(redhaven_tenant::current(), tenancy, A::CENTRAL, A::NAME)?;
-        one_database(tenant.as_str(), redhaven_tenant::connection())?;
+        let tenant = tenant_of(
+            redhaven_tenant_contract::current(),
+            tenancy,
+            A::CENTRAL,
+            A::NAME,
+        )?;
+        one_database(tenant.as_str(), redhaven_tenant_contract::connection())?;
         Ok(tenant)
     }
 
     pub(crate) fn current(work: Work) -> Result<Self, Error> {
-        let tenancy = redhaven_tenant::tenancy().is_some();
+        let tenancy = redhaven_tenant_contract::tenancy().is_some();
         refuse_old_tenantry(tenancy, old_tenantry, work)?;
-        tenant_in(redhaven_tenant::current(), tenancy, work)
+        tenant_in(redhaven_tenant_contract::current(), tenancy, work)
     }
 
     pub(crate) fn as_str(&self) -> &str {
@@ -68,7 +73,7 @@ pub(crate) fn one_database(tenant: &str, found: Option<String>) -> Result<(), Er
 }
 
 pub(crate) fn own_database() -> Option<String> {
-    redhaven_tenant::connection()
+    redhaven_tenant_contract::connection()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,22 +85,22 @@ pub(crate) enum Reached {
 
 pub(crate) async fn visit(
     tenant: &str,
-    work: redhaven_tenant::Work,
+    work: redhaven_tenant_contract::Work,
 ) -> Result<Reached, laravel::Error> {
     let current = if tenant.is_empty() {
         Current::Central
     } else {
         Current::Tenant(Id::from(tenant))
     };
-    match redhaven_tenant::run(current, work).await {
+    match redhaven_tenant_contract::run(current, work).await {
         Ok(reach) => Ok(reached(reach)),
         Err(error) => Err(laravel::Error::msg(error.to_string())),
     }
 }
 
 pub(crate) async fn visits() -> Result<(), Error> {
-    let probe = redhaven_tenant::run(Current::Central, Box::pin(async {})).await;
-    match (probe, redhaven_tenant::tenancy()) {
+    let probe = redhaven_tenant_contract::run(Current::Central, Box::pin(async {})).await;
+    match (probe, redhaven_tenant_contract::tenancy()) {
         (Err(_), Some(tenancy)) => Err(Error::NoVisits {
             package: tenancy.name(),
         }),
@@ -104,7 +109,7 @@ pub(crate) async fn visits() -> Result<(), Error> {
 }
 
 pub(crate) async fn hold() -> Result<Reached, Box<dyn std::error::Error + Send + Sync>> {
-    redhaven_tenant::hold().await.map(reached)
+    redhaven_tenant_contract::hold().await.map(reached)
 }
 
 fn reached(reach: Reach) -> Reached {

@@ -1,6 +1,6 @@
 //! A program with a tenancy package: this test binary submits a `Tenancy`, and enters each scope
-//! itself, as a tenancy package does. `redhaven_tenant::tenancy()` is the same in each test of a
-//! binary, so the tests of a program without one are in other files.
+//! itself, as a tenancy package does. `redhaven_tenant_contract::tenancy()` is the same in each
+//! test of a binary, so the tests of a program without one are in other files.
 
 mod common;
 
@@ -12,12 +12,12 @@ use common::*;
 use laravel::db::{self, Driver};
 use laravel::http::StatusCode;
 use redhaven_sourcery::{Aggregate, Error, Executed, stream};
-use redhaven_tenant::{Current, Id, Listing, Reach, Reaching, Tenancy, Work};
+use redhaven_tenant_contract::{Current, Id, Listing, Reach, Reaching, Tenancy, Work};
 use tokio::sync::Notify;
 
 fn run(current: Current, work: Work) -> Reaching {
     Box::pin(async move {
-        redhaven_tenant::enter(current, work).await;
+        redhaven_tenant_contract::enter(current, work).await;
         Ok(Reach::Yes)
     })
 }
@@ -34,7 +34,9 @@ fn list(_: Option<Id>, _: u32) -> Listing {
     Box::pin(async { Ok(Vec::new()) })
 }
 
-redhaven_tenant::tenancy!(Tenancy::new("sourcery-tests").visits(run, hold, connection, list));
+redhaven_tenant_contract::tenancy!(
+    Tenancy::new("sourcery-tests").visits(run, hold, connection, list)
+);
 
 fn tenant(id: &str) -> Current {
     Current::Tenant(Id::from(id))
@@ -43,12 +45,12 @@ fn tenant(id: &str) -> Current {
 /// Appends an event of `total` to the stream `7` of `A`, with the work in `scope`.
 async fn execute_in<A: Places>(scope: Current, total: u64) -> laravel::Result<Executed> {
     let work = async { stream::<A>("7").execute(placed::<A>(total)).await };
-    redhaven_tenant::enter(scope, work).await
+    redhaven_tenant_contract::enter(scope, work).await
 }
 
 /// The state of the stream `7` of `A`, with the work in `scope`.
 async fn state_in<A: Aggregate>(scope: Current) -> laravel::Result<A> {
-    redhaven_tenant::enter(scope, async { stream::<A>("7").state().await }).await
+    redhaven_tenant_contract::enter(scope, async { stream::<A>("7").state().await }).await
 }
 
 /// The errors of an `execute` and of a `state` of the stream `7` of `A`, with the work in `scope`.
@@ -66,7 +68,7 @@ async fn refused<A: Places>(scope: Current) -> [laravel::Error; 2] {
 fn the_tenancy_package_finds_each_table_of_sourcery_and_its_tenant_column() {
     assert_eq!(tenant_tables(), each_table_with_its_tenant());
     assert_eq!(
-        redhaven_tenant::tenancy().map(Tenancy::name),
+        redhaven_tenant_contract::tenancy().map(Tenancy::name),
         Some("sourcery-tests")
     );
 }
@@ -99,7 +101,8 @@ async fn two_tenants_have_two_streams_of_one_aggregate_and_id() -> laravel::Resu
     assert_eq!((acme.total, acme.shipped, acme.events), (300, false, 2));
     let globex = state_in::<Order>(tenant("globex")).await?;
     assert_eq!((globex.total, globex.shipped, globex.events), (7, true, 2));
-    redhaven_tenant::enter(tenant("acme"), stream::<Order>("7").execute(Order::ship)).await?;
+    redhaven_tenant_contract::enter(tenant("acme"), stream::<Order>("7").execute(Order::ship))
+        .await?;
     assert_eq!(
         tenant_rows("order", "7").await?,
         [
@@ -241,8 +244,8 @@ fn each_error_of_the_tenant_says_what_happened_and_names_the_fix() {
              `const CENTRAL: bool = true` if it belongs to the platform",
             "the work on a stream of `order` is in a tenant whose ID has 64 characters, and a \
              tenant's ID has 1 to 63; give each tenant an ID of 1 to 63 characters",
-            "the work on a stream of `order` is in a scope of `redhaven-tenant` that this version \
-             of Sourcery doesn't know; update `redhaven-sourcery`",
+            "the work on a stream of `order` is in a scope of `redhaven-tenant-contract` that this \
+             version of Sourcery doesn't know; update `redhaven-sourcery`",
         ]
     );
 }
@@ -251,7 +254,7 @@ fn each_error_of_the_tenant_says_what_happened_and_names_the_fix() {
 async fn a_task_that_loses_the_scope_is_outside_and_writes_nothing() -> laravel::Result<()> {
     let attempts = attempts();
 
-    let (framework, plain) = redhaven_tenant::enter(tenant("acme"), async {
+    let (framework, plain) = redhaven_tenant_contract::enter(tenant("acme"), async {
         let framework = laravel::task::spawn(async {
             let executed = stream::<Order>("7").execute(|order| order.place(1)).await;
             (executed.err(), stream::<Order>("7").state().await.err())
@@ -321,7 +324,10 @@ async fn writers_in_two_tenants_of_one_stream_append_each_version_once_in_each_t
                     async move {
                         let execute =
                             async { stream::<Order>(id).execute(|order| order.place(1)).await };
-                        (of, redhaven_tenant::enter(tenant(of), execute).await)
+                        (
+                            of,
+                            redhaven_tenant_contract::enter(tenant(of), execute).await,
+                        )
                     }
                 });
                 let done = together(work).await;
@@ -374,7 +380,7 @@ async fn a_writer_neither_waits_for_nor_conflicts_with_an_open_append_of_another
                     })
                     .await
                 };
-                redhaven_tenant::enter(tenant("acme"), append_and_wait)
+                redhaven_tenant_contract::enter(tenant("acme"), append_and_wait)
             });
             signalled(&held, &mut holder).await;
 
@@ -387,7 +393,7 @@ async fn a_writer_neither_waits_for_nor_conflicts_with_an_open_append_of_another
                         .execute(counted(&runs, |order| order.place(1)))
                         .await
                 };
-                redhaven_tenant::enter(tenant("globex"), execute)
+                redhaven_tenant_contract::enter(tenant("globex"), execute)
             });
             tokio::select! {
                 done = writer => {
