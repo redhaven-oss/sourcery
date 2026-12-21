@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests the mutants in the lines that differ from main, on the database of
 # `SOURCERY_TEST_DATABASE`. A run skips each mutant that an earlier run caught, on any database.
-# With `--last`, the script fails on a mutant that no run caught. With `--shard 3/8`, each run
+# With `--last`, the script fails on a mutant that no run caught: a missed mutant, or one that ran
+# the tests past the timeout. With `--shard 3/8`, each run
 # tests the same eighth of the mutants. The other arguments go to cargo-mutants. `MUTANTS_BASE`
 # names a commit to differ from instead of main.
 set -euo pipefail
@@ -83,22 +84,30 @@ if [ -n "$shard" ]; then
   fi
 fi
 
-# The tests of a whole run take seconds. A mutant that runs them for a minute made them hang.
+# A mutant's tests time out at about 4 times the slowest run of the tests on CI: MySQL's, about
+# 140 seconds on CI's runners. Raise it when the tests grow past a quarter of it.
+timeout=600
 mutants=(cargo mutants --in-diff "$out/changed.diff" --iterate --output "$out" "${in_place[@]}"
-  --baseline skip --timeout 60 "${only[@]}" "${args[@]}")
+  --baseline skip --timeout "$timeout" "${only[@]}" "${args[@]}")
+
+# The mutants of the last run of cargo-mutants that the tests missed, or that ran them past the
+# timeout. cargo-mutants rewrites both lists on each run.
+missed() { cat "$out/mutants.out/missed.txt" 2>/dev/null || true; }
+hung() { cat "$out/mutants.out/timeout.txt" 2>/dev/null || true; }
 
 # First, the tests of the mutant's own crate. A crate of `crates/` builds and tests in a second,
 # where the whole workspace relinks each test binary of `redhaven-sourcery`. A mutant of `src/` gets
 # every test that can reach it here.
-missed() { cat "$out/mutants.out/missed.txt" 2>/dev/null || true; }
 status=0
 "${mutants[@]}" --workspace --test-workspace false || status=$?
 case "$status" in
-  # 2: a mutant was missed. 3: a mutant made the tests hang, so they caught it.
+  # 2: a mutant was missed. 3: a mutant ran the tests past the timeout. Neither is caught, so the
+  # next database tests it again, and --last fails on it.
   0 | 2 | 3) ;;
   *) exit "$status" ;;
 esac
 missed_in_src=$(missed | grep -v '^crates/' || true)
+hung_in_src=$(hung | grep -v '^crates/' || true)
 
 # Then the mutants of `crates/` that their own tests missed, with the tests of `redhaven-sourcery`.
 status=0
@@ -109,13 +118,28 @@ case "$status" in
 esac
 
 missed=$(printf '%s\n%s\n' "$missed_in_src" "$(missed | grep '^crates/' || true)" | sed '/^$/d')
-if [ -z "$missed" ] || [ "$last" = false ]; then exit 0; fi
-echo
-echo "No test on $ran fails when these lines change as shown:"
-printf '%s\n' "$missed"
+hung=$(printf '%s\n%s\n' "$hung_in_src" "$(hung | grep '^crates/' || true)" | sed '/^$/d')
+if [ "$last" = false ] || { [ -z "$missed" ] && [ -z "$hung" ]; }; then exit 0; fi
+if [ -n "$missed" ]; then
+  echo
+  echo "No test on $ran fails when these lines change as shown:"
+  printf '%s\n' "$missed"
+fi
+if [ -n "$hung" ]; then
+  echo
+  echo "On $ran, the tests ran past the timeout of $timeout seconds when these lines change as shown:"
+  printf '%s\n' "$hung"
+  echo "A timeout is not a catch. cargo-mutants counts the mutant as caught on no database, and no"
+  echo "test says what the line does. Bound each loop of the tests that waits for a change, such as"
+  echo "with tokio::time::timeout, so that the mutant fails a test fast and the test says why."
+  echo "A mutant that only slows the tests down needs a test that fails on it."
+fi
 if [ -n "$not_ran" ]; then
   echo "$not_ran didn't run. If a line runs only on one of them, run this script on it first, with"
   echo "SOURCERY_TEST_DATABASE set to its URL, as .github/workflows/tests.yml does. Then run --last again."
 fi
-echo "Add a test that fails for each line that a database runs."
-exit 2
+if [ -n "$missed" ]; then
+  echo "Add a test that fails for each line that a database runs."
+  exit 2
+fi
+exit 3
