@@ -36,8 +36,8 @@ fn summary(mut samples: Vec<Duration>) -> String {
 
 async fn append(tenants: usize) -> laravel::Result<()> {
     for n in 0..tenants {
-        let tenant = redhaven_tenant::Current::Tenant(format!("t{n}").as_str().into());
-        redhaven_tenant::enter(tenant, async {
+        let tenant = redhaven_tenant_contract::Current::Tenant(format!("t{n}").as_str().into());
+        redhaven_tenant_contract::enter(tenant, async {
             stream::<Order>("7").execute(|order| order.place(1)).await
         })
         .await?;

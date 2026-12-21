@@ -86,8 +86,8 @@ const PAUSE_MICROSECONDS: u64 = 4_000;
 ///
 /// Each `tenant_id` has 63 characters at most, is empty for no tenant, and compares each character
 /// exactly. Sourcery names each table and its column `tenant_id` to the tenancy package, through
-/// `redhaven-tenant`. So the tenancy package deletes the rows of a tenant that it deletes. The
-/// [crate docs](crate#tenants) say where the migration goes with a tenancy package.
+/// `redhaven-tenant-contract`. So the tenancy package deletes the rows of a tenant that it deletes.
+/// The [crate docs](crate#tenants) say where the migration goes with a tenancy package.
 ///
 /// The tables this macro creates never change. A later release that changes a table adds a macro
 /// of its own, for a new migration file, and leaves this one as it is. So a migration that ran
@@ -291,15 +291,15 @@ impl<A: Aggregate> Stream<A> {
     /// Events appended in a transaction that rolls back are gone, and no other connection sees
     /// them before the commit.
     ///
-    /// The last statement of an append is the tenancy package's hold, through `redhaven-tenant`. It
-    /// lets the append commit while the tenant is there and no delete or create holds it. Then a
-    /// delete of the tenant removes what commits. Else `execute` rolls back, or rolls back its
-    /// savepoint inside a transaction of the caller, and returns [`Error::TenantUnreachable`] at
-    /// once. In central work, and without a tenancy package, the hold sends no SQL. A hold that
-    /// fails with a serialization failure or MariaDB's error 1020 runs the append again, as such a
-    /// failure of any of its statements does. Inside a transaction of the caller, `execute`
-    /// returns that error, as the database's own error. On MariaDB, its message says that the
-    /// server has rolled the caller's transaction back.
+    /// The last statement of an append is the tenancy package's hold, through
+    /// `redhaven-tenant-contract`. It lets the append commit while the tenant is there and no
+    /// delete or create holds it. Then a delete of the tenant removes what commits. Else `execute`
+    /// rolls back, or rolls back its savepoint inside a transaction of the caller, and returns
+    /// [`Error::TenantUnreachable`] at once. In central work, and without a tenancy package, the
+    /// hold sends no SQL. A hold that fails with a serialization failure or MariaDB's error 1020
+    /// runs the append again, as such a failure of any of its statements does. Inside a transaction
+    /// of the caller, `execute` returns that error, as the database's own error. On MariaDB, its
+    /// message says that the server has rolled the caller's transaction back.
     ///
     /// # Errors
     ///

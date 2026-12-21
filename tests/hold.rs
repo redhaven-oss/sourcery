@@ -1,6 +1,6 @@
-//! The hold through the seam of `redhaven-tenant` 1.1, with a tenancy package of the test's own.
-//! Its hold gives what the test set for the tenant of the scope, and `Yes` for the others. Each
-//! test has tenants of its own, so the tests of this binary run at once.
+//! The hold through the seam of `redhaven-tenant-contract`, with a tenancy package of the test's
+//! own. Its hold gives what the test set for the tenant of the scope, and `Yes` for the others.
+//! Each test has tenants of its own, so the tests of this binary run at once.
 
 mod common;
 
@@ -15,7 +15,7 @@ use redhaven_sourcery::__private::{
     End, Ended, LIMITS, Poller, position, restart, run, start_over,
 };
 use redhaven_sourcery::{Error, Reach, Recorded, Work, projector, stream};
-use redhaven_tenant::{Current, Id, Listing, Reaching, Tenancy};
+use redhaven_tenant_contract::{Current, Id, Listing, Reaching, Tenancy};
 
 /// What the hold gives for a tenant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,15 +48,15 @@ static HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The tenants whose events the projector fails on.
 static FAILING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-fn run_in(current: Current, work: redhaven_tenant::Work) -> Reaching {
+fn run_in(current: Current, work: redhaven_tenant_contract::Work) -> Reaching {
     Box::pin(async move {
-        redhaven_tenant::enter(current, work).await;
-        Ok(redhaven_tenant::Reach::Yes)
+        redhaven_tenant_contract::enter(current, work).await;
+        Ok(redhaven_tenant_contract::Reach::Yes)
     })
 }
 
 fn hold() -> Reaching {
-    let Current::Tenant(id) = redhaven_tenant::current() else {
+    let Current::Tenant(id) = redhaven_tenant_contract::current() else {
         panic!("the seam calls the package's hold only in a tenant");
     };
     let tenant = id.to_string();
@@ -78,9 +78,9 @@ fn hold() -> Reaching {
             GIVES.lock().unwrap().push((tenant.clone(), then));
         }
         match gives {
-            Gives::Yes => Ok(redhaven_tenant::Reach::Yes),
-            Gives::Later => Ok(redhaven_tenant::Reach::Later),
-            Gives::Gone => Ok(redhaven_tenant::Reach::Gone),
+            Gives::Yes => Ok(redhaven_tenant_contract::Reach::Yes),
+            Gives::Later => Ok(redhaven_tenant_contract::Reach::Later),
+            Gives::Gone => Ok(redhaven_tenant_contract::Reach::Gone),
             Gives::Fails => Err("the package couldn't read the gate".into()),
             Gives::Serialization | Gives::SerializationOnce | Gives::SerializationThenGone => {
                 Err(conflict(None).await.into())
@@ -134,7 +134,7 @@ fn list(_: Option<Id>, _: u32) -> Listing {
     Box::pin(async { Ok(Vec::new()) })
 }
 
-redhaven_tenant::tenancy!(Tenancy::new("holds").visits(run_in, hold, connection, list));
+redhaven_tenant_contract::tenancy!(Tenancy::new("holds").visits(run_in, hold, connection, list));
 
 #[projector(name = "totals")]
 async fn totals(_: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
@@ -171,7 +171,7 @@ fn held(tenant: &str) -> usize {
 }
 
 async fn execute(id: &str, total: u64) -> laravel::Result<()> {
-    redhaven_tenant::enter(tenant(id), async {
+    redhaven_tenant_contract::enter(tenant(id), async {
         stream::<Order>("7")
             .execute(|order| order.place(total))
             .await
@@ -194,7 +194,7 @@ async fn in_tenant<T>(
     id: &str,
     work: impl Future<Output = laravel::Result<T>>,
 ) -> laravel::Result<T> {
-    redhaven_tenant::enter(tenant(id), work).await
+    redhaven_tenant_contract::enter(tenant(id), work).await
 }
 
 /// The rows of `tenant` in each table of Sourcery that a delete of the tenant deletes, by name.

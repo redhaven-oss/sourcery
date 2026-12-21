@@ -151,7 +151,7 @@ async fn append<A: Aggregate>(
             .execute(move |_| Ok::<_, OrderError>((1..=events).map(placed).collect()))
             .await
     };
-    Box::pin(redhaven_tenant::enter(scope(tenant), execute)).await?;
+    Box::pin(redhaven_tenant_contract::enter(scope(tenant), execute)).await?;
     Ok(())
 }
 

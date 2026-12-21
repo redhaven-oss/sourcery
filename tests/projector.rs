@@ -18,7 +18,7 @@ use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::testing::prelude::*;
 use redhaven_sourcery::__private::{Ended, LIMITS, Limits, Ran, Round};
 use redhaven_sourcery::{Aggregate, Error, Event, EventSet, Recorded, projector, stream};
-use redhaven_tenant::{Current, Id};
+use redhaven_tenant_contract::{Current, Id};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -314,7 +314,7 @@ async fn append<A: Aggregate<Event = OrderEvent>>(
     };
     let id = id.to_owned();
     let execute = async move { stream::<A>(id).execute(events).await };
-    Box::pin(redhaven_tenant::enter(scope(of), execute)).await?;
+    Box::pin(redhaven_tenant_contract::enter(scope(of), execute)).await?;
     Ok(())
 }
 
@@ -444,7 +444,8 @@ async fn each_event_reaches_its_projector_once_in_order_with_where_it_was_record
     deployed("projector_order", async || {
         append::<Order>("order", "1", 2, true).await?;
         let placed = |_: &Cart| Ok::<_, OrderError>(vec![CartPlaced { total: 1 }.into()]);
-        redhaven_tenant::enter(scope("order"), stream::<Cart>("9").execute(placed)).await?;
+        redhaven_tenant_contract::enter(scope("order"), stream::<Cart>("9").execute(placed))
+            .await?;
         append::<Order>("order", "2", 1, false).await?;
         append::<Order>("order_2", "1", 1, false).await?;
         drain("order").await?;
@@ -1775,7 +1776,7 @@ async fn a_run_works_for_the_tenant_of_its_scope_and_for_no_tenant_outside_one()
         drain("beta").await?;
         drain("").await?;
 
-        let in_beta = redhaven_tenant::enter(
+        let in_beta = redhaven_tenant_contract::enter(
             Current::Tenant(Id::from("beta")),
             redhaven_sourcery::__private::run("sales", LIMITS),
         )

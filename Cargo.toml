@@ -54,11 +54,12 @@ exclude = [
 
 [dependencies]
 laravel-rust = { version = "0.4", default-features = false, features = ["database"] }
-# Each `#[projector]` of the program, collected at link time, as `redhaven-tenant` collects tables.
+# Each `#[projector]` of the program, collected at link time, as `redhaven-tenant-contract` collects
+# tables.
 inventory = "0.3"
 redhaven-sourcery-macros = { version = "0.1.0", path = "crates/macros" }
 # Which tenant the running work is for, from the application's tenancy package, if it has one.
-redhaven-tenant = "1.1"
+redhaven-tenant-contract = "1"
 serde = "1"
 # The payload of an event: the JSON that `EventSet` writes and reads.
 serde_json = "1"

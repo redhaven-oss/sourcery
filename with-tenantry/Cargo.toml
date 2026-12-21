@@ -20,7 +20,7 @@ laravel-rust = { version = "0.4", default-features = false, features = [
     "database-sqlite",
 ] }
 redhaven-sourcery = { path = ".." }
-redhaven-tenantry = { git = "https://github.com/redhaven-oss/tenantry", rev = "fe01f55eaaaded7efe7985909d31a9cf8aece90b" }
+redhaven-tenantry = "0.13.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "sync"] }

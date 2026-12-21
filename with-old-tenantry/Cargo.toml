@@ -1,7 +1,7 @@
 # The tests of Sourcery with Tenantry 0.12.0, from crates.io, which says nothing through
-# `redhaven-tenant`. They need a package of their own, outside the workspace, with its own lock
-# file: one lock file holds one 0.12 of `redhaven-tenantry`, and the workspace's `with-tenantry`
-# needs 0.12.1 or later. `scripts/check` and CI run them. Never published.
+# `redhaven-tenant-contract`. They need a package of their own, outside the workspace, with its own
+# lock file: one lock file holds one 0.12 of `redhaven-tenantry`, and the workspace's
+# `with-tenantry` needs 0.12.1 or later. `scripts/check` and CI run them. Never published.
 [package]
 name = "redhaven-sourcery-with-old-tenantry"
 version = "0.1.0"
@@ -20,7 +20,7 @@ laravel-rust = { version = "0.4", default-features = false, features = [
     "database-sqlite",
 ] }
 redhaven-sourcery = { path = ".." }
-redhaven-tenant = "1.1"
+redhaven-tenant-contract = "1"
 redhaven-tenantry = "=0.12.0"
 serde = { version = "1", features = ["derive"] }
 

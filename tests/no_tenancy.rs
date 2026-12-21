@@ -10,7 +10,7 @@ use common::*;
 use laravel::db;
 use laravel::testing::prelude::*;
 use redhaven_sourcery::stream;
-use redhaven_tenant::{Current, Id};
+use redhaven_tenant_contract::{Current, Id};
 
 fn tenant(id: &str) -> Current {
     Current::Tenant(Id::from(id))
@@ -18,7 +18,7 @@ fn tenant(id: &str) -> Current {
 
 #[test]
 fn the_program_has_no_tenancy_package_and_still_names_each_table_of_sourcery() {
-    assert!(redhaven_tenant::tenancy().is_none());
+    assert!(redhaven_tenant_contract::tenancy().is_none());
     assert_eq!(tenant_tables(), each_table_with_its_tenant());
 }
 
@@ -36,7 +36,7 @@ async fn in_each_scope<A: Places>() -> laravel::Result<Vec<A>> {
             stream::<A>("7").execute(placed::<A>(total)).await?;
             stream::<A>("7").state().await
         };
-        states.push(redhaven_tenant::enter(scope, work).await?);
+        states.push(redhaven_tenant_contract::enter(scope, work).await?);
     }
     Ok(states)
 }
@@ -94,7 +94,7 @@ async fn without_a_tenancy_package_a_tenant_s_id_still_has_1_to_63_characters()
 
     for (id, length) in [(String::new(), 0), ("a".repeat(64), 64)] {
         let work = async { stream::<Order>("7").execute(|order| order.place(1)).await };
-        let error = redhaven_tenant::enter(tenant(&id), work)
+        let error = redhaven_tenant_contract::enter(tenant(&id), work)
             .await
             .expect_err("the ID is invalid");
         assert!(
@@ -207,8 +207,8 @@ async fn the_cost_of_a_state_an_execute_and_the_tenant_alone() -> laravel::Resul
     let decisions = 10_000_000;
     let started = Instant::now();
     for _ in 0..decisions {
-        black_box(redhaven_tenant::current());
-        black_box(redhaven_tenant::tenancy());
+        black_box(redhaven_tenant_contract::current());
+        black_box(redhaven_tenant_contract::tenancy());
     }
     let tenant = started.elapsed() / decisions;
 

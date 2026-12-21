@@ -385,10 +385,13 @@ async fn a_visit_runs_the_step_then_each_projector_in_the_order_of_their_names()
     let app = deployment.configure().create();
     deployment
         .run(app.clone(), async || {
-            redhaven_tenant::enter(redhaven_tenant::Current::Tenant("visit".into()), async {
-                stream::<Order>("7").execute(|order| order.place(1)).await?;
-                stream::<Order>("7").execute(Order::ship).await
-            })
+            redhaven_tenant_contract::enter(
+                redhaven_tenant_contract::Current::Tenant("visit".into()),
+                async {
+                    stream::<Order>("7").execute(|order| order.place(1)).await?;
+                    stream::<Order>("7").execute(Order::ship).await
+                },
+            )
             .await?;
             take(&app).await;
             slot(&app, 0).await;
@@ -425,10 +428,10 @@ async fn each_visit_runs_in_a_new_context_of_the_application() {
     let app = deployment.configure().create();
     deployment
         .run(app.clone(), async || {
-            let tenant = redhaven_tenant::Current::Tenant("context".into());
+            let tenant = redhaven_tenant_contract::Current::Tenant("context".into());
             take(&app).await;
             for total in [1, 2] {
-                redhaven_tenant::enter(tenant.clone(), async {
+                redhaven_tenant_contract::enter(tenant.clone(), async {
                     stream::<Order>(total)
                         .execute(|order| order.place(total))
                         .await
@@ -460,8 +463,8 @@ async fn no_part_starts_after_the_visit_spent_its_2_seconds_and_the_rest_wants_a
     deployment
         .run(app.clone(), async || {
             *SLOW.lock().unwrap() = Duration::from_millis(700);
-            let tenant = redhaven_tenant::Current::Tenant("budget".into());
-            redhaven_tenant::enter(tenant, async {
+            let tenant = redhaven_tenant_contract::Current::Tenant("budget".into());
+            redhaven_tenant_contract::enter(tenant, async {
                 for id in ["1", "2", "3"] {
                     stream::<Order>(id).execute(|order| order.place(1)).await?;
                 }
@@ -540,9 +543,10 @@ async fn a_crash_between_the_claim_and_the_finish_visits_the_tenant_again() {
     let app = deployment.configure().create();
     deployment
         .run(app.clone(), async || {
-            redhaven_tenant::enter(redhaven_tenant::Current::Tenant("crash".into()), async {
-                stream::<Order>("7").execute(|order| order.place(1)).await
-            })
+            redhaven_tenant_contract::enter(
+                redhaven_tenant_contract::Current::Tenant("crash".into()),
+                async { stream::<Order>("7").execute(|order| order.place(1)).await },
+            )
             .await?;
             let Claimed::Visit { .. } = claim(read_signals("crash").await?).await? else {
                 panic!("the claim of one signal visits");
@@ -631,9 +635,10 @@ async fn a_visit_that_fails_outside_the_projectors_counts_and_waits_longer() {
     let app = deployment.configure().create();
     deployment
         .run(app.clone(), async || {
-            redhaven_tenant::enter(redhaven_tenant::Current::Tenant("failure".into()), async {
-                stream::<Order>("7").execute(|order| order.place(1)).await
-            })
+            redhaven_tenant_contract::enter(
+                redhaven_tenant_contract::Current::Tenant("failure".into()),
+                async { stream::<Order>("7").execute(|order| order.place(1)).await },
+            )
             .await?;
             db::table("sourcery_signals")
                 .update(values! { attempts: 4_i32 })
@@ -672,9 +677,10 @@ async fn the_poller_projects_an_append_with_no_call_of_the_test() {
     deployment
         .run(app.clone(), async || {
             let served = laravel::task::spawn(app.clone().serve("127.0.0.1:0"));
-            redhaven_tenant::enter(redhaven_tenant::Current::Tenant("served".into()), async {
-                stream::<Order>("7").execute(|order| order.place(1)).await
-            })
+            redhaven_tenant_contract::enter(
+                redhaven_tenant_contract::Current::Tenant("served".into()),
+                async { stream::<Order>("7").execute(|order| order.place(1)).await },
+            )
             .await?;
             let started = Instant::now();
             while ran_for("served").len() < 3 {
@@ -725,9 +731,10 @@ async fn a_signal_that_waits_is_not_due_until_its_time_and_one_past_5_minutes_is
     deployment
         .run(app.clone(), async || {
             for tenant in ["waits", "clamped"] {
-                redhaven_tenant::enter(redhaven_tenant::Current::Tenant(tenant.into()), async {
-                    stream::<Order>("7").execute(|order| order.place(1)).await
-                })
+                redhaven_tenant_contract::enter(
+                    redhaven_tenant_contract::Current::Tenant(tenant.into()),
+                    async { stream::<Order>("7").execute(|order| order.place(1)).await },
+                )
                 .await?;
             }
             let now = clock().await?;
@@ -769,9 +776,10 @@ async fn sourcery_work_takes_a_free_lease_at_once_visits_and_leaves_the_release_
                 !standby.holds(),
                 "a queue worker waits 3 seconds for a free lease"
             );
-            redhaven_tenant::enter(redhaven_tenant::Current::Tenant("work".into()), async {
-                stream::<Order>("7").execute(|order| order.place(1)).await
-            })
+            redhaven_tenant_contract::enter(
+                redhaven_tenant_contract::Current::Tenant("work".into()),
+                async { stream::<Order>("7").execute(|order| order.place(1)).await },
+            )
             .await?;
 
             let work = poller(&app).await;
@@ -809,7 +817,7 @@ async fn sourcery_work_takes_a_free_lease_at_once_visits_and_leaves_the_release_
 #[laravel::test(app = common::create)]
 async fn project_projects_in_the_test_s_transaction_and_rolls_back_with_it() -> laravel::Result<()>
 {
-    redhaven_tenant::enter(scope("project"), async {
+    redhaven_tenant_contract::enter(scope("project"), async {
         stream::<Order>("7").execute(|order| order.place(1)).await?;
         stream::<Order>("7").execute(Order::ship).await?;
         projected().await
@@ -911,9 +919,10 @@ async fn on_mysql_and_mariadb_a_round_on_a_session_whose_lock_wait_changed_fails
                 return Ok(());
             }
             let append = async || {
-                redhaven_tenant::enter(redhaven_tenant::Current::Tenant("session".into()), async {
-                    stream::<Order>("7").execute(|order| order.place(1)).await
-                })
+                redhaven_tenant_contract::enter(
+                    redhaven_tenant_contract::Current::Tenant("session".into()),
+                    async { stream::<Order>("7").execute(|order| order.place(1)).await },
+                )
                 .await
             };
             append().await?;
@@ -994,9 +1003,10 @@ async fn an_append_checks_the_lease_and_a_beat_that_stood_still_60_seconds_repor
                 }
             });
             let start = Instant::now();
-            redhaven_tenant::enter(redhaven_tenant::Current::Tenant("watch".into()), async {
-                stream::<Order>("7").execute(|order| order.place(1)).await
-            })
+            redhaven_tenant_contract::enter(
+                redhaven_tenant_contract::Current::Tenant("watch".into()),
+                async { stream::<Order>("7").execute(|order| order.place(1)).await },
+            )
             .await?;
             while reads.load(Ordering::Relaxed) == 0 {
                 assert!(
@@ -1005,9 +1015,10 @@ async fn an_append_checks_the_lease_and_a_beat_that_stood_still_60_seconds_repor
                 );
                 laravel::task::sleep(Duration::from_millis(10)).await;
             }
-            redhaven_tenant::enter(redhaven_tenant::Current::Tenant("watch".into()), async {
-                stream::<Order>("7").execute(Order::ship).await
-            })
+            redhaven_tenant_contract::enter(
+                redhaven_tenant_contract::Current::Tenant("watch".into()),
+                async { stream::<Order>("7").execute(Order::ship).await },
+            )
             .await?;
             laravel::task::sleep(Duration::from_millis(200)).await;
             assert_eq!(
@@ -1091,7 +1102,7 @@ async fn sourcery_restart_clears_a_stop_in_its_tenant_and_signals_the_tenant() {
     deployment
         .run(app.clone(), async || {
             for tenant in ["restart", ""] {
-                redhaven_tenant::enter(scope(tenant), async {
+                redhaven_tenant_contract::enter(scope(tenant), async {
                     stream::<Order>("7").execute(|order| order.place(1)).await
                 })
                 .await?;
@@ -1144,11 +1155,11 @@ async fn sourcery_restart_clears_a_stop_in_its_tenant_and_signals_the_tenant() {
 }
 
 /// The scope of `tenant`: the tenant, or central for `""`.
-fn scope(tenant: &str) -> redhaven_tenant::Current {
+fn scope(tenant: &str) -> redhaven_tenant_contract::Current {
     if tenant.is_empty() {
-        redhaven_tenant::Current::Central
+        redhaven_tenant_contract::Current::Central
     } else {
-        redhaven_tenant::Current::Tenant(tenant.into())
+        redhaven_tenant_contract::Current::Tenant(tenant.into())
     }
 }
 
@@ -1278,7 +1289,7 @@ async fn a_slot_visits_one_tenant_at_a_time_on_its_own_thread_and_connection() {
     deployment
         .run(app.clone(), async || {
             for tenant in ["slot_a", "slot_b", "slot_c"] {
-                redhaven_tenant::enter(scope(tenant), async {
+                redhaven_tenant_contract::enter(scope(tenant), async {
                     stream::<Order>("7").execute(|order| order.place(1)).await
                 })
                 .await?;
@@ -1347,7 +1358,7 @@ async fn a_slot_with_nothing_due_waits_a_second_for_a_signal_and_visits_it() {
                 async move { app.tick("sourcery:slot:0").await }
             });
             laravel::task::sleep(Duration::from_millis(300)).await;
-            redhaven_tenant::enter(scope("waited"), async {
+            redhaven_tenant_contract::enter(scope("waited"), async {
                 stream::<Order>("7").execute(|order| order.place(1)).await
             })
             .await?;
@@ -1368,7 +1379,7 @@ async fn a_claim_that_fails_returns_the_database_s_error_and_claims_nothing() {
     let app = deployment.configure().create();
     deployment
         .run(app.clone(), async || {
-            redhaven_tenant::enter(scope("claim_error"), async {
+            redhaven_tenant_contract::enter(scope("claim_error"), async {
                 stream::<Order>("7").execute(|order| order.place(1)).await
             })
             .await?;
@@ -1411,7 +1422,7 @@ async fn a_poll_skips_the_signals_of_a_tenant_in_flight_so_a_page_of_them_blocks
             if driver() == Driver::Sqlite {
                 return Ok(());
             }
-            redhaven_tenant::enter(scope("in_flight"), async {
+            redhaven_tenant_contract::enter(scope("in_flight"), async {
                 stream::<Order>("7").execute(|order| order.place(1)).await
             })
             .await?;
@@ -1450,7 +1461,7 @@ async fn a_poll_skips_the_signals_of_a_tenant_in_flight_so_a_page_of_them_blocks
 
 /// Runs `testing::project` for `tenant`.
 async fn project_of(tenant: &str) -> laravel::Result<()> {
-    redhaven_tenant::enter(scope(tenant), projected()).await
+    redhaven_tenant_contract::enter(scope(tenant), projected()).await
 }
 
 /// `testing::project`, which a test expects to end within 10 seconds: a run that never reaches
@@ -1471,7 +1482,7 @@ async fn project_runs_a_busy_round_again_3_times_and_then_names_the_part_that_st
     deployment
         .run(app.clone(), async || {
             let append = async |total| {
-                redhaven_tenant::enter(scope("project_busy"), async {
+                redhaven_tenant_contract::enter(scope("project_busy"), async {
                     stream::<Order>("7")
                         .execute(|order| order.place(total))
                         .await
@@ -1533,7 +1544,7 @@ async fn project_of_a_stopped_projector_returns_its_own_stop() {
     deployment
         .run(app.clone(), async || {
             for tenant in ["a_other", "stopped_one"] {
-                redhaven_tenant::enter(scope(tenant), async {
+                redhaven_tenant_contract::enter(scope(tenant), async {
                     stream::<Order>("7").execute(|order| order.place(1)).await
                 })
                 .await?;
@@ -1604,7 +1615,7 @@ async fn a_handler_that_fails_on_another_connection_counts_and_the_visit_runs_th
     let app = with_a_connection_down(&deployment);
     deployment
         .run(app.clone(), async || {
-            redhaven_tenant::enter(scope("elsewhere"), async {
+            redhaven_tenant_contract::enter(scope("elsewhere"), async {
                 stream::<Order>("7").execute(|order| order.place(1)).await
             })
             .await?;
@@ -1653,7 +1664,7 @@ async fn a_round_that_sat_10_seconds_counts_on_its_checkpoint_and_the_tenant_is_
             if driver() == Driver::Sqlite {
                 return Ok(());
             }
-            redhaven_tenant::enter(scope("idle"), async {
+            redhaven_tenant_contract::enter(scope("idle"), async {
                 stream::<Order>("7").execute(|order| order.place(1)).await
             })
             .await?;

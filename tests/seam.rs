@@ -1,4 +1,4 @@
-//! Visits through the seam of `redhaven-tenant` 1.1, with a tenancy package of the test's own.
+//! Visits through the seam of `redhaven-tenant-contract`, with a tenancy package of the test's own.
 //! The package runs the work of each tenant in its scope, except that the tenant `later` is held
 //! by other work, the tenant `gone` isn't there, and the tenant `own` has a database of its own.
 
@@ -12,7 +12,7 @@ use laravel::db::{self, col, values};
 use laravel::foundation::Application;
 use redhaven_sourcery::__private::Poller;
 use redhaven_sourcery::{Error, stream};
-use redhaven_tenant::{Current, Id, Listing, Reach, Reaching, Tenancy, Work};
+use redhaven_tenant_contract::{Current, Id, Listing, Reach, Reaching, Tenancy, Work};
 
 fn run(current: Current, work: Work) -> Reaching {
     let tenant = match &current {
@@ -24,7 +24,7 @@ fn run(current: Current, work: Work) -> Reaching {
             "later" => Ok(Reach::Later),
             "gone" => Ok(Reach::Gone),
             _ => {
-                redhaven_tenant::enter(current, work).await;
+                redhaven_tenant_contract::enter(current, work).await;
                 Ok(Reach::Yes)
             }
         }
@@ -36,7 +36,7 @@ fn hold() -> Reaching {
 }
 
 fn connection() -> Option<String> {
-    match redhaven_tenant::current() {
+    match redhaven_tenant_contract::current() {
         Current::Tenant(id) if id.to_string() == "own" => Some("own_database".to_owned()),
         _ => None,
     }
@@ -46,7 +46,7 @@ fn list(_: Option<Id>, _: u32) -> Listing {
     Box::pin(async { Ok(Vec::new()) })
 }
 
-redhaven_tenant::tenancy!(Tenancy::new("fake").visits(run, hold, connection, list));
+redhaven_tenant_contract::tenancy!(Tenancy::new("fake").visits(run, hold, connection, list));
 
 fn tenant(id: &str) -> Current {
     Current::Tenant(Id::from(id))
@@ -86,7 +86,7 @@ async fn a_visit_runs_in_the_tenant_through_the_tenancy_package() {
     let app = deployment.configure().create();
     deployment
         .run(app.clone(), async || {
-            redhaven_tenant::enter(tenant("here"), async {
+            redhaven_tenant_contract::enter(tenant("here"), async {
                 stream::<Order>("7").execute(|order| order.place(1)).await
             })
             .await?;
@@ -144,13 +144,14 @@ async fn a_tenant_with_a_database_of_its_own_is_refused_in_every_scope() {
     let app = deployment.configure().create();
     deployment
         .run(app.clone(), async || {
-            let executed = redhaven_tenant::enter(tenant("own"), async {
+            let executed = redhaven_tenant_contract::enter(tenant("own"), async {
                 stream::<Order>("7").execute(|order| order.place(1)).await
             })
             .await;
-            let state =
-                redhaven_tenant::enter(tenant("own"), async { stream::<Order>("7").state().await })
-                    .await;
+            let state = redhaven_tenant_contract::enter(tenant("own"), async {
+                stream::<Order>("7").state().await
+            })
+            .await;
             for error in [executed.unwrap_err(), state.err().unwrap()] {
                 assert!(
                     matches!(

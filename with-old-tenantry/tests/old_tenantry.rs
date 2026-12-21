@@ -1,6 +1,6 @@
 //! An application with Tenantry 0.12.0, from crates.io. That Tenantry says nothing through
-//! `redhaven-tenant`, so Sourcery sees no tenancy package. Its provider sets the config section
-//! `redhaven_tenantry::Tenancy`, and Sourcery tells it by that.
+//! `redhaven-tenant-contract`, so Sourcery sees no tenancy package. Its provider sets the config
+//! section `redhaven_tenantry::Tenancy`, and Sourcery tells it by that.
 
 use std::sync::{Arc, Mutex};
 
@@ -115,7 +115,7 @@ fn tenant(id: &str) -> TenantId {
 
 #[test]
 fn the_program_has_no_tenancy_package_that_sourcery_reads() {
-    assert!(redhaven_tenant::tenancy().is_none());
+    assert!(redhaven_tenant_contract::tenancy().is_none());
 }
 
 #[laravel::test(app = with_the_provider)]

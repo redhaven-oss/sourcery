@@ -162,13 +162,13 @@
 //!   of the tenant, that insert waits for the delete to end. At REPEATABLE READ, it waits during
 //!   the delete of a tenant beside it too.
 //! - Each transaction of Sourcery that writes a tenant's rows ends with the tenancy package's
-//!   hold, through `redhaven-tenant`. It commits only when the hold gives `Yes`. During the delete
-//!   or the create of the tenant, the hold gives `Later`, and once the tenant is gone, `Gone`. Then
-//!   the transaction rolls back, and the call returns [`Error::TenantUnreachable`]. So the delete
-//!   removes each row that such a transaction committed, and none commits after. A hold that fails
-//!   with a serialization failure or MariaDB's error 1020 gives no answer: Sourcery runs its own
-//!   transaction again, and inside a transaction of the caller, the call returns the database's
-//!   own error.
+//!   hold, through `redhaven-tenant-contract`. It commits only when the hold gives `Yes`. During
+//!   the delete or the create of the tenant, the hold gives `Later`, and once the tenant is gone,
+//!   `Gone`. Then the transaction rolls back, and the call returns [`Error::TenantUnreachable`]. So
+//!   the delete removes each row that such a transaction committed, and none commits after. A hold
+//!   that fails with a serialization failure or MariaDB's error 1020 gives no answer: Sourcery runs
+//!   its own transaction again, and inside a transaction of the caller, the call returns the
+//!   database's own error.
 //!
 //! # Projectors
 //!
@@ -366,11 +366,11 @@
 //! # Tenants
 //!
 //! A tenancy package runs each piece of work in a tenant, or in central, which is work for the
-//! platform and for no tenant. It says so through the crate `redhaven-tenant`, which Sourcery
-//! reads. Sourcery needs Tenantry 0.13 or later. Tenantry 0.12.1 can't let Sourcery's poller run
-//! work in its tenants: an application with it fails to boot with [`Error::NoVisits`], before any
-//! SQL. A Tenantry before 0.12.1 says nothing through `redhaven-tenant`. Adding a
-//! crate doesn't update the lock file, so an application that already has Tenantry can keep an
+//! platform and for no tenant. It says so through the crate `redhaven-tenant-contract`, which
+//! Sourcery reads. Sourcery needs Tenantry 0.13 or later. Tenantry 0.12.1 can't let Sourcery's
+//! poller run work in its tenants: an application with it fails to boot with [`Error::NoVisits`],
+//! before any SQL. A Tenantry before 0.12.1 says nothing through `redhaven-tenant-contract`. Adding
+//! a crate doesn't update the lock file, so an application that already has Tenantry can keep an
 //! earlier one when it adds Sourcery. The provider of an earlier Tenantry sets a section of the
 //! application's config, and Sourcery finds the section. Then each [`state`](Stream::state), each
 //! [`execute`](Stream::execute), each run of a projector, its restart and its start over, and each
@@ -394,8 +394,8 @@
 //!   `laravel::task::spawn` starts there, and so does a queued job on a worker. Spawn the task with
 //!   the tenancy package, as with `redhaven_tenantry::spawn`. Give the job its tenant, as with
 //!   Tenantry's `in_tenant`.
-//! - A scope that a later 1.x of `redhaven-tenant` adds is [`Error::UnknownScope`], with a tenancy
-//!   package or without one.
+//! - A scope that a later 1.x of `redhaven-tenant-contract` adds is [`Error::UnknownScope`], with a
+//!   tenancy package or without one.
 //! - A tenant's ID has 1 to 63 characters. Any other ID is [`Error::InvalidTenant`].
 //!
 //! The column `tenant_id` holds the tenant's ID, and is empty for a stream of no tenant. Each read
