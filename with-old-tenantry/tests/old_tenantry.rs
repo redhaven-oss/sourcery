@@ -51,12 +51,25 @@ fn place(total: u64) -> impl Fn(&Order) -> laravel::Result<Vec<OrderEvent>> {
     move |_| Ok(vec![OrderPlaced { total }.into()])
 }
 
+/// Waits, on MariaDB, until the test before has ended its claim of the test database, as
+/// `AFTER_THE_LAST_CLAIM` of Sourcery's own tests does, in `tests/common/mod.rs`: a claim that
+/// meets the transaction of the test before fails with error 1020, and the application doesn't
+/// boot.
+const AFTER_THE_LAST_CLAIM: &str = "BEGIN NOT ATOMIC \
+    DECLARE CONTINUE HANDLER FOR 1146 BEGIN END; \
+    SELECT COUNT(*) INTO @claims FROM refreshed_database LOCK IN SHARE MODE; \
+    END";
+
 /// An application with one database, which has Sourcery's table. `SOURCERY_TEST_DATABASE` holds
 /// the URL of a PostgreSQL, MySQL, or MariaDB database. Without it, the connection gets a new,
 /// empty SQLite database in memory.
 fn configure() -> ApplicationBuilder {
     let database = if let Ok(url) = std::env::var("SOURCERY_TEST_DATABASE") {
-        ConnectionConfig::new(url)
+        if url.starts_with("mariadb:") {
+            ConnectionConfig::new(url).initialize(AFTER_THE_LAST_CLAIM)
+        } else {
+            ConnectionConfig::new(url)
+        }
     } else {
         let mut memory = ConnectionConfig::new("sqlite::memory:");
         memory.max_connections = 1;

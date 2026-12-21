@@ -232,6 +232,30 @@ pub async fn signalled<T: std::fmt::Debug>(signal: &Notify, task: &mut tokio::ta
     }
 }
 
+/// Waits until the server has ended each transaction that holds the head or a checkpoint of
+/// `tenant`. The framework closes a connection without a rollback after an error that ends its
+/// transaction, and the server ends the transaction of a killed connection on its own time. Either
+/// transaction keeps its locks until the server has ended it: the server rolls back a real 1020
+/// itself, but not the `SIGNAL` of a fake one, and not a transaction whose connection the test
+/// killed.
+pub async fn settled(tenant: &str) -> laravel::Result<()> {
+    if driver() == Driver::Sqlite {
+        return Ok(());
+    }
+    db::transaction(async |_| {
+        for table in ["sourcery_heads", "sourcery_checkpoints"] {
+            db::table(table)
+                .select(["tenant_id"])
+                .filter(db::col("tenant_id").eq(tenant))
+                .lock_for_update()
+                .get::<(String,)>()
+                .await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// The ID of the connection of the current transaction, as the server's lock tables name it.
 pub async fn connection_id() -> laravel::Result<i64> {
     let sql = match driver() {
