@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::deployment::{
-    Deployment, connection_id, driver, lock_waits, signalled, snapshot_isolation, tables_locked_by,
-    together,
+    Deployment, connection_id, driver, lock_waits, settled, signalled, snapshot_isolation,
+    tables_locked_by, together,
 };
 use common::scoped::{position, restart, round, run, start_over};
 use common::{Order, OrderError, OrderEvent, OrderPlaced, OrderShipped, server_error, sourcery};
@@ -1043,6 +1043,7 @@ async fn a_handler_that_kills_its_own_connection_returns_the_error_and_counts_no
 
         let error = run("killed", "killed", LIMITS).await.unwrap_err();
         assert!(error.downcast_ref::<DatabaseError>().is_some(), "{error}");
+        settled("killed").await?;
         assert_eq!(checkpoint_of("killed", "killed").await?, Checkpoint::at(0));
         assert_eq!(run("killed", "killed", LIMITS).await?, ran(3, Ended::Done));
         assert_eq!(positions("killed", "killed").await?, from_1(3));

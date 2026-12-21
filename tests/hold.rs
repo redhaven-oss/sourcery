@@ -7,7 +7,7 @@ mod common;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use common::deployment::{Deployment, driver};
+use common::deployment::{Deployment, driver, settled};
 use common::{Order, OrderEvent, sourcery};
 use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::foundation::Application;
@@ -454,28 +454,6 @@ async fn a_joined_append_whose_hold_meets_40001_or_1020_returns_the_server_s_err
             Ok(())
         })
         .await;
-}
-
-/// Waits until the server has ended each transaction that holds the head or a checkpoint of
-/// `tenant`. After an error that ends the transaction, the framework sends no rollback and closes
-/// the connection. The server rolls back a real 1020 itself, but not the `SIGNAL` of `conflict`:
-/// so that transaction keeps its locks until the server sees the connection close.
-async fn settled(tenant: &str) -> laravel::Result<()> {
-    if driver() == Driver::Sqlite {
-        return Ok(());
-    }
-    db::transaction(async |_| {
-        for table in ["sourcery_heads", "sourcery_checkpoints"] {
-            db::table(table)
-                .select(["tenant_id"])
-                .filter(col("tenant_id").eq(tenant))
-                .lock_for_update()
-                .get::<(String,)>()
-                .await?;
-        }
-        Ok(())
-    })
-    .await
 }
 
 #[laravel::test]
