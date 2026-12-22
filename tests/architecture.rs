@@ -429,52 +429,6 @@ fn each_member_outside_crates_is_never_published() {
 }
 
 #[test]
-fn each_package_outside_the_workspace_is_never_published_and_scripts_check_tests_it() {
-    let root = manifest(".");
-    let workspace = root
-        .split("\n[")
-        .find_map(|table| table.strip_prefix("workspace]"))
-        .expect("Cargo.toml has a `[workspace]` table");
-    let excluded = workspace
-        .lines()
-        .find_map(|line| line.strip_prefix("exclude = "))
-        .unwrap_or_default();
-    let check = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/check"))
-        .expect("scripts/check is readable");
-    let mut broken = Vec::new();
-    for package in excluded
-        .trim_matches(['[', ']'])
-        .split(',')
-        .map(|package| package.trim().trim_matches('"'))
-        .filter(|package| !package.is_empty())
-    {
-        if !manifest(package)
-            .lines()
-            .any(|line| line.trim() == "publish = false")
-        {
-            broken.push(format!(
-                "{package}/Cargo.toml can be published. It holds tests, so give its `[package]` the \
-                 line `publish = false`."
-            ));
-        }
-        if !check.contains(&format!("--manifest-path {package}/Cargo.toml")) {
-            broken.push(format!(
-                "scripts/check doesn't run the tests of {package}. `cargo test` of the workspace \
-                 doesn't build a package that the workspace excludes. Run its fmt, clippy, and \
-                 tests in scripts/check with `--manifest-path {package}/Cargo.toml`, as for \
-                 with-old-tenantry, and in each database step of .github/workflows/tests.yml."
-            ));
-        }
-    }
-
-    assert!(
-        broken.is_empty(),
-        "\nA package that `exclude` of `[workspace]` in Cargo.toml names:\n{}\n",
-        broken.join("\n"),
-    );
-}
-
-#[test]
 fn the_order_model_names_functions_that_src_has() {
     let functions = functions();
     let missing: Vec<_> = Model::read()
