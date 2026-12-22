@@ -6,8 +6,8 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::Order;
 use common::deployment::Deployment;
+use common::{Order, slot};
 use laravel::db::{self, col, values};
 use laravel::foundation::Application;
 use redhaven_sourcery::__private::Poller;
@@ -69,7 +69,7 @@ async fn visit(app: &Application) {
         .lease_at(Instant::now(), Duration::ZERO)
         .await
         .unwrap();
-    app.tick("sourcery:slot:0").await.unwrap();
+    slot(app, 0).await;
 }
 
 async fn positions(id: &str) -> laravel::Result<i64> {
