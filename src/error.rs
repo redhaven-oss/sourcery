@@ -157,7 +157,7 @@ pub enum Error {
     #[error(
         "the application has the Tenantry of `{tenantry}`, older than 0.12.1, which doesn't say \
          which tenant {work} is for, so the tenants would share \
-         each stream; move to `redhaven-tenantry` 0.14 or later"
+         each stream; move to `redhaven-tenantry` 0.15 or later"
     )]
     OldTenantry {
         /// The work.
@@ -439,7 +439,7 @@ pub enum Error {
     /// boots, before any SQL, and the application doesn't start. Tenantry 0.12 is such a package.
     #[error(
         "the tenancy package `{package}` can't run background work in its tenants; Sourcery's \
-         poller needs a release with `Tenancy::visits` (redhaven-tenantry 0.14 or later)"
+         poller needs a release with `Tenancy::visits` (redhaven-tenantry 0.15 or later)"
     )]
     NoVisits {
         /// The name of the tenancy package.

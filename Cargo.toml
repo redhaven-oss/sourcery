@@ -49,7 +49,7 @@ exclude = [
 ]
 
 [dependencies]
-laravel-rust = { version = "0.4", default-features = false, features = ["database"] }
+laravel-rust = { version = "0.5", default-features = false, features = ["database"] }
 # Each `#[projector]` of the program, collected at link time, as `redhaven-tenant-contract` collects
 # tables.
 inventory = "0.3"
@@ -75,7 +75,7 @@ database-sqlite = ["laravel-rust/database-sqlite"]
 features = ["database-sqlite"]
 
 [dev-dependencies]
-laravel-rust = { version = "0.4", default-features = false, features = [
+laravel-rust = { version = "0.5", default-features = false, features = [
     "database-mysql",
     "database-postgres",
     "database-sqlite",
