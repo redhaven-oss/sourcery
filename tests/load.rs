@@ -293,15 +293,23 @@ async fn step_to_the_end(tenant: &str) -> laravel::Result<()> {
     }
 }
 
-/// Runs the projector to the end of the order of `tenant`, without failures, within 15 seconds:
-/// a run that never reaches an end fails the test instead of hanging it.
+/// Runs the projector to the end of the order of `tenant`, without failures, within a limit:
+/// a run that never reaches an end fails the test instead of hanging it. The limit is 15 seconds,
+/// and 10 ms for each event of `tenant`. It grows with the events because a long load leaves a
+/// long backlog. Each event of the backlog takes a few milliseconds.
 async fn drain(projector: &str, tenant: &str) -> laravel::Result<()> {
+    let events = db::table("sourcery_events")
+        .filter(col("tenant_id").eq(tenant))
+        .count()
+        .await?;
+    let limit = Duration::from_secs(15) + Duration::from_millis(10 * events);
     let started = Instant::now();
     restart(projector, tenant).await?;
     loop {
         assert!(
-            started.elapsed() < Duration::from_secs(15),
-            "`{projector}` reached the end of the order of `{tenant}` within 15 seconds"
+            started.elapsed() < limit,
+            "`{projector}` reached the end of the order of `{tenant}`, of {events} events, within \
+             {limit:?}"
         );
         let ran = run(projector, tenant, LIMITS).await?;
         match ran.end {
