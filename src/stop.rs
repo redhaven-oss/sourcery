@@ -421,6 +421,12 @@ mod tests {
         part
     }
 
+    async fn bounded<T>(run: impl Future<Output = T>) -> T {
+        laravel::task::timeout(S(10), run)
+            .await
+            .expect("a part that ended waits for its kill alone")
+    }
+
     #[test]
     fn production_cancels_at_20_s_kills_at_25_and_calls_a_part_hung_at_30() {
         assert_eq!((TIMES.cancel, TIMES.answer), (S(20), S(1)));
@@ -505,7 +511,7 @@ mod tests {
     #[laravel::test]
     async fn a_part_that_never_answers_its_cancel_is_dropped() {
         let slot = Slot::of(0);
-        let (done, part) = slot.run(short(), pending::<()>()).await;
+        let (done, part) = bounded(slot.run(short(), pending::<()>())).await;
         assert_eq!((done, part.verdict(false)), (None, Verdict::Counts));
         assert!(matches!(slot.act(part.started + S(60)), Act::Nothing));
     }
@@ -519,20 +525,19 @@ mod tests {
             };
             kill
         };
-        let (done, part) = slot.run(short(), async { kill(&slot) }).await;
+        let (done, part) = bounded(slot.run(short(), async { kill(&slot) })).await;
         assert!(done.is_some());
         assert_eq!(part.verdict(false), Verdict::Outage, "no reply came");
 
         let killer = slot.clone();
-        let (_, part) = slot
-            .run(short(), async {
-                let kill = kill(&slot);
-                tokio::spawn(async move {
-                    laravel::task::sleep(Duration::from_millis(50)).await;
-                    killer.kill(kill).await;
-                });
-            })
-            .await;
+        let (_, part) = bounded(slot.run(short(), async {
+            let kill = kill(&slot);
+            tokio::spawn(async move {
+                laravel::task::sleep(Duration::from_millis(50)).await;
+                killer.kill(kill).await;
+            });
+        }))
+        .await;
         assert_eq!(part.verdict(false), Verdict::Counts);
     }
 
@@ -566,7 +571,7 @@ mod tests {
             assert!(takes_no_more_events());
             unless_stopped().map_err(|error| error.to_string())
         };
-        let (done, _) = slot.clone().scope(slot.run(part, work)).await;
+        let (done, _) = bounded(slot.clone().scope(slot.run(part, work))).await;
         assert_eq!(done, Some(Err(STOPPED.to_owned())));
     }
 
