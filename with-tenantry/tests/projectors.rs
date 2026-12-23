@@ -17,6 +17,11 @@ use tokio::sync::Notify;
 #[projector(name = "sales")]
 async fn sales(event: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
     let OrderEvent::Placed(placed) = event;
+    match recorded.tenant.as_str() {
+        "slow" => laravel::task::sleep(Duration::from_mins(1)).await,
+        "stuck" => std::thread::sleep(Duration::from_millis(1_500)),
+        _ => {}
+    }
     gate(&database().await?, &recorded.tenant, recorded.position).await;
     db::table("projected")
         .insert(values! {
@@ -567,4 +572,78 @@ async fn with_the_checkpoints_named_by_the_application_a_delete_during_a_round_l
             })
             .await;
     }
+}
+
+/// The attempts and the stop of the checkpoint of `tenant`.
+async fn checkpoint_of(tenant: &str) -> laravel::Result<(i32, bool)> {
+    let tenant = tenant.to_owned();
+    let row = central(async move || {
+        db::table("sourcery_checkpoints")
+            .select(["attempts", "stopped"])
+            .filter(col("tenant_id").eq(tenant.as_str()))
+            .first::<(i32, bool)>()
+            .await
+    })
+    .await?;
+    Ok(row.expect("the visit made the checkpoint"))
+}
+
+#[laravel::test]
+async fn the_hard_stop_of_a_visit_records_it_in_the_tenant() {
+    let deployment = Deployment::new("hard_stop", Mode::OneDatabase);
+    let app = deployment.app(|app| app);
+    let ticks = app.clone();
+    deployment
+        .run(app, async || {
+            central(create_projected).await?;
+            for tenant in ["slow", "stuck"] {
+                create(tenant, Mode::OneDatabase).await?;
+            }
+            let poller = redhaven_sourcery::__private::Poller::clone(
+                &*ticks
+                    .resolve::<redhaven_sourcery::__private::Poller>()
+                    .await,
+            );
+            let now = std::time::Instant::now;
+            poller.use_times(|times| {
+                times.cancel = Duration::from_millis(400);
+                times.answer = Duration::from_millis(200);
+            });
+            append("slow", "7", 1).await?;
+            poller.lease_at(now(), Duration::ZERO).await?;
+            ticks.tick("sourcery:slot:0").await?;
+            assert_eq!(checkpoint_of("slow").await?, (1, false));
+
+            central(async || db::table("sourcery_signals").delete().await).await?;
+            poller.use_times(|times| {
+                times.cancel = Duration::from_secs(20);
+                times.kill = Duration::from_millis(500);
+                times.hung = Duration::from_millis(300);
+            });
+            append("stuck", "7", 1).await?;
+            poller.lease_at(now(), Duration::ZERO).await?;
+            let watchdog = laravel::task::spawn({
+                let poller = poller.clone();
+                async move {
+                    loop {
+                        poller.watch_parts_at(now());
+                        laravel::task::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            });
+            ticks.tick("sourcery:slot:0").await?;
+            let stopped = async {
+                while !checkpoint_of("stuck").await?.1 {
+                    laravel::task::sleep(Duration::from_millis(20)).await;
+                }
+                Ok::<_, laravel::Error>(())
+            };
+            laravel::task::timeout(Duration::from_secs(15), stopped)
+                .await
+                .expect("the hung handler stops its projector")?;
+            watchdog.abort();
+            assert_eq!(rows().await?.0, [], "neither round committed");
+            Ok(())
+        })
+        .await;
 }
