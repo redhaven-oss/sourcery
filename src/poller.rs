@@ -303,13 +303,6 @@ struct Owed {
     tenant: String,
     position: i64,
     error: String,
-    at_work: bool,
-}
-
-impl Owed {
-    fn same(&self, other: &Self) -> bool {
-        (self.projector, &self.tenant) == (other.projector, &other.tenant)
-    }
 }
 
 #[derive(Debug, Default)]
@@ -410,7 +403,6 @@ impl Poller {
                             tenant: part.tenant,
                             position,
                             error,
-                            at_work: false,
                         });
                     }
                 }
@@ -420,12 +412,10 @@ impl Poller {
                 }
             }
         }
-        let mut owed = self.owed();
-        for stop in owed.iter_mut().filter(|stop| !stop.at_work) {
-            stop.at_work = true;
-            laravel::task::spawn(self.clone().stop_hung(stop.clone()));
+        let owed = std::mem::take(&mut *self.owed());
+        for stop in owed {
+            laravel::task::spawn(self.clone().stop_hung(stop));
         }
-        drop(owed);
         self.report_rounds(now, self.times().minute);
     }
 
@@ -446,13 +436,8 @@ impl Poller {
         } else {
             in_tenant(&tenant, record).await
         };
-        let mut owed = self.owed();
-        if recorded(&done) {
-            owed.retain(|other| !stop.same(other));
-        } else {
-            for other in owed.iter_mut().filter(|other| stop.same(other)) {
-                other.at_work = false;
-            }
+        if !recorded(&done) {
+            self.owed().push(stop);
         }
     }
 
@@ -1689,20 +1674,6 @@ mod tests {
         let hours = still_hung(Duration::from_secs(7_300));
         assert!(hours.starts_with("its thread still runs after 2 h; "));
         assert!(returned(MS(41_900)).starts_with("it returned after 41 s: it was slow, not stuck"));
-    }
-
-    #[test]
-    fn an_owed_stop_is_the_one_of_its_projector_and_its_tenant() {
-        let owed = |projector, tenant: &str| Owed {
-            projector,
-            tenant: tenant.to_owned(),
-            position: 0,
-            error: String::new(),
-            at_work: false,
-        };
-        assert!(owed("p", "acme").same(&owed("p", "acme")));
-        assert!(!owed("p", "acme").same(&owed("p", "beta")));
-        assert!(!owed("p", "acme").same(&owed("q", "acme")));
     }
 
     #[test]
