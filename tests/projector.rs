@@ -1777,16 +1777,17 @@ async fn a_run_works_for_the_tenant_of_its_scope_and_for_no_tenant_outside_one()
         drain("beta").await?;
         drain("").await?;
 
-        let in_beta = redhaven_tenant_contract::enter(
-            Current::Tenant(Id::from("beta")),
-            redhaven_sourcery::__private::run("sales", LIMITS),
-        )
-        .await?;
+        let in_beta = run("sales", "beta", LIMITS).await?;
         assert_eq!(in_beta, ran(1, Ended::Done));
         assert_eq!(checkpoint("alpha", "sales").await?, None);
         assert_eq!(positions("beta", "sales").await?, [1]);
 
-        let outside = redhaven_sourcery::__private::run("sales", LIMITS).await?;
+        let outside = common::bounded(
+            "the run of `sales` outside a tenant",
+            "a round of the projector loops",
+            redhaven_sourcery::__private::run("sales", LIMITS),
+        )
+        .await?;
         assert_eq!(outside, ran(1, Ended::Done));
         assert_eq!(positions("", "sales").await?, [1]);
         assert_eq!(checkpoint("alpha", "sales").await?, None);

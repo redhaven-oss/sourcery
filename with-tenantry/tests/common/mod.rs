@@ -267,15 +267,24 @@ impl Deployment {
         }
     }
 
-    /// Runs `test` in `app`, on new databases, after the application's migrations.
+    /// Runs `test` in `app`, on new databases, after the application's migrations. The databases
+    /// are migrated before `app` boots: Tenantry records its tenant tables at boot, and without
+    /// its table `tenant_tables` it tries again each second, during the test. So another
+    /// application migrates. It is in `testing`, where Tenantry records nothing.
     pub async fn run(&self, app: Application, test: impl AsyncFnOnce() -> laravel::Result<()>) {
-        app.clone()
+        let migrator = self.app(|app| app.with_env("APP_ENV", "testing"));
+        migrator
             .scope(async || {
                 self.reset().await.unwrap();
-                app.command("migrate --force").await.assert_successful();
-                test().await.unwrap();
+                migrator
+                    .command("migrate --force")
+                    .await
+                    .assert_successful();
+                // SQLite changes a file's journal mode only when no other connection is open.
+                db::default_connection().unwrap().close().await;
             })
             .await;
+        app.scope(async || test().await.unwrap()).await;
     }
 
     /// Removes the databases that an earlier run of the test left.

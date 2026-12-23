@@ -2961,9 +2961,9 @@ dependencies = [
 
 [[package]]
 name = "redhaven-tenant-contract"
-version = "1.0.0"
+version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab67cb7b62518562323995235bab227bd5f19d04f5e3d9f6308a163589ffb03c"
+checksum = "5cc4b44982101a4f121dad42c88a54415301ad752e036a1303c68acb4070232a"
 dependencies = [
  "inventory",
  "tokio",
@@ -2971,9 +2971,9 @@ dependencies = [
 
 [[package]]
 name = "redhaven-tenantry"
-version = "0.13.1"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a753c055f4d5e21db064e1a1535f93966f4618f28cb5dad9389b796faadf93b1"
+checksum = "16e46d2140695fbeba13174f6366fedebdbc76500ac95aeef24841bf80558b91"
 dependencies = [
  "form_urlencoded",
  "inventory",
@@ -2987,34 +2987,35 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
 name = "redhaven-tenantry-database-url"
-version = "0.13.1"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa21562397dd8de1a43e7b06d68054f37a38169f2e5382072cccaba9ddde73e3"
+checksum = "8114c3783167e42b99b2c1ab9c9594cf338a114bbcf158afc8c059cffb295b9e"
 
 [[package]]
 name = "redhaven-tenantry-guard"
-version = "0.13.1"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b103c1ef9952b21f531145241183df025b952ca43dce13f6f002678fb4b9336"
+checksum = "3e2faac8bd98b1f7d59b3675096df444597eec1dc1129b5fc2a09b0e78e9d816"
 dependencies = [
  "sqlparser",
 ]
 
 [[package]]
 name = "redhaven-tenantry-host"
-version = "0.13.1"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b29ee1347c157a8c25785b6b000ed83c2edd3e1d4e7b6a778ae31fd241ea3460"
+checksum = "ccf17dc9b07a919ab940b7dc0eb279c486f1a0f9d93776541c63a4744b900aac"
 
 [[package]]
 name = "redhaven-tenantry-macros"
-version = "0.13.1"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2935698e7a31ca39f04a1c9ce271026f8db91d199c4d8050da2d5152d69e07ea"
+checksum = "cc5c3a4f4c0f7716efcb824b435c6f1e35b3ae4efcd28811336bfd63165c5890"
 dependencies = [
  "proc-macro2",
  "quote",

@@ -498,7 +498,7 @@ async fn a_step_during_the_delete_of_its_tenant_ends_at_once_and_the_delete_neve
         .await;
 }
 
-/// Tenantry 0.13 has `visits`: the poller visits a tenant through it, and the visit's step gives
+/// Tenantry has `visits`: the poller visits a tenant through it, and the visit's step gives
 /// the tenant's events their positions.
 #[laravel::test]
 async fn the_poller_visits_a_tenant_through_tenantry() {
@@ -527,7 +527,7 @@ async fn the_poller_visits_a_tenant_through_tenantry() {
         .await;
 }
 
-/// Tenantry 0.13 runs a tenant with a database of its own on another connection, and its
+/// Tenantry runs a tenant with a database of its own on another connection, and its
 /// `redhaven_tenant_contract::connection()` names it. So Sourcery refuses the append before any
 /// SQL.
 #[laravel::test]

@@ -4,7 +4,9 @@
     reason = "each test file uses a part of this module"
 )]
 
+use std::fmt::Display;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, DatabaseError, ErrorKind, col, values};
@@ -365,6 +367,30 @@ pub fn sourcery(error: &laravel::Error) -> &redhaven_sourcery::Error {
         .unwrap_or_else(|| panic!("a Sourcery error, not: {error}"))
 }
 
+/// How long one call of the library may take. The longest call of a healthy test takes 11 seconds:
+/// a visit in `tests/poller.rs` whose handler sleeps that long. On SQLite, a run under the load of
+/// `tests/load.rs` takes 4 seconds, most of them for the lock of the file.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// What `work` returns. Work that never ends fails the test, instead of hanging it, and the failure
+/// names `work` and `cause`, what in the library never ends then.
+pub async fn bounded<T>(work: impl Display, cause: &str, done: impl Future<Output = T>) -> T {
+    tokio::time::timeout(PATIENCE, Box::pin(done))
+        .await
+        .unwrap_or_else(|_| panic!("{work} did not end within {PATIENCE:?}: {cause}"))
+}
+
+/// Runs the slot `n` of `app` once: it polls if it is time, and visits one tenant.
+pub async fn slot(app: &Application, n: usize) {
+    bounded(
+        format!("the tick of slot {n}"),
+        "the claim's read of the signals, or a round of the visit, loops",
+        app.tick(&format!("sourcery:slot:{n}")),
+    )
+    .await
+    .unwrap();
+}
+
 /// The calls of Sourcery that take their tenant from the scope that they run in, each with the
 /// tenant as its first argument, in the tenant's scope: central for `""`.
 pub mod scoped {
@@ -393,7 +419,12 @@ pub mod scoped {
     }
 
     pub async fn run(projector: &str, tenant: &str, limits: Limits) -> laravel::Result<Ran> {
-        redhaven_tenant_contract::enter(scope(tenant), sourcery::run(projector, limits)).await
+        super::bounded(
+            format!("the run of `{projector}` for `{tenant}`"),
+            "a round of the projector loops",
+            redhaven_tenant_contract::enter(scope(tenant), sourcery::run(projector, limits)),
+        )
+        .await
     }
 
     pub async fn restart(projector: &str, tenant: &str) -> laravel::Result<()> {

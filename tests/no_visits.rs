@@ -43,7 +43,7 @@ async fn an_application_with_a_tenancy_package_without_visits_fails_to_boot_befo
     assert!(
         error.to_string().contains(
             "the tenancy package `no_visits` can't run background work in its tenants; \
-             Sourcery's poller needs a release with `Tenancy::visits` (redhaven-tenantry 0.13 \
+             Sourcery's poller needs a release with `Tenancy::visits` (redhaven-tenantry 0.14 \
              or later)"
         ),
         "{error}"

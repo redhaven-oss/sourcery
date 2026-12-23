@@ -11,10 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::deployment::{Deployment, driver};
-use common::{Order, OrderPlaced, OrderShipped};
+use common::{Order, OrderPlaced, OrderShipped, bounded, slot};
 use laravel::db::{self, Driver, ErrorKind, col, values};
 use laravel::foundation::Application;
-use redhaven_sourcery::__private::{Claimed, Poller, claim, finish, read_signals, watch_at};
+use redhaven_sourcery::__private::{Claimed, Poller, Read, claim, finish, watch_at};
 use redhaven_sourcery::{EventSet, Recorded, projector, stream};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -164,9 +164,14 @@ async fn poller(app: &Application) -> Poller {
     Poller::clone(&*app.resolve::<Poller>().await)
 }
 
-/// Runs the slot `n` of `app` once: it polls if it is time, and visits one tenant.
-async fn slot(app: &Application, n: usize) {
-    app.tick(&format!("sourcery:slot:{n}")).await.unwrap();
+/// The signals of `tenant`, as a claim reads them.
+async fn read_signals(tenant: &str) -> laravel::Result<Read> {
+    bounded(
+        format!("the read of the signals of `{tenant}`"),
+        "it never leaves the loop over its pages",
+        redhaven_sourcery::__private::read_signals(tenant),
+    )
+    .await
 }
 
 async fn take(app: &Application) {
@@ -1355,14 +1360,14 @@ async fn a_slot_with_nothing_due_waits_a_second_for_a_signal_and_visits_it() {
             take(&app).await;
             let tick = laravel::task::spawn({
                 let app = app.clone();
-                async move { app.tick("sourcery:slot:0").await }
+                async move { slot(&app, 0).await }
             });
             laravel::task::sleep(Duration::from_millis(300)).await;
             redhaven_tenant_contract::enter(scope("waited"), async {
                 stream::<Order>("7").execute(|order| order.place(1)).await
             })
             .await?;
-            tick.await??;
+            tick.await?;
             assert_eq!(
                 ran_for("waited").len(),
                 3,
@@ -1429,12 +1434,17 @@ async fn a_poll_skips_the_signals_of_a_tenant_in_flight_so_a_page_of_them_blocks
             take(&app).await;
             let visit = laravel::task::spawn({
                 let app = app.clone();
-                async move { app.tick("sourcery:slot:0").await }
+                async move { slot(&app, 0).await }
             });
             while !ran_for("in_flight")
                 .iter()
                 .any(|(projector, _, _)| *projector == "a_first")
             {
+                assert!(
+                    !visit.is_finished(),
+                    "the visit of `in_flight` ended before `a_first` ran: its step or its round \
+                     failed, and this wait would never end"
+                );
                 laravel::task::sleep(Duration::from_millis(10)).await;
             }
             add_signals("in_flight", 500, 0).await?;
@@ -1453,7 +1463,7 @@ async fn a_poll_skips_the_signals_of_a_tenant_in_flight_so_a_page_of_them_blocks
                 !visit.is_finished(),
                 "the visit of `in_flight` was in flight all along"
             );
-            visit.await??;
+            visit.await?;
             Ok(())
         })
         .await;
@@ -1464,15 +1474,14 @@ async fn project_of(tenant: &str) -> laravel::Result<()> {
     redhaven_tenant_contract::enter(scope(tenant), projected()).await
 }
 
-/// `testing::project`, which a test expects to end within 10 seconds: a run that never reaches
-/// an end fails the test instead of hanging it.
+/// `testing::project`. A run that never reaches an end fails the test instead of hanging it.
 async fn projected() -> laravel::Result<()> {
-    laravel::task::timeout(
-        Duration::from_secs(10),
+    bounded(
+        "`project`",
+        "a round of a projector loops, or `project` runs a part forever",
         redhaven_sourcery::testing::project(),
     )
     .await
-    .expect("`project` ends within 10 seconds")
 }
 
 #[laravel::test]
