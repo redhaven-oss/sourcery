@@ -462,8 +462,7 @@ impl Poller {
 
     fn skips(&self, projector: &str) -> bool {
         let hangs = |part: Watched| part.projector == Some(projector);
-        self.owed().iter().any(|stop| stop.projector == projector)
-            || self.slots().iter().filter_map(Slot::hung).any(hangs)
+        self.slots().iter().filter_map(Slot::hung).any(hangs)
     }
 
     fn tally(&self) -> std::sync::MutexGuard<'_, Tally> {

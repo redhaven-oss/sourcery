@@ -337,7 +337,7 @@ async fn is_stopped_and_counts(name: &'static str, tenant: &'static str) {
             let example = format!("`{tenant}` after position 0");
             let texts = ["`a_work` ran 20 s", "1 round of 1 tenant,", &example];
             assert_eq!(reports(&texts), [""; 0]);
-            poller.watch_parts_at(Instant::now());
+            app.tick("sourcery:watchdog").await?;
             assert_eq!(reports(&texts).len(), 1, "the watchdog reports the round");
 
             db::table("sourcery_checkpoints")
@@ -653,7 +653,7 @@ async fn takes_the_lease_and_runs_the_projector_again(
     append("stop_other", 1).await?;
     poller.lease_at(Instant::now(), Duration::ZERO).await?;
     assert!(poller.holds(), "the process takes the lease again");
-    until("the last record of the stop ends", async || {
+    until("the projector runs again", async || {
         time_passes("stop_other").await?;
         slot(app, 0).await;
         Ok(!started_by("a_work", "stop_other").is_empty())
