@@ -17,7 +17,7 @@ use common::deployment::{
 use common::scoped::{position, read, round};
 use common::{Order, OrderEvent, OrderPlaced, attempts, sourcery};
 use laravel::config::database::ConnectionConfig;
-use laravel::db::{self, AssertSqlSafe, Driver, col, values};
+use laravel::db::{self, AssertSqlSafe, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::str::Uuid;
 use redhaven_sourcery::__private::{End, LIMITS, Limits, Positioned, Round};
 use redhaven_sourcery::{Error, stream};
@@ -945,8 +945,8 @@ async fn a_step_of_a_batch_that_is_the_whole_table_locks_its_rows_alone_and_wait
 /// Whether the database stopped a statement that waited for a lock longer than its timeout.
 fn waited_for_a_lock(error: &laravel::Error) -> bool {
     let server = error
-        .downcast_ref::<db::DatabaseError>()
-        .and_then(db::DatabaseError::as_server_error);
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error);
     server.and_then(|server| server.mysql_errno) == Some(1205)
         || server.and_then(|server| server.code.as_deref()) == Some("55P03")
 }
@@ -1804,6 +1804,27 @@ async fn at_read_committed_the_delete_of_a_tenant_makes_no_other_tenant_wait_and
         .await;
 }
 
+/// Deletes the rows of `tenant` in one transaction. The database may end it in a deadlock with the
+/// work of a tenant beside it, and Tenantry then runs its delete again, 3 times in all.
+async fn delete_as_tenantry(tenant: &str) -> laravel::Result<()> {
+    db::transaction(async |_| {
+        for table in TENANTRY_ORDER {
+            db::table(table)
+                .filter(col("tenant_id").eq(tenant))
+                .delete()
+                .await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+fn is_a_deadlock(error: &laravel::Error) -> bool {
+    let error = error.downcast_ref::<DatabaseError>();
+    let server = error.and_then(DatabaseError::as_server_error);
+    server.is_some_and(|server| server.kind == ErrorKind::Deadlock)
+}
+
 /// The tenants of `churn` that stay.
 const STEADY: [&str; 3] = ["", "acme", "acme2"];
 
@@ -1858,16 +1879,13 @@ async fn churn(name: &'static str, seconds: u64) {
                         {
                             errors.push(error.to_string());
                         }
-                        let deleted = db::transaction(async |_| {
-                            for table in TENANTRY_ORDER {
-                                db::table(table)
-                                    .filter(col("tenant_id").eq(of))
-                                    .delete()
-                                    .await?;
+                        let mut deleted = delete_as_tenantry(of).await;
+                        for _ in 1..3 {
+                            if !deleted.as_ref().is_err_and(is_a_deadlock) {
+                                break;
                             }
-                            Ok(())
-                        })
-                        .await;
+                            deleted = delete_as_tenantry(of).await;
+                        }
                         if let Err(error) = deleted {
                             errors.push(format!("the delete of {of}: {error}"));
                         }
@@ -2529,7 +2547,7 @@ async fn a_deadlock_at_the_insert_of_a_head_ends_the_step_as_busy() {
             let base = common::unique_violation().await;
             let deadlock = Mutex::new(Some(common::server_error(
                 &base,
-                laravel::db::ErrorKind::Deadlock,
+                ErrorKind::Deadlock,
                 Some(1213),
             )));
             db::manager().before_executing(move |query| {
