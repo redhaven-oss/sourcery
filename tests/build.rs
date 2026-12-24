@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::deployment::{Deployment, driver, signalled};
-use common::scoped::{position, restart, run, scope, start_over};
+use common::scoped::{position, replay, restart, run, run_to_the_end, scope};
 use common::{
     Order, OrderError, OrderPlaced, OrderShipped, Places, Plan, PlanPlaced, bounded, slot,
 };
@@ -88,7 +88,7 @@ enum History {
 }
 
 /// Writes a row of `built` for each event, with whether the checkpoint was building then.
-#[projector(name = "builds")]
+#[projector(name = "builds", clear = clear_built)]
 async fn builds(_: History, recorded: &Recorded) -> laravel::Result<()> {
     let tenant = recorded.tenant.as_str();
     gate(tenant, recorded.position).await;
@@ -105,6 +105,14 @@ async fn builds(_: History, recorded: &Recorded) -> laravel::Result<()> {
     if FAILING.lock().unwrap().iter().any(|of| of == tenant) {
         return Err(laravel::Error::msg("the test fails the event"));
     }
+    Ok(())
+}
+
+async fn clear_built(tenant: &str) -> laravel::Result<()> {
+    db::table("built")
+        .filter(col("tenant_id").eq(tenant))
+        .delete()
+        .await?;
     Ok(())
 }
 
@@ -396,7 +404,14 @@ async fn a_visit_runs_a_building_checkpoint_200_events_behind_and_leaves_one_201
             append(tenant, 1).await?;
             slot_until(&app, "a visit runs", async || is_live_at(tenant, 1).await).await;
             db::table("built").delete().await?;
-            start_over("builds", tenant).await?;
+            db::table("sourcery_checkpoints")
+                .filter(col("tenant_id").eq(tenant))
+                .update(values! {
+                    position: 0_i64,
+                    event_id: None::<laravel::str::Uuid>,
+                    building_since: 5_i64,
+                })
+                .await?;
             append(tenant, more).await?;
             slot(&app, 0).await;
             assert_eq!(signals(tenant).await?, 0);
@@ -430,21 +445,21 @@ async fn a_run_builds_to_the_end_and_a_restart_moves_only_a_building_checkpoint_
  {
     deployed("build_run", async |_| {
         history("runs", 250).await?;
-        assert_eq!(run("builds", "runs", LIMITS).await?.end, Ended::Done);
+        assert_eq!(run_to_the_end("builds", "runs").await?.end, Ended::Done);
         restart("builds", "runs").await?;
         assert_eq!(building_since("runs").await?, None);
 
-        start_over("builds", "runs").await?;
+        assert!(replay("builds", "runs").await?);
         assert!(building_since("runs").await? > Some(1_700_000_000_000));
         db::table("sourcery_checkpoints")
             .update(values! { building_since: 5_i64 })
             .await?;
         restart("builds", "runs").await?;
         assert!(building_since("runs").await? > Some(1_700_000_000_000));
-        assert_eq!(run("builds", "runs", LIMITS).await?.events, 250);
+        assert_eq!(run_to_the_end("builds", "runs").await?.events, 250);
         assert!(is_live_at("runs", 250).await?);
 
-        start_over("builds", "runs").await?;
+        assert!(replay("builds", "runs").await?);
         let project = redhaven_sourcery::testing::project();
         redhaven_tenant_contract::enter(scope("runs"), project).await?;
         assert!(is_live_at("runs", 250).await?, "a test has no builder");
@@ -609,7 +624,7 @@ async fn a_failing_visit_of_the_builder_is_reported_at_the_5th_attempt_and_a_suc
         })
         .await;
         refuse("broken", Refusal::Fails, 4);
-        start_over("builds", "broken").await?;
+        replay("builds", "broken").await?;
         slot_until(&app, "it builds again", async || {
             is_live_at("broken", 2).await
         })

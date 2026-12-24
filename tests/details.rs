@@ -197,7 +197,7 @@ async fn on_mysql_and_mariadb_the_migration_copies_no_table() {
             db::default_connection()?.driver(),
             Driver::MySql | Driver::MariaDb
         );
-        assert_eq!(alters.len(), 3, "{alters:?}");
+        assert_eq!(alters.len(), 4, "{alters:?}");
         for sql in alters {
             assert_eq!(sql.ends_with("algorithm=instant"), instant, "{sql}");
         }

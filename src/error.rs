@@ -43,6 +43,9 @@ pub enum Cause {
     Idle,
     /// The projector ran 20 seconds in one visit, and Sourcery stopped its round.
     Long,
+    /// The checkpoint has a higher revision than the program's projector, or waits for a replay and
+    /// the program's projector has no `clear`. Such a round counts no attempt.
+    NewerRevision,
 }
 
 /// Why Sourcery stopped some work.
@@ -297,7 +300,19 @@ pub enum Error {
         /// The stored name.
         name: String,
     },
-    /// A run of a projector, or its restart, ran inside a transaction.
+    /// A replay was asked for of a projector without `clear`, so Sourcery can't delete the rows of
+    /// its tables.
+    #[error(
+        "the projector `{projector}` has no `clear`, so Sourcery can't replay it: its tables would \
+         keep their old rows; write an `async fn clear(tenant: &str) -> laravel::Result<()>` that \
+         deletes the tenant's rows of its tables, and name it, as in `#[projector(name = \
+         \"{projector}\", clear = clear)]`"
+    )]
+    NoClear {
+        /// The stored name of the projector.
+        projector: &'static str,
+    },
+    /// A run of a projector, its restart, or its replay, ran inside a transaction.
     ///
     /// Each round of a run is a transaction of its own. Its lock of the checkpoint is the first
     /// statement of each, so that its read of the order sees each round before it.
@@ -360,8 +375,8 @@ pub enum Error {
         "the checkpoint of the projector `{projector}` for the tenant `{tenant}` is at position \
          {position}, but the tenant's order holds another event there, or none: a run raced the \
          delete of a tenant with this ID, or a writer other than Sourcery changed \
-         `sourcery_positions`; delete the projector's rows of the tenant, then start the \
-         projector over for the tenant, from position 0"
+         `sourcery_positions`; give the projector a `clear`, then run \
+         `sourcery:replay {projector} --tenant={tenant}`"
     )]
     CheckpointNotInOrder {
         /// The stored name of the projector.
@@ -532,7 +547,8 @@ pub enum Error {
         error: String,
     },
     /// Rounds of a projector ended before their commit, each for the same cause. Each round rolled
-    /// back, and counted as an attempt on the checkpoint of its tenant.
+    /// back, and counted as an attempt on the checkpoint of its tenant. A round that ended for
+    /// [`Cause::NewerRevision`] counted none.
     ///
     /// Sourcery reports it through `laravel::report`, at most once a minute for each projector and
     /// cause. One report holds each such round since the report before it.
@@ -620,7 +636,14 @@ fn round_stopped(
         ),
         Cause::Long => (
             "ran 20 s",
-            "the handler runs too long for one round; make it faster, or split its work",
+            "the handler, or `clear`, runs too long for one round; make it faster, or split its \
+             work",
+        ),
+        Cause::NewerRevision => (
+            "found a checkpoint of a newer version of the program",
+            "this process leaves the projector alone for those tenants, so its tables fall behind; \
+             finish the deploy, so that each process runs the newer version. To go back to this \
+             version instead, give its projector a `clear`, then run `sourcery:replay` for it",
         ),
     };
     let rounds = match rounds {
@@ -697,8 +720,13 @@ mod tests {
         assert_eq!(
             text(Cause::Long),
             "rounds of the projector `sales` ran 20 s, and rolled back: 7 rounds of 2 tenants, as \
-             `acme` after position 4, `beta` after position 0; the handler runs too long for one \
-             round; make it faster, or split its work"
+             `acme` after position 4, `beta` after position 0; the handler, or `clear`, runs too \
+             long for one round; make it faster, or split its work"
+        );
+        let newer = text(Cause::NewerRevision);
+        assert!(
+            newer.contains("a checkpoint of a newer version") && newer.contains("sourcery:replay"),
+            "{newer}"
         );
         let one = round_stopped("sales", Cause::Long, 1, 1, &[("acme".to_owned(), 4)]);
         assert!(one.contains(": 1 round of 1 tenant, as `acme`"), "{one}");

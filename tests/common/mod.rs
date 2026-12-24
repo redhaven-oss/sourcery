@@ -394,7 +394,9 @@ pub async fn slot(app: &Application, n: usize) {
 /// The calls of Sourcery that take their tenant from the scope that they run in, each with the
 /// tenant as its first argument, in the tenant's scope: central for `""`.
 pub mod scoped {
-    use redhaven_sourcery::__private::{self as sourcery, Limits, Ordered, Positioned, Ran, Round};
+    use redhaven_sourcery::__private::{
+        self as sourcery, Ended, Limits, Ordered, Positioned, Ran, Round,
+    };
     use redhaven_tenant_contract::{Current, Id};
 
     /// The scope of the work of `tenant`: the tenant, or central for `""`.
@@ -427,11 +429,25 @@ pub mod scoped {
         .await
     }
 
+    /// Runs of `projector` for `tenant` until one doesn't end at its limits. A slow machine reaches
+    /// the time limit of [`sourcery::LIMITS`] after the first 200 events. The events are of each.
+    pub async fn run_to_the_end(projector: &str, tenant: &str) -> laravel::Result<Ran> {
+        let mut events = 0;
+        for _ in 0..10 {
+            let ran = run(projector, tenant, sourcery::LIMITS).await?;
+            events += ran.events;
+            if ran.end != Ended::Limits {
+                return Ok(Ran { events, ..ran });
+            }
+        }
+        panic!("10 runs of `{projector}` for `{tenant}` ended at their limits");
+    }
+
     pub async fn restart(projector: &str, tenant: &str) -> laravel::Result<()> {
         redhaven_tenant_contract::enter(scope(tenant), sourcery::restart(projector)).await
     }
 
-    pub async fn start_over(projector: &str, tenant: &str) -> laravel::Result<()> {
-        redhaven_tenant_contract::enter(scope(tenant), sourcery::start_over(projector)).await
+    pub async fn replay(projector: &str, tenant: &str) -> laravel::Result<bool> {
+        redhaven_tenant_contract::enter(scope(tenant), sourcery::replay(projector)).await
     }
 }

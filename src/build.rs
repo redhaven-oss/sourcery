@@ -5,7 +5,8 @@ use laravel::db::{self, Condition, Driver, Raw, col};
 
 use crate::error::Error;
 use crate::lease::POLLER;
-use crate::projector::clock;
+use crate::order;
+use crate::projector::{self, clock};
 use crate::queue::{PAGE, PAGE_ROWS};
 use crate::tenant::{CHECKPOINTS, COLUMN, HEADS};
 
@@ -383,11 +384,15 @@ fn of_the_head(column: &str) -> String {
 }
 
 async fn missing(projector: &str, after: Option<String>) -> laravel::Result<Vec<String>> {
+    let revision = projector::find(projector)?.revision();
     let checkpoint = db::table(CHECKPOINTS).filter(
         col(of_the_checkpoint(COLUMN)).eq(col(of_the_head(COLUMN)))
-            & col(of_the_checkpoint("projector")).eq(projector),
+            & col(of_the_checkpoint("projector")).eq(projector)
+            & Condition::from(db::raw!(
+                "COALESCE(sourcery_checkpoints.revision, 1) >= {revision}"
+            )),
     );
-    db::table(HEADS)
+    let tenants = db::table(HEADS)
         .filter(!db::exists(checkpoint))
         .when_some(after, |heads, after| {
             heads.filter(col(of_the_head(COLUMN)).gt(after))
@@ -396,6 +401,23 @@ async fn missing(projector: &str, after: Option<String>) -> laravel::Result<Vec<
         .limit(PAGE_ROWS)
         .use_write_connection()
         .pluck(of_the_head(COLUMN))
+        .await;
+    order::migrated(tenants)
+}
+
+pub(crate) async fn with_a_checkpoint(
+    projector: &str,
+    after: Option<String>,
+) -> laravel::Result<Vec<String>> {
+    db::table(CHECKPOINTS)
+        .filter(col("projector").eq(projector))
+        .when_some(after, |checkpoints, after| {
+            checkpoints.filter(col(COLUMN).gt(after))
+        })
+        .order_by(COLUMN)
+        .limit(PAGE_ROWS)
+        .use_write_connection()
+        .pluck(COLUMN)
         .await
 }
 

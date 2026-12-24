@@ -14,7 +14,7 @@ use redhaven_tenantry::{central, run, tenants};
 use tokio::sync::Notify;
 
 /// Writes a row of `projected` for each placed order.
-#[projector(name = "sales")]
+#[projector(name = "sales", clear = clear_sales)]
 async fn sales(event: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
     let OrderEvent::Placed(placed) = event;
     match recorded.tenant.as_str() {
@@ -29,6 +29,14 @@ async fn sales(event: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
             position: recorded.position,
             total: i64::try_from(placed.total)?,
         })
+        .await?;
+    Ok(())
+}
+
+async fn clear_sales(tenant: &str) -> laravel::Result<()> {
+    db::table("projected")
+        .filter(col("tenant_id").eq(tenant))
+        .delete()
         .await?;
     Ok(())
 }
@@ -691,7 +699,7 @@ async fn the_builder_finds_each_tenant_across_the_tenants_and_builds_in_its_scop
             assert_eq!(rows().await?, (built, checkpoints));
 
             run(tenant_id("globex"), || {
-                redhaven_sourcery::__private::start_over("sales")
+                redhaven_sourcery::__private::replay("sales")
             })
             .await?;
             central(async || db::table("projected").delete().await).await?;
