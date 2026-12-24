@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::*;
-use laravel::db;
+use laravel::db::{self, values};
 use laravel::http::StatusCode;
 use redhaven_sourcery::{Aggregate, Error, Event, EventSet, Executed, stream};
 use serde::{Deserialize, Serialize};
@@ -218,12 +218,48 @@ async fn a_payload_that_does_not_fit_its_struct_is_an_error() -> laravel::Result
     );
     assert!(
         error.to_string().starts_with(
-            "a stream of `order` holds an event `order.placed` whose payload doesn't deserialize \
-             into its struct: invalid type: string \"many\", expected u64"
+            "a stream of `order` holds an event `order.placed` whose payload of shape 1 doesn't \
+             deserialize into the struct of that shape: invalid type: string \"many\", expected u64"
         ),
         "{error}",
     );
     assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn an_event_of_a_shape_that_the_program_does_not_know_is_an_error() -> laravel::Result<()> {
+    let payload = serde_json::json!({ "total": 1 });
+    write_row("order", "7", 1, "order.placed", payload).await?;
+    let shaped = async |shape: Option<i32>| {
+        db::table("sourcery_events")
+            .update(values! { shape: shape })
+            .await
+    };
+
+    for shape in [2, 0] {
+        shaped(Some(shape)).await?;
+        let read = stream::<Order>("7").state().await.unwrap_err();
+        let command = |order: &Order| order.place(2);
+        let executed = stream::<Order>("7").execute(command).await.unwrap_err();
+        for error in [&read, &executed] {
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "an event `order.placed` of `order` has the shape {shape}, which this program \
+                     doesn't know: a newer version of the program appended it; finish the deploy, \
+                     so that each process runs the newer version, and name today's struct of the \
+                     event in each event set"
+                ),
+            );
+            assert!(matches!(sourcery(error), Error::NewerShape { .. }));
+        }
+    }
+    assert_eq!(stored("7").await?.len(), 1);
+    for shape in [None, Some(1)] {
+        shaped(shape).await?;
+        assert_eq!(stream::<Order>("7").state().await?.total, 1, "{shape:?}");
+    }
     Ok(())
 }
 

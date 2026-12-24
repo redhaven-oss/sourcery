@@ -43,6 +43,9 @@ pub enum Cause {
     Idle,
     /// The projector ran 20 seconds in one visit, and Sourcery stopped its round.
     Long,
+    /// The checkpoint has a higher revision than the program's projector, or waits for a replay and
+    /// the program's projector has no `clear`. Such a round counts no attempt.
+    NewerRevision,
 }
 
 /// Why Sourcery stopped some work.
@@ -50,6 +53,7 @@ pub enum Cause {
 /// Each error reaches the caller in a [`laravel::Error`], so `?` returns it from a handler with
 /// its status. `downcast_ref::<redhaven_sourcery::Error>()` reads it back.
 #[derive(Debug, thiserror::Error, Status)]
+#[non_exhaustive]
 pub enum Error {
     /// Another writer appended to the stream first, so the command didn't decide on the stream's
     /// last events.
@@ -188,6 +192,33 @@ pub enum Error {
         /// The event's stored name.
         event: String,
     },
+    /// An event has a shape that the program doesn't know, so the program doesn't read its payload.
+    /// A newer version of the program appended it, as while a deploy runs. Or an event set still
+    /// names the struct of an older shape. [`Event`](crate::Event) says how a struct changes.
+    ///
+    /// A projector that names the event fails at it, waits, and tries again. It never stops for it.
+    #[error(
+        "an event `{event}` of `{aggregate}` has the shape {shape}, which this program doesn't \
+         know: a newer version of the program appended it; finish the deploy, so that each process \
+         runs the newer version, and name today's struct of the event in each event set"
+    )]
+    NewerShape {
+        /// The stored name of the aggregate.
+        aggregate: String,
+        /// The event's stored name.
+        event: String,
+        /// The shape of the event's payload.
+        shape: i32,
+    },
+    /// Sourcery's tables lack the columns of [`add_event_details!`](crate::add_event_details). It
+    /// counts no attempt of a projector.
+    #[error(
+        "Sourcery's tables lack the columns that this version of Sourcery needs; add a migration \
+         that holds `redhaven_sourcery::add_event_details!();`, such as \
+         `database/migrations/2026_12_24_000000_add_sourcery_event_details.rs`, then run `laravel \
+         migrate`"
+    )]
+    NotMigrated,
     /// An event's struct doesn't serialize to JSON, so the event has no payload to append.
     #[error(
         "the event `{event}` of `{aggregate}` doesn't serialize to JSON: {source}; give its struct \
@@ -198,6 +229,18 @@ pub enum Error {
         aggregate: &'static str,
         /// The event's stored name.
         event: &'static str,
+        /// The error of the serialization.
+        source: serde_json::Error,
+    },
+    /// A value of [`metadata::add`](crate::metadata::add) doesn't serialize to JSON, so no event
+    /// carries it. Sourcery reports it through `laravel::report`.
+    #[error(
+        "the metadata `{key}` doesn't serialize to JSON: {source}, so no event carries it; add a \
+         value that serializes to JSON, with text as the keys of each map"
+    )]
+    InvalidMetadata {
+        /// The key of the value.
+        key: String,
         /// The error of the serialization.
         source: serde_json::Error,
     },
@@ -270,7 +313,19 @@ pub enum Error {
         /// The stored name.
         name: String,
     },
-    /// A run of a projector, or its restart, ran inside a transaction.
+    /// A replay was asked for of a projector without `clear`, so Sourcery can't delete the rows of
+    /// its tables.
+    #[error(
+        "the projector `{projector}` has no `clear`, so Sourcery can't replay it: its tables would \
+         keep their old rows; write an `async fn clear(tenant: &str) -> laravel::Result<()>` that \
+         deletes the tenant's rows of its tables, and name it, as in `#[projector(name = \
+         \"{projector}\", clear = clear)]`"
+    )]
+    NoClear {
+        /// The stored name of the projector.
+        projector: &'static str,
+    },
+    /// A run of a projector, its restart, or its replay, ran inside a transaction.
     ///
     /// Each round of a run is a transaction of its own. Its lock of the checkpoint is the first
     /// statement of each, so that its read of the order sees each round before it.
@@ -283,14 +338,16 @@ pub enum Error {
     /// deserialize into its struct. It is a failure of the projector at the event.
     #[error(
         "the projector `{projector}` reads the event `{event}` at position {position}, and its \
-         payload doesn't deserialize into its struct: {source}; give the struct a `Deserialize` \
-         that reads each payload it stored"
+         payload of shape {shape} doesn't deserialize into the struct of that shape: {source}; \
+         give the struct a `Deserialize` that reads each payload it stored"
     )]
     ProjectorPayload {
         /// The stored name of the projector.
         projector: &'static str,
         /// The stored name of the event.
         event: String,
+        /// The shape of the event's payload.
+        shape: i32,
         /// The position of the event.
         position: i64,
         /// The error of the deserialization.
@@ -333,8 +390,8 @@ pub enum Error {
         "the checkpoint of the projector `{projector}` for the tenant `{tenant}` is at position \
          {position}, but the tenant's order holds another event there, or none: a run raced the \
          delete of a tenant with this ID, or a writer other than Sourcery changed \
-         `sourcery_positions`; delete the projector's rows of the tenant, then start the \
-         projector over for the tenant, from position 0"
+         `sourcery_positions`; give the projector a `clear`, then run \
+         `sourcery:replay {projector} --tenant={tenant}`"
     )]
     CheckpointNotInOrder {
         /// The stored name of the projector.
@@ -505,7 +562,8 @@ pub enum Error {
         error: String,
     },
     /// Rounds of a projector ended before their commit, each for the same cause. Each round rolled
-    /// back, and counted as an attempt on the checkpoint of its tenant.
+    /// back, and counted as an attempt on the checkpoint of its tenant. A round that ended for
+    /// [`Cause::NewerRevision`] counted none.
     ///
     /// Sourcery reports it through `laravel::report`, at most once a minute for each projector and
     /// cause. One report holds each such round since the report before it.
@@ -560,14 +618,17 @@ pub enum Error {
     },
     /// A stored payload doesn't deserialize into the struct of its event.
     #[error(
-        "a stream of `{aggregate}` holds an event `{event}` whose payload doesn't deserialize into \
-         its struct: {source}; give the struct a `Deserialize` that reads each payload it stored"
+        "a stream of `{aggregate}` holds an event `{event}` whose payload of shape {shape} doesn't \
+         deserialize into the struct of that shape: {source}; give the struct a \
+         `Deserialize` that reads each payload it stored"
     )]
     InvalidPayload {
         /// The stored name of the aggregate.
         aggregate: &'static str,
         /// The event's stored name.
         event: String,
+        /// The shape of the event's payload.
+        shape: i32,
         /// The error of the deserialization.
         source: serde_json::Error,
     },
@@ -593,7 +654,14 @@ fn round_stopped(
         ),
         Cause::Long => (
             "ran 20 s",
-            "the handler runs too long for one round; make it faster, or split its work",
+            "the handler, or `clear`, runs too long for one round; make it faster, or split its \
+             work",
+        ),
+        Cause::NewerRevision => (
+            "found a checkpoint of a newer version of the program",
+            "this process leaves the projector alone for those tenants, so its tables fall behind; \
+             finish the deploy, so that each process runs the newer version. To go back to this \
+             version instead, give its projector a `clear`, then run `sourcery:replay` for it",
         ),
     };
     let rounds = match rounds {
@@ -670,8 +738,13 @@ mod tests {
         assert_eq!(
             text(Cause::Long),
             "rounds of the projector `sales` ran 20 s, and rolled back: 7 rounds of 2 tenants, as \
-             `acme` after position 4, `beta` after position 0; the handler runs too long for one \
-             round; make it faster, or split its work"
+             `acme` after position 4, `beta` after position 0; the handler, or `clear`, runs too \
+             long for one round; make it faster, or split its work"
+        );
+        let newer = text(Cause::NewerRevision);
+        assert!(
+            newer.contains("a checkpoint of a newer version") && newer.contains("sourcery:replay"),
+            "{newer}"
         );
         let one = round_stopped("sales", Cause::Long, 1, 1, &[("acme".to_owned(), 4)]);
         assert!(one.contains(": 1 round of 1 tenant, as `acme`"), "{one}");

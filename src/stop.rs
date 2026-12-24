@@ -10,8 +10,8 @@ use tokio::sync::Notify;
 use crate::error::{Cause, Error};
 
 pub(crate) const CONTROL: &str = "sourcery_control";
-pub(crate) const STOPPED: &str = "the round ran 20 s, and Sourcery stopped it: the handler runs \
-    too long for one round; make it faster, or split its work";
+pub(crate) const STOPPED: &str = "the round ran 20 s, and Sourcery stopped it: the handler, or \
+    `clear`, runs too long for one round; make it faster, or split its work";
 const EXAMPLES: usize = 3;
 const NO_SUCH_THREAD: u16 = 1094;
 
@@ -574,7 +574,9 @@ mod tests {
         part.times.batch = Duration::from_millis(1);
         let work = async {
             assert!(unless_stopped().is_ok());
-            laravel::task::sleep(Duration::from_millis(30)).await;
+            while unless_stopped().is_ok() {
+                laravel::task::sleep(Duration::from_millis(1)).await;
+            }
             assert!(takes_no_more_events());
             unless_stopped().map_err(|error| error.to_string())
         };

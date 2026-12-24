@@ -12,7 +12,7 @@ use common::deployment::{
     Deployment, connection_id, driver, lock_waits, settled, signalled, snapshot_isolation,
     tables_locked_by, together,
 };
-use common::scoped::{position, restart, round, run, start_over};
+use common::scoped::{position, replay, restart, round, run};
 use common::{Order, OrderError, OrderEvent, OrderPlaced, OrderShipped, server_error, sourcery};
 use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::testing::prelude::*;
@@ -53,13 +53,21 @@ enum Sales {
 }
 
 /// Writes a row of `projected` for each event of `order` and of `cart`.
-#[projector(name = "sales")]
+#[projector(name = "sales", clear = clear_sales)]
 async fn sales(event: Sales, recorded: &Recorded) -> laravel::Result<()> {
     let total = match event {
         Sales::Placed(OrderPlaced { total }) | Sales::CartPlaced(CartPlaced { total }) => total,
         Sales::Shipped(OrderShipped) => 0,
     };
     project("sales", recorded, total).await
+}
+
+async fn clear_sales(tenant: &str) -> laravel::Result<()> {
+    db::table("projected")
+        .filter(col("tenant_id").eq(tenant) & col("projector").eq("sales"))
+        .delete()
+        .await?;
+    Ok(())
 }
 
 #[derive(EventSet, Debug)]
@@ -132,6 +140,7 @@ async fn project(projector: &'static str, recorded: &Recorded, total: u64) -> la
             version: recorded.version,
             total: i64::try_from(total)?,
             appended_at: recorded.appended_at.as_second(),
+            event_id: recorded.id.to_string(),
         })
         .await?;
     fault(projector, recorded)
@@ -261,7 +270,7 @@ async fn create_read_tables() -> laravel::Result<()> {
              projector VARCHAR(128) NOT NULL, position BIGINT NOT NULL, \
              aggregate VARCHAR(128) NOT NULL, stream_id VARCHAR(255) NOT NULL, \
              version BIGINT NOT NULL, total BIGINT NOT NULL, appended_at BIGINT NOT NULL, \
-             PRIMARY KEY (tenant_id, projector, position))",
+             event_id VARCHAR(36) NOT NULL, PRIMARY KEY (tenant_id, projector, position))",
         )
         .statement()
         .await?;
@@ -338,8 +347,9 @@ fn ran(events: u64, end: Ended) -> Ran {
     Ran { events, end }
 }
 
+/// Limits of `rounds` rounds of `events` events, and of no time: a slow machine runs each round too.
 fn limits(events: u64, rounds: u32) -> Limits {
-    Limits::of(events, rounds, Duration::from_secs(1)).unwrap()
+    Limits::of(events, rounds, Duration::MAX).unwrap()
 }
 
 /// The position, the aggregate, the stream, and the version of each row of `projected` of
@@ -466,6 +476,20 @@ async fn each_event_reaches_its_projector_once_in_order_with_where_it_was_record
                 row(5, "order", "2", 1),
             ]
         );
+        let ids: Vec<String> = db::table("projected")
+            .select(["event_id"])
+            .filter(col("tenant_id").eq("order"))
+            .order_by("position")
+            .get()
+            .await?;
+        let events: Vec<laravel::str::Uuid> = db::table("sourcery_positions")
+            .select(["event_id"])
+            .filter(col("tenant_id").eq("order"))
+            .order_by("position")
+            .get()
+            .await?;
+        let events: Vec<String> = events.iter().map(ToString::to_string).collect();
+        assert_eq!(ids, events);
         let appended: Vec<i64> = db::table("projected")
             .select(["appended_at"])
             .filter(col("tenant_id").eq("order"))
@@ -570,7 +594,7 @@ async fn a_payload_that_doesnt_deserialize_is_a_failure_of_the_projector_at_its_
         assert!(
             error.starts_with(
                 "the projector `strict` reads the event `order.placed` at position 2, and its \
-                 payload doesn't deserialize into its struct: invalid type: integer `1`"
+                 payload of shape 1 doesn't deserialize into the struct of that shape: invalid type: integer `1`"
             ),
             "{error}"
         );
@@ -764,8 +788,8 @@ async fn a_checkpoint_whose_event_left_its_position_stops_the_projector_and_is_r
         let message = "the checkpoint of the projector `sales` for the tenant `reused` is at \
                        position 2, but the tenant's order holds another event there, or none: a \
                        run raced the delete of a tenant with this ID, or a writer other than \
-                       Sourcery changed `sourcery_positions`; delete the projector's rows of the \
-                       tenant, then start the projector over for the tenant, from position 0";
+                       Sourcery changed `sourcery_positions`; give the projector a `clear`, then \
+                       run `sourcery:replay sales --tenant=reused`";
         assert_eq!(reported("reused"), [message]);
         let stopped = Checkpoint {
             last_error: Some(message.to_owned()),
@@ -785,12 +809,8 @@ async fn a_checkpoint_whose_event_left_its_position_stops_the_projector_and_is_r
         };
         assert_eq!(streams().await?, ["1", "1"]);
 
-        db::table("projected")
-            .filter(col("tenant_id").eq("reused"))
-            .delete()
-            .await?;
-        start_over("sales", "reused").await?;
-        assert_eq!(checkpoint_of("reused", "sales").await?, Checkpoint::at(0));
+        assert!(replay("sales", "reused").await?);
+        assert_eq!(checkpoint_of("reused", "sales").await?, Checkpoint::at(2));
         assert_eq!(run("sales", "reused", LIMITS).await?, ran(3, Ended::Done));
         assert_eq!(positions("reused", "sales").await?, from_1(3));
         assert_eq!(streams().await?, ["2", "2", "2"]);
@@ -808,7 +828,7 @@ async fn a_checkpoint_whose_event_left_its_position_stops_the_projector_and_is_r
         assert!(reports[0].contains("is at position 1, but"), "{reports:?}");
         assert_eq!(checkpoint_of("reused", "sales").await?, Checkpoint::at(3));
 
-        start_over("sales", "nobody_else").await?;
+        assert!(!replay("sales", "nobody_else").await?);
         assert_eq!(checkpoint("nobody_else", "sales").await?, None);
         Ok(())
     })
@@ -1240,16 +1260,19 @@ async fn the_first_statement_of_each_transaction_of_a_run_is_the_lock_of_its_che
         let lock = match driver() {
             Driver::Sqlite => {
                 "select position, event_id, attempts, next_attempt_at, stopped, building_since, \
+                 revision, failed_revision, \
                  cast((julianday('now') - 2440587.5) * 86400000 as integer) as clock from sourcery_checkpoints where \
                  tenant_id = ? and projector = ? limit 1"
             }
             Driver::Postgres => {
                 "select position, event_id, attempts, next_attempt_at, stopped, building_since, \
+                 revision, failed_revision, \
                  cast(extract(epoch from clock_timestamp()) * 1000 as bigint) as clock from sourcery_checkpoints \
                  where tenant_id = $1 and projector = $2 limit 1 for update skip locked"
             }
             _ => {
                 "select position, event_id, attempts, next_attempt_at, stopped, building_since, \
+                 revision, failed_revision, \
                  cast(timestampdiff(microsecond, '1970-01-01 00:00:00', utc_timestamp(6)) div \
                  1000 as signed) as clock from sourcery_checkpoints where tenant_id = ? and \
                  projector = ? limit 1 for update skip locked"
@@ -1646,7 +1669,8 @@ async fn the_cost_of_a_savepoint_around_the_writes_of_each_event() {
             db::table("sourcery_checkpoints").delete().await?;
             db::table("projected").delete().await?;
             let started = Instant::now();
-            assert_eq!(run(projector, "cost", LIMITS).await?, ran(200, Ended::Done));
+            let limits = limits(LIMITS.events(), 2);
+            assert_eq!(run(projector, "cost", limits).await?, ran(200, Ended::Done));
             costs.push((projector, started.elapsed()));
         }
         println!("{:?}: {costs:?}", driver());
@@ -1880,6 +1904,56 @@ async fn a_handler_whose_own_query_fails_to_decode_stops_after_10_attempts() {
             .insert(values! { tenant_id: "decodes", total: 0_i64 })
             .await?;
         stops_after_10_attempts("decodes", "decodes", 0, "decoding column").await
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn an_event_of_a_newer_shape_never_stops_its_projector_and_another_projector_passes_it() {
+    deployed("projector_newer_shape", async || {
+        append::<Order>("newer_shape", "1", 3, false).await?;
+        drain("newer_shape").await?;
+        db::table("sourcery_events")
+            .filter(col("version").eq(2_i64))
+            .update(values! { shape: 2_i32, payload: serde_json::json!({ "sum": 2 }) })
+            .await?;
+
+        for attempt in 1..=12 {
+            let events = u64::from(attempt == 1);
+            assert_eq!(
+                run("sales", "newer_shape", LIMITS).await?,
+                ran(events, Ended::Waits)
+            );
+            let checkpoint = checkpoint_of("newer_shape", "sales").await?;
+            assert_eq!(
+                (checkpoint.position, checkpoint.attempts, checkpoint.stopped),
+                (1, attempt, false),
+                "a newer shape counts and never stops the projector"
+            );
+            assert!(checkpoint.next_attempt_at.is_some());
+            let error = checkpoint.last_error.unwrap();
+            assert!(
+                error.starts_with("an event `order.placed` of `order` has the shape 2"),
+                "{error}"
+            );
+            time_passes("newer_shape", "sales").await?;
+        }
+        assert_eq!(
+            run("shipments", "newer_shape", LIMITS).await?,
+            ran(3, Ended::Done)
+        );
+        assert_eq!(reported("newer_shape"), [] as [String; 0]);
+
+        db::table("sourcery_events")
+            .filter(col("version").eq(2_i64))
+            .update(values! { shape: 1_i32, payload: serde_json::json!({ "total": 2 }) })
+            .await?;
+        assert_eq!(
+            run("sales", "newer_shape", LIMITS).await?,
+            ran(2, Ended::Done)
+        );
+        assert_eq!(positions("newer_shape", "sales").await?, from_1(3));
+        Ok(())
     })
     .await;
 }

@@ -4,7 +4,9 @@ Event sourcing for [Laravel for Rust](https://github.com/laravel/rust).
 
 - **Aggregates.** A command reads the state of one stream, and returns new events. Two writers of one stream never overwrite each other.
 - **Projectors.** An `async fn` keeps your tables up to date with the events, in order. Its writes commit once for each event. It runs in the background, in the processes that you already have.
+- **Events that change.** Give an event a new struct, and write a `From` of the old one. The stored events stay as they are, and your code sees today's struct alone.
 - **A new projector builds its history** in the background, while the others go on.
+- **Metadata.** Say once who acts, and each event carries it, with an ID that links the events of a request and its jobs.
 - **Tenants.** With [Tenantry](https://crates.io/crates/redhaven-tenantry), each tenant has its own streams, order, and projections.
 
 It needs `laravel-rust` 0.5 and Rust 1.99. Its tests run on SQLite, PostgreSQL, MySQL, and MariaDB.
@@ -14,7 +16,7 @@ It needs `laravel-rust` 0.5 and Rust 1.99. Its tests run on SQLite, PostgreSQL, 
 ```toml
 [dependencies]
 laravel-rust = { version = "0.5", features = ["database-postgres"] }
-redhaven-sourcery = "0.1"
+redhaven-sourcery = "0.2"
 serde = { version = "1", features = ["derive"] }
 ```
 
@@ -24,6 +26,12 @@ Add a migration that creates the tables of the events, such as `database/migrati
 
 ```rust,ignore
 redhaven_sourcery::create_tables!();
+```
+
+Add a second migration that adds columns to them, such as `database/migrations/2026_01_01_000001_add_sourcery_event_details.rs`:
+
+```rust,ignore
+redhaven_sourcery::add_event_details!();
 ```
 
 Add the provider to the application, then run `laravel migrate`:
@@ -104,6 +112,22 @@ redhaven_sourcery::stream::<Order>(id).execute(|order| order.place(2500)).await?
 
 A handler writes through `laravel::db`, and does nothing outside the database: no mail, no queued job, no request to another service. A round that fails rolls back, and runs the handler again.
 
+## Who did it
+
+Say it once, as in a middleware. Each event that the request and its jobs append after that carries it:
+
+```rust,ignore
+redhaven_sourcery::metadata::add("user_id", user.id);
+```
+
+A projector reads it:
+
+```rust,ignore
+let user: Option<i64> = recorded.metadata("user_id");
+```
+
+Sourcery adds a `correlation_id`, which the events of one request and its jobs share. An event is never deleted, so add the ID of a user, and never a name, an email address, or an IP address.
+
 ## Tests
 
 No projector runs in the background of a test. Call `project` after the commands:
@@ -122,11 +146,11 @@ assert_eq!(db::table("orders").count().await?, 1);
 - `SOURCERY_VISITS` sets how many tenants run at once: 4 by default. On SQLite, one runs at a time.
 - Sourcery reports what needs you through `laravel::report`, and each report names its fix: a projector that failed 10 times and stopped, a handler that runs too long, projections that fall behind, and no process that runs the projectors.
 - `laravel sourcery:restart` starts a stopped projector again.
+- After a fix of a projector, raise its revision, as in `#[projector(name = "orders", revision = 2, clear = clear_orders)]`. Sourcery then writes its tables again for each tenant, in the background. `clear_orders` deletes the tenant's rows. `laravel sourcery:replay` does the same without a change of the code. Each process must run Sourcery 0.2 before you raise the first revision.
 
 ## Not there yet
 
 - A database for each tenant. Sourcery keeps the events of every tenant in the application's database.
-- A command that replays a projector from the first event. A projector with a new name starts from the first event.
 - Reactors, for mail and other effects outside the database.
 
 [The documentation](https://docs.rs/redhaven-sourcery) says how each part works.

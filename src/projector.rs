@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use laravel::db::{self, DatabaseError, Driver, ErrorKind, QueryError, Raw, Values, col, values};
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
+use serde::de::DeserializeOwned;
 
 use crate::error::{Cause, Error, Work};
 use crate::event::{self, EventSet};
@@ -16,6 +17,8 @@ use crate::order::{self, Hold, LIMITS, Limits, Ordered};
 use crate::stop;
 use crate::tenant::{CHECKPOINTS, COLUMN, HEADS, Tenant};
 
+const FIRST_REVISION: i32 = 1;
+const ASKED_TO_REPLAY: i32 = 0;
 const MOST_ATTEMPTS: u32 = 10;
 const CLEAR_ATTEMPTS: u32 = 3;
 const IDLE: Duration = Duration::from_secs(10);
@@ -36,6 +39,8 @@ const SQLITE_PRIMARY_CODE: i32 = 0xff;
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Recorded {
+    /// The event's ID: a UUID of version 7.
+    pub id: Uuid,
     /// The ID of the event's tenant. It is empty for an event of no tenant.
     pub tenant: String,
     /// The stored name of the event's aggregate.
@@ -50,18 +55,50 @@ pub struct Recorded {
     /// follow the order of the positions: a later position can have an earlier time, as when the
     /// clocks of two servers differ.
     pub appended_at: Timestamp,
+    metadata: Option<serde_json::Value>,
+}
+
+impl Recorded {
+    /// The value that the application added with [`metadata::add`](crate::metadata::add) before
+    /// it appended the event. Sourcery adds the value `correlation_id`.
+    ///
+    /// `None` when the event carries no value of `key`, or when the value doesn't deserialize as a
+    /// `T`. An event that Sourcery 0.1 appended carries no value.
+    ///
+    /// ```no_run
+    /// # fn example(recorded: &redhaven_sourcery::Recorded) {
+    /// let user: Option<i64> = recorded.metadata("user_id");
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn metadata<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+        T::deserialize(self.metadata.as_ref()?.get(key)?).ok()
+    }
 }
 
 /// The handler of a projector at work on one event.
 pub type Handling<'a> = Pin<Box<dyn Future<Output = laravel::Result<()>> + Send + 'a>>;
 
 /// What the handler of a projector does with an event: `None` for an event that the projector
-/// doesn't name, and `Some` of an error for a payload that doesn't deserialize.
-pub type Handled<'a> = Option<Result<Handling<'a>, serde_json::Error>>;
+/// doesn't name, and `Some` of an error for an event that it can't read.
+pub type Handled<'a> = Option<Result<Handling<'a>, Unread>>;
 
-/// The handler of a projector, as `#[projector]` writes it: the stored name of an event, its
-/// payload, and where it was recorded.
-pub type Handle = for<'a> fn(&str, serde_json::Value, &'a Recorded) -> Handled<'a>;
+/// Why a projector can't read an event that it names.
+#[derive(Debug)]
+pub enum Unread {
+    /// The event's struct doesn't know the shape. The payload wasn't read.
+    Shape,
+    /// The payload doesn't deserialize.
+    Payload(serde_json::Error),
+}
+
+/// The handler of a projector, as `#[projector]` writes it: the stored name of an event, the
+/// number of its shape, its payload, and where it was recorded.
+pub type Handle = for<'a> fn(&str, i32, serde_json::Value, &'a Recorded) -> Handled<'a>;
+
+/// The `clear` of a projector, as `#[projector]` writes it: it deletes the rows of a tenant from the
+/// projector's tables.
+pub type Clear = for<'a> fn(&'a str) -> Handling<'a>;
 
 /// A projector of the program, as `#[projector]` submits it at link time.
 #[derive(Debug)]
@@ -69,6 +106,8 @@ pub struct Projector {
     name: &'static str,
     handle: Handle,
     at: &'static str,
+    revision: i32,
+    clear: Option<Clear>,
 }
 
 impl Projector {
@@ -76,11 +115,30 @@ impl Projector {
     /// where its `#[projector]` is, as `src/sales.rs:12`.
     #[must_use]
     pub const fn new(name: &'static str, handle: Handle, at: &'static str) -> Self {
-        Self { name, handle, at }
+        Self {
+            name,
+            handle,
+            at,
+            revision: FIRST_REVISION,
+            clear: None,
+        }
+    }
+
+    /// The projector at the revision `revision`, whose tables `clear` clears before Sourcery replays
+    /// the events of a tenant.
+    #[must_use]
+    pub const fn replays(mut self, revision: i32, clear: Clear) -> Self {
+        self.revision = revision;
+        self.clear = Some(clear);
+        self
     }
 
     pub(crate) const fn name(&self) -> &'static str {
         self.name
+    }
+
+    pub(crate) const fn revision(&self) -> i32 {
+        self.revision
     }
 }
 
@@ -140,9 +198,14 @@ pub fn recorded<'a, T: Takes<'a>>(recorded: &'a Recorded) -> T {
     T::from_recorded(recorded)
 }
 
-/// Reads the event of the stored name `name` and the payload `payload` into the event set `E`,
-/// and starts the handler `handler` on it, as `#[projector]` writes it.
-pub fn handled<'a, E, H, F, R>(name: &str, payload: serde_json::Value, handler: H) -> Handled<'a>
+/// Reads the event of the stored name `name`, the shape `shape`, and the payload `payload` into
+/// the event set `E`, and starts the handler `handler` on it, as `#[projector]` writes it.
+pub fn handled<'a, E, H, F, R>(
+    name: &str,
+    shape: i32,
+    payload: serde_json::Value,
+    handler: H,
+) -> Handled<'a>
 where
     E: EventSet,
     H: FnOnce(E) -> F,
@@ -157,7 +220,10 @@ where
              each event in the projector's event set the stored name of an aggregate's event"
         );
     }
-    Some(E::from_stored(name, payload)?.map(|event| -> Handling<'a> {
+    let Some(read) = E::from_stored(name, shape, payload) else {
+        return E::NAMES.contains(&name).then_some(Err(Unread::Shape));
+    };
+    Some(read.map_err(Unread::Payload).map(|event| -> Handling<'a> {
         let handling = handler(event);
         Box::pin(async move { handling.await.result() })
     }))
@@ -185,7 +251,7 @@ pub fn projectors() -> Result<Vec<&'static Projector>, Error> {
     Ok(all)
 }
 
-fn find(name: &str) -> Result<&'static Projector, Error> {
+pub(crate) fn find(name: &str) -> Result<&'static Projector, Error> {
     projectors()?
         .into_iter()
         .find(|projector| projector.name == name)
@@ -232,8 +298,13 @@ pub enum Ended {
     /// tenant that was deleted has none.
     NoHead,
     /// The checkpoint is building, and too many events follow it for a visit of the tenant. The
-    /// builder runs the projector on them.
+    /// builder runs the projector on them. Or the projector replays, and the tenant has too many
+    /// events for a visit.
     Building,
+    /// The checkpoint has a higher revision than the program's projector, or a replay was asked for
+    /// and the program's projector has no `clear`. A newer version of the program runs too, or ran
+    /// before. The run changed nothing.
+    NewerRevision,
 }
 
 enum Round {
@@ -257,6 +328,7 @@ enum Batch {
         cut: bool,
     },
     NotInOrder(Error),
+    NewerRevision(i64),
     Ended(Ended),
     Waits(i64),
 }
@@ -280,10 +352,21 @@ pub(crate) struct Part {
 struct Seen {
     start: Option<i64>,
     failed: Option<u64>,
+    replays: bool,
     hold: Hold,
 }
 
-type CheckpointRow = (i64, Option<Uuid>, i32, Option<i64>, bool, Option<i64>, i64);
+type CheckpointRow = (
+    i64,
+    Option<Uuid>,
+    i32,
+    Option<i64>,
+    bool,
+    Option<i64>,
+    Option<i32>,
+    Option<i32>,
+    i64,
+);
 
 struct Checkpoint {
     position: i64,
@@ -292,6 +375,8 @@ struct Checkpoint {
     next_attempt_at: Option<i64>,
     stopped: bool,
     building: bool,
+    replays: Option<Clear>,
+    newer: bool,
     clock: i64,
 }
 
@@ -321,13 +406,17 @@ struct Checkpoint {
 ///
 /// It runs a building checkpoint too. The round that reads the last event ends the build.
 ///
+/// A checkpoint of a lower revision than the projector's replays. Its first round runs `clear`, then
+/// the handler on the first events of the order, and moves the checkpoint there with the new
+/// revision. When that round fails, none of it commits, and the failure counts for the new revision.
+///
 /// # Errors
 ///
 /// [`Error::ProjectorInTransaction`] inside a transaction, [`Error::UnknownProjector`],
 /// [`Error::SameProjectorName`], an error of the scope, [`Error::TenantUnreachable`] when the
-/// tenancy package's hold doesn't let a transaction commit, or the database's error, as when the
-/// insert of the checkpoint waits past the lock wait timeout. Each round that fails changes
-/// nothing.
+/// tenancy package's hold doesn't let a transaction commit, [`Error::NotMigrated`], or the
+/// database's error, as when the insert of the checkpoint waits past the lock wait timeout. Each
+/// round that fails changes nothing.
 pub async fn run(projector: &str, limits: Limits) -> laravel::Result<Ran> {
     Ok(run_in(projector, limits, Lane::Run).await?.ran)
 }
@@ -410,14 +499,14 @@ pub(crate) async fn run_in(projector: &str, limits: Limits, lane: Lane) -> larav
 /// [`Error::SameProjectorName`], an error of the scope, [`Error::TenantUnreachable`] when the
 /// tenancy package's hold doesn't let the update commit, or the database's error.
 pub async fn restart(projector: &str) -> laravel::Result<()> {
-    clear(projector, false).await
+    clear(find(projector)?, false).await?;
+    Ok(())
 }
 
-/// Moves the checkpoint of the projector with the stored name `projector` for the tenant to
-/// position 0, and clears its failure and its stop, so that its next run handles each event of
-/// the tenant from the first. It changes no table of the projector. A later release replays
-/// projectors with it. A tenant without a checkpoint keeps none. The checkpoint is building from
-/// then on, so the builder runs those events.
+/// Asks for a replay of the projector with the stored name `projector` for the tenant, and clears
+/// its failure and its stop. It changes no table of the projector: the first round of the replay
+/// clears them. A tenant without a checkpoint keeps none, and then the call returns `false`. The
+/// checkpoint is in the list of the builder from then on, so the builder replays it.
 ///
 /// It updates the checkpoint, so it waits for a round that holds the checkpoint to end. When it
 /// updated the checkpoint, the tenancy package's hold is the last statement of its transaction,
@@ -434,22 +523,32 @@ pub async fn restart(projector: &str) -> laravel::Result<()> {
 ///
 /// [`Error::ProjectorInTransaction`] inside a transaction, [`Error::UnknownProjector`],
 /// [`Error::SameProjectorName`], an error of the scope, [`Error::TenantUnreachable`] when the
-/// tenancy package's hold doesn't let the update commit, or the database's error.
-pub async fn start_over(projector: &str) -> laravel::Result<()> {
-    clear(projector, true).await
+/// tenancy package's hold doesn't let the update commit, [`Error::NoClear`],
+/// [`Error::NotMigrated`], or the database's error.
+pub async fn replay(projector: &str) -> laravel::Result<bool> {
+    clear(replayable(projector)?, true).await
 }
 
-async fn clear(projector: &str, from_0: bool) -> laravel::Result<()> {
+pub(crate) fn replayable(projector: &str) -> Result<&'static Projector, Error> {
+    let projector = find(projector)?;
+    if projector.clear.is_none() {
+        return Err(Error::NoClear {
+            projector: projector.name,
+        });
+    }
+    Ok(projector)
+}
+
+async fn clear(projector: &'static Projector, replays: bool) -> laravel::Result<bool> {
     if db::in_transaction()? {
         return Err(Error::ProjectorInTransaction.into());
     }
-    let projector = find(projector)?;
     let tenant = Tenant::current(Work::Projector(projector.name))?;
     let tenant = tenant.as_str();
     let mut attempt = 1;
     loop {
         let mut hold = Hold::default();
-        let done = cleared(projector, tenant, from_0, &mut hold).await;
+        let done = cleared(projector, tenant, replays, &mut hold).await;
         match hold.after(done) {
             Err(error) if ended_the_transaction(&error) && attempt < CLEAR_ATTEMPTS => {
                 attempt += 1;
@@ -462,29 +561,22 @@ async fn clear(projector: &str, from_0: bool) -> laravel::Result<()> {
 async fn cleared(
     projector: &Projector,
     tenant: &str,
-    from_0: bool,
+    replays: bool,
     hold: &mut Hold,
-) -> laravel::Result<()> {
+) -> laravel::Result<bool> {
     db::transaction(async |_| {
         let checkpoint = || {
             db::table(CHECKPOINTS)
                 .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name))
         };
-        let cleared = values! {
-            attempts: 0_i32,
-            last_error: None::<String>,
-            next_attempt_at: None::<i64>,
-            stopped: false,
-        };
         let now = clock(db::default_connection()?.driver());
-        let updated = if from_0 {
-            let from_0 = cleared
-                .set("position", 0_i64)
-                .set("event_id", None::<Uuid>)
+        let updated = if replays {
+            let replays = without_a_failure()
+                .set("revision", ASKED_TO_REPLAY)
                 .set("building_since", now);
-            checkpoint().update(from_0).await?
+            order::migrated(checkpoint().update(replays).await)?
         } else {
-            let updated = checkpoint().update(cleared).await?;
+            let updated = checkpoint().update(without_a_failure()).await?;
             checkpoint()
                 .filter(col("building_since").is_not_null())
                 .update(Values::new().set("building_since", now))
@@ -495,9 +587,18 @@ async fn cleared(
             hold.last(tenant, Work::Projector(projector.name), false)
                 .await?;
         }
-        Ok(())
+        Ok(updated > 0)
     })
     .await
+}
+
+fn without_a_failure() -> Values {
+    values! {
+        attempts: 0_i32,
+        last_error: None::<String>,
+        next_attempt_at: None::<i64>,
+        stopped: false,
+    }
 }
 
 async fn first_round(
@@ -520,7 +621,7 @@ async fn first_round(
     if !none || exists(tenant, projector.name).await? {
         return Ok(Some(first));
     }
-    match unless_busy(create(tenant, projector.name, lane).await, Created::Busy)? {
+    match unless_busy(create(tenant, projector, lane).await, Created::Busy)? {
         Created::Busy => Ok(None),
         Created::NoHead => Ok(Some(Round::Ended {
             events: 0,
@@ -561,12 +662,12 @@ async fn round(
             round_of(projector, tenant, limit, expected, lane, &mut seen).await
         })
         .await;
-        let ended = |end, wait| Round::Ended {
+        let ended = |end, wait, cause| Round::Ended {
             events: moved,
             end,
             wait,
             failure: None,
-            cause: None,
+            cause,
         };
         let error = match unless_busy(seen.hold.answer(done)?, Batch::Ended(Ended::Busy)) {
             Ok(Batch::Handled {
@@ -592,15 +693,20 @@ async fn round(
             }
             Ok(Batch::NotInOrder(report)) => {
                 laravel::report(report);
-                return Ok(ended(Ended::Stopped, 0));
+                return Ok(ended(Ended::Stopped, 0, None));
+            }
+            Ok(Batch::NewerRevision(position)) => {
+                let cause = Some((Cause::NewerRevision, position));
+                let wait = LONGEST_WAIT_MILLISECONDS;
+                return Ok(ended(Ended::NewerRevision, wait, cause));
             }
             Ok(Batch::Ended(end)) => {
                 if let (Ended::Held, Some((position, error))) = (end, unknown) {
                     unknown_commit(projector, tenant, position, error);
                 }
-                return Ok(ended(end, 0));
+                return Ok(ended(end, 0, None));
             }
-            Ok(Batch::Waits(wait)) => return Ok(ended(Ended::Waits, wait)),
+            Ok(Batch::Waits(wait)) => return Ok(ended(Ended::Waits, wait, None)),
             Err(error) => error,
         };
         let Some(start) = seen.start else {
@@ -609,12 +715,12 @@ async fn round(
         let failed = Failed::of(error, driver, &connection, opened.elapsed())?;
         let stop = failed.stops == Stops::Now;
         match seen.failed {
-            Some(before) if before > 0 => {
+            Some(before) if before > 0 && !seen.replays => {
                 limit = before;
                 expected = Some(start);
                 failure = Some(failed);
             }
-            None if !stop && limit > 1 => {
+            None if !stop && limit > 1 && !seen.replays => {
                 limit = 1;
                 expected = Some(start);
                 failure = None;
@@ -691,15 +797,24 @@ async fn round_of(
     seen: &mut Seen,
 ) -> laravel::Result<Batch> {
     order::first_of_round().await?;
-    let Some(checkpoint) = lock(tenant, projector.name, false).await? else {
+    let Some(checkpoint) = lock(tenant, projector, false).await? else {
         return Ok(Batch::Ended(Ended::Held));
     };
+    if checkpoint.newer {
+        return Ok(Batch::NewerRevision(checkpoint.position));
+    }
     if checkpoint.stopped {
         return Ok(Batch::Ended(Ended::Stopped));
     }
     let start = checkpoint.position;
-    if checkpoint.building {
+    let replays = checkpoint.replays.is_some();
+    if checkpoint.building || replays {
         if lane == Lane::Live && too_far_behind(head(tenant).await?, start) {
+            if !checkpoint.building {
+                let now = clock(db::default_connection()?.driver());
+                let listed = without_a_failure().set("building_since", now);
+                change(tenant, projector, listed, &mut seen.hold).await?;
+            }
             return Ok(Batch::Ended(Ended::Building));
         }
     } else if lane == Lane::Builder {
@@ -711,16 +826,13 @@ async fn round_of(
             tenant: tenant.to_owned(),
             position: start,
         };
-        db::table(CHECKPOINTS)
-            .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name))
-            .update(values! {
-                last_error: bounded(&report.to_string()).as_str(),
-                stopped: true,
-            })
-            .await?;
-        seen.hold
-            .last(tenant, Work::Projector(projector.name), false)
-            .await?;
+        let stopped = values! {
+            attempts: i32::try_from(checkpoint.attempts)?,
+            last_error: bounded(&report.to_string()).as_str(),
+            stopped: true,
+            failed_revision: projector.revision,
+        };
+        change(tenant, projector, stopped, &mut seen.hold).await?;
         return Ok(Batch::NotInOrder(report));
     }
     if lane != Lane::Test && wait_left(checkpoint.next_attempt_at, checkpoint.clock) > 0 {
@@ -729,29 +841,31 @@ async fn round_of(
             checkpoint.clock,
         )));
     }
-    if expected.is_some_and(|expected| expected != start) {
+    if expected.is_some_and(|expected| expected != start || replays) {
         return Ok(Batch::Ended(Ended::Held));
     }
     seen.start = Some(start);
+    seen.replays = replays;
     stop::at_checkpoint(start, checkpoint.attempts);
     let batch = order::read_in(tenant, start, events).await?;
     let short = u64::try_from(batch.len())? < events;
-    let Some(mut last) = batch.first().map(|ordered| (ordered.position, ordered.id)) else {
+    if batch.is_empty() && !replays {
         if checkpoint.building {
-            db::table(CHECKPOINTS)
-                .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name))
-                .update(values! { building_since: None::<i64> })
-                .await?;
-            seen.hold
-                .last(tenant, Work::Projector(projector.name), false)
-                .await?;
+            let live = values! { building_since: None::<i64> };
+            change(tenant, projector, live, &mut seen.hold).await?;
         }
         return Ok(Batch::Handled {
             events: 0,
             position: start,
             cut: false,
         });
-    };
+    }
+    if let Some(clear) = checkpoint.replays {
+        seen.failed = Some(0);
+        cleared_by(clear, projector, tenant).await?;
+        seen.failed = None;
+    }
+    let mut last = (start, checkpoint.event);
     let mut handled = 0;
     let mut cut = false;
     for ordered in batch {
@@ -759,7 +873,7 @@ async fn round_of(
             cut = true;
             break;
         }
-        last = (ordered.position, ordered.id);
+        last = (ordered.position, Some(ordered.id));
         stop::at_event(ordered.position);
         if let Err(error) = handle(projector, tenant, ordered).await {
             seen.failed = Some(handled);
@@ -768,8 +882,8 @@ async fn round_of(
         stop::unless_stopped()?;
         handled += 1;
     }
-    let goes_live = checkpoint.building && (lane == Lane::Live || (short && !cut));
-    move_to(tenant, projector.name, last, goes_live).await?;
+    let goes_live = lane == Lane::Live || (short && !cut);
+    move_to(tenant, projector, last, goes_live, replays).await?;
     seen.hold
         .last(tenant, Work::Projector(projector.name), false)
         .await?;
@@ -780,11 +894,26 @@ async fn round_of(
     })
 }
 
+async fn change(
+    tenant: &str,
+    projector: &Projector,
+    change: Values,
+    hold: &mut Hold,
+) -> laravel::Result<()> {
+    db::table(CHECKPOINTS)
+        .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name))
+        .update(change)
+        .await?;
+    hold.last(tenant, Work::Projector(projector.name), false)
+        .await
+}
+
 async fn move_to(
     tenant: &str,
-    projector: &str,
-    (position, event): (i64, Uuid),
+    projector: &Projector,
+    (position, event): (i64, Option<Uuid>),
     goes_live: bool,
+    replays: bool,
 ) -> laravel::Result<()> {
     let mut checkpoint = values! {
         position: position,
@@ -792,12 +921,19 @@ async fn move_to(
         attempts: 0_i32,
         last_error: None::<String>,
         next_attempt_at: None::<i64>,
+        stopped: false,
     };
+    if replays {
+        checkpoint = checkpoint.set("revision", projector.revision);
+    }
     if goes_live {
         checkpoint = checkpoint.set("building_since", None::<i64>);
+    } else if replays {
+        let now = clock(db::default_connection()?.driver());
+        checkpoint = checkpoint.set("building_since", now);
     }
     db::table(CHECKPOINTS)
-        .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector))
+        .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name))
         .update(checkpoint)
         .await?;
     Ok(())
@@ -805,7 +941,33 @@ async fn move_to(
 
 async fn handle(projector: &Projector, tenant: &str, ordered: Ordered) -> laravel::Result<()> {
     let (event, position) = (ordered.event.clone(), ordered.position);
-    let mut handling = Box::pin(handled_by(projector, tenant, ordered));
+    let handling = Box::pin(handled_by(projector, tenant, ordered));
+    unwound(handling, |message| {
+        Error::ProjectorPanicked {
+            projector: projector.name,
+            event: event.clone(),
+            position,
+            message,
+        }
+        .into()
+    })
+    .await
+}
+
+async fn cleared_by(clear: Clear, projector: &Projector, tenant: &str) -> laravel::Result<()> {
+    unwound(clear(tenant), |message| {
+        laravel::Error::msg(format!(
+            "the `clear` of the projector `{}` panicked: {message}",
+            projector.name
+        ))
+    })
+    .await
+}
+
+async fn unwound(
+    mut handling: Handling<'_>,
+    panicked: impl Fn(String) -> laravel::Error,
+) -> laravel::Result<()> {
     std::future::poll_fn(|context| {
         std::panic::catch_unwind(AssertUnwindSafe(|| handling.as_mut().poll(context)))
             .unwrap_or_else(|panic| {
@@ -815,13 +977,7 @@ async fn handle(projector: &Projector, tenant: &str, ordered: Ordered) -> larave
                     .or_else(|| panic.downcast_ref::<&str>().copied())
                     .unwrap_or("it panicked")
                     .to_owned();
-                Poll::Ready(Err(Error::ProjectorPanicked {
-                    projector: projector.name,
-                    event: event.clone(),
-                    position,
-                    message,
-                }
-                .into()))
+                Poll::Ready(Err(panicked(message)))
             })
     })
     .await
@@ -829,29 +985,39 @@ async fn handle(projector: &Projector, tenant: &str, ordered: Ordered) -> larave
 
 async fn handled_by(projector: &Projector, tenant: &str, ordered: Ordered) -> laravel::Result<()> {
     let recorded = Recorded {
+        id: ordered.id,
         tenant: tenant.to_owned(),
         aggregate: ordered.aggregate,
         stream_id: ordered.stream_id,
         version: ordered.version,
         position: ordered.position,
         appended_at: ordered.appended_at,
+        metadata: ordered.metadata,
     };
-    let handled = (projector.handle)(&ordered.event, ordered.payload, &recorded);
-    if handled.is_some() && !event::of_the_aggregate(&recorded.aggregate, &ordered.event) {
-        return Err(Error::EventOfNoAggregate {
-            projector: projector.name,
-            aggregate: recorded.aggregate.clone(),
-            event: ordered.event,
-            position: ordered.position,
-        }
-        .into());
-    }
+    let shape = event::stored_shape(ordered.shape);
+    let handled = (projector.handle)(&ordered.event, shape, ordered.payload, &recorded);
     match handled {
         None => Ok(()),
+        Some(Err(Unread::Shape)) => Err(Error::NewerShape {
+            aggregate: recorded.aggregate.clone(),
+            event: ordered.event,
+            shape,
+        }
+        .into()),
+        Some(_) if !event::of_the_aggregate(&recorded.aggregate, &ordered.event) => {
+            Err(Error::EventOfNoAggregate {
+                projector: projector.name,
+                aggregate: recorded.aggregate.clone(),
+                event: ordered.event,
+                position: ordered.position,
+            }
+            .into())
+        }
         Some(Ok(handling)) => handling.await,
-        Some(Err(source)) => Err(Error::ProjectorPayload {
+        Some(Err(Unread::Payload(source))) => Err(Error::ProjectorPayload {
             projector: projector.name,
             event: ordered.event,
+            shape,
             position: ordered.position,
             source,
         }
@@ -905,30 +1071,42 @@ async fn record(
     let done = db::transaction(async |_| {
         order::first_of_round().await?;
         let waits = matches!(stops, Stops::AfterAStop | Stops::Hung);
-        let Some(checkpoint) = lock(tenant, projector.name, waits).await? else {
+        let Some(checkpoint) = lock(tenant, projector, waits).await? else {
             return Ok(((Ended::Held, 0), None));
         };
         if checkpoint.stopped {
             return Ok(((Ended::Stopped, 0), None));
         }
-        if checkpoint.position != after {
+        if checkpoint.newer || checkpoint.position != after {
             return Ok(((Ended::Held, 0), None));
         }
         let attempts = checkpoint.attempts + 1;
         let stopped = match stops {
             Stops::Now | Stops::Hung => true,
             Stops::After | Stops::AfterAStop => attempts >= MOST_ATTEMPTS,
-            Stops::Never => false,
+            Stops::Never | Stops::NotBeforeTheDeploy => false,
         };
-        let error = bounded(&failure);
+        let error = if checkpoint.replays.is_some() {
+            bounded(&format!(
+                "the first round of the replay failed, so the tables stay as they were: {failure}"
+            ))
+        } else {
+            bounded(&failure)
+        };
+        let mut failed = values! {
+            attempts: i32::try_from(attempts)?,
+            last_error: error.as_str(),
+            next_attempt_at: checkpoint.clock + wait(attempts),
+            stopped: stopped,
+            failed_revision: projector.revision,
+        };
+        if checkpoint.replays.is_some() {
+            let listed = (!stopped).then_some(checkpoint.clock);
+            failed = failed.set("building_since", listed);
+        }
         db::table(CHECKPOINTS)
             .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name))
-            .update(values! {
-                attempts: i32::try_from(attempts)?,
-                last_error: error.as_str(),
-                next_attempt_at: checkpoint.clock + wait(attempts),
-                stopped: stopped,
-            })
+            .update(failed)
             .await?;
         hold.last(tenant, Work::Projector(projector.name), false)
             .await?;
@@ -963,6 +1141,9 @@ enum Fault {
 }
 
 fn fault(error: &laravel::Error, driver: Driver, connection: &str, open: Duration) -> Fault {
+    if matches!(error.downcast_ref::<Error>(), Some(Error::NotMigrated)) {
+        return Fault::Outage;
+    }
     if !of_the_environment(error, driver) {
         return Fault::Handler;
     }
@@ -1011,6 +1192,7 @@ enum Stops {
     AfterAStop,
     Hung,
     Never,
+    NotBeforeTheDeploy,
 }
 
 fn cause(idle: bool, stops: Stops) -> Option<Cause> {
@@ -1026,11 +1208,10 @@ fn counted_at(cause: Option<Cause>, end: Ended, position: i64) -> Option<(Cause,
 }
 
 fn stops(error: &laravel::Error, driver: Driver) -> Stops {
-    if matches!(
-        error.downcast_ref::<Error>(),
-        Some(Error::Gap { .. } | Error::EventOfNoAggregate { .. })
-    ) {
-        return Stops::Now;
+    match error.downcast_ref::<Error>() {
+        Some(Error::Gap { .. } | Error::EventOfNoAggregate { .. }) => return Stops::Now,
+        Some(Error::NewerShape { .. }) => return Stops::NotBeforeTheDeploy,
+        _ => {}
     }
     let lock_wait = error
         .downcast_ref::<DatabaseError>()
@@ -1072,22 +1253,27 @@ fn unless_busy<T>(done: laravel::Result<T>, busy: T) -> laravel::Result<T> {
 
 pub(crate) async fn stopped_at(projector: &'static str) -> laravel::Result<Error> {
     let tenant = Tenant::current(Work::Projector(projector))?;
-    let row: Option<(i64, i32, Option<String>)> = db::table(CHECKPOINTS)
-        .select(["position", "attempts", "last_error"])
+    let row: Option<(i64, i32, Option<String>, Option<i32>)> = db::table(CHECKPOINTS)
+        .select(["position", "attempts", "last_error", "revision"])
         .filter(col(COLUMN).eq(tenant.as_str()) & col("projector").eq(projector))
         .first()
         .await?;
-    let (position, attempts, error) = row.unwrap_or((0, 0, None));
+    let (position, attempts, error, revision) = row.unwrap_or_default();
+    let replays = revision.unwrap_or(FIRST_REVISION) < find(projector)?.revision;
     Ok(Error::ProjectorStopped {
         projector,
         tenant: tenant.as_str().to_owned(),
-        position,
+        position: if replays { 0 } else { position },
         attempts: u32::try_from(attempts)?,
         error: error.unwrap_or_default(),
     })
 }
 
-async fn lock(tenant: &str, projector: &str, waits: bool) -> laravel::Result<Option<Checkpoint>> {
+async fn lock(
+    tenant: &str,
+    projector: &Projector,
+    waits: bool,
+) -> laravel::Result<Option<Checkpoint>> {
     let clock = clock(db::default_connection()?.driver());
     let checkpoint = db::table(CHECKPOINTS)
         .select((
@@ -1097,26 +1283,36 @@ async fn lock(tenant: &str, projector: &str, waits: bool) -> laravel::Result<Opt
             "next_attempt_at",
             "stopped",
             "building_since",
+            "revision",
+            "failed_revision",
             clock.alias("clock"),
         ))
-        .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector));
+        .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name));
     let checkpoint = if waits {
         checkpoint.lock_for_update()
     } else {
         checkpoint.skip_locked()
     };
-    let row: Option<CheckpointRow> = checkpoint.first().await?;
-    let Some((position, event, attempts, next_attempt_at, stopped, building_since, clock)) = row
-    else {
+    let row: Option<CheckpointRow> = order::migrated(checkpoint.first().await)?;
+    let Some(row) = row else {
         return Ok(None);
     };
+    let (position, event, attempts, next_attempt_at, stopped, building_since, ..) = row;
+    let (.., revision, failed_revision, clock) = row;
+    let revision = revision.unwrap_or(FIRST_REVISION);
+    let lower = revision < projector.revision;
+    let clear = projector.clear.filter(|_| lower);
+    let replays = clear.is_some();
+    let failed = failed_revision.unwrap_or(revision) == projector.revision;
     Ok(Some(Checkpoint {
-        position,
-        event,
-        attempts: u32::try_from(attempts)?,
-        next_attempt_at,
-        stopped,
+        position: if replays { 0 } else { position },
+        event: event.filter(|_| !replays),
+        attempts: if failed { u32::try_from(attempts)? } else { 0 },
+        next_attempt_at: next_attempt_at.filter(|_| failed),
+        stopped: stopped && failed,
         building: building_since.is_some(),
+        replays: clear,
+        newer: revision > projector.revision || lower && !replays,
         clock,
     }))
 }
@@ -1163,7 +1359,11 @@ enum Created {
     Busy,
 }
 
-async fn create(tenant: &str, projector: &'static str, lane: Lane) -> laravel::Result<Created> {
+async fn create(
+    tenant: &str,
+    projector: &'static Projector,
+    lane: Lane,
+) -> laravel::Result<Created> {
     stop::unless_stopped()?;
     let mut hold = Hold::default();
     let done = db::transaction(async |_| {
@@ -1173,10 +1373,11 @@ async fn create(tenant: &str, projector: &'static str, lane: Lane) -> laravel::R
         }
         let checkpoint = values! {
             tenant_id: tenant,
-            projector: projector,
+            projector: projector.name,
             position: 0_i64,
             attempts: 0_i32,
             stopped: false,
+            revision: projector.revision,
         };
         let waits_for_the_builder = lane == Lane::Live && too_far_behind(head, 0);
         let checkpoint = if waits_for_the_builder || lane == Lane::Builder {
@@ -1185,8 +1386,9 @@ async fn create(tenant: &str, projector: &'static str, lane: Lane) -> laravel::R
         } else {
             checkpoint
         };
-        db::table(CHECKPOINTS).insert(checkpoint).await?;
-        hold.last(tenant, Work::Projector(projector), false).await?;
+        order::migrated(db::table(CHECKPOINTS).insert(checkpoint).await)?;
+        hold.last(tenant, Work::Projector(projector.name), false)
+            .await?;
         Ok(if waits_for_the_builder {
             Created::Building
         } else {
@@ -1444,6 +1646,7 @@ mod tests {
         assert_eq!(other.cause, None);
         assert_eq!(cause(false, Stops::Never), Some(Cause::LockWait));
         assert_eq!(cause(false, Stops::Now), None);
+        assert_eq!(cause(false, Stops::NotBeforeTheDeploy), None);
 
         for end in [Ended::Waits, Ended::Stopped] {
             assert_eq!(counted_at(idle.cause, end, 4), Some((Cause::Idle, 4)));

@@ -2991,7 +2991,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-sourcery"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "inventory",
  "laravel-rust",
@@ -3009,7 +3009,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-sourcery-compile-errors"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "laravel-rust",
  "redhaven-sourcery",
@@ -3018,7 +3018,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-sourcery-macros"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3027,7 +3027,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-sourcery-with-tenantry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "laravel-rust",
  "redhaven-sourcery",

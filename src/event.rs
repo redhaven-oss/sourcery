@@ -113,6 +113,99 @@ use serde::de::DeserializeOwned;
 ///     note: String,
 /// }
 /// ```
+///
+/// # A struct that changes
+///
+/// A stored event never changes. So the struct of an event reads each payload that it stored.
+///
+/// A serde attribute is enough when it can read the old payloads too:
+///
+/// - A new field that has a value for the old events: `#[serde(default)]`.
+/// - A renamed field: `#[serde(alias = "...")]` with the old name.
+///
+/// A process that runs the old struct reads the new payloads with that struct. It ignores a new
+/// field, and it fails at a renamed one. So a new shape is the safer way to rename a field while
+/// both versions of the program run.
+///
+/// Another change needs a new shape, as a field with another type or another meaning does. Keep the
+/// old struct under another name, name it in `from`, and write the conversion:
+///
+/// ```
+/// use redhaven_sourcery::{Event, EventSet};
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Serialize, Deserialize, Debug, PartialEq)]
+/// struct Money {
+///     cents: u64,
+///     currency: String,
+/// }
+///
+/// #[derive(Event, Serialize, Deserialize)]
+/// #[event(name = "order.placed")]
+/// struct OrderPlacedV1 {
+///     total: u64,
+/// }
+///
+/// #[derive(Event, Serialize, Deserialize, Debug, PartialEq)]
+/// #[event(name = "order.placed", from = OrderPlacedV1)]
+/// struct OrderPlaced {
+///     total: Money,
+/// }
+///
+/// impl From<OrderPlacedV1> for OrderPlaced {
+///     fn from(old: OrderPlacedV1) -> Self {
+///         Self {
+///             total: Money { cents: old.total, currency: "EUR".to_owned() },
+///         }
+///     }
+/// }
+///
+/// #[derive(EventSet, Debug, PartialEq)]
+/// enum OrderEvent {
+///     Placed(OrderPlaced),
+/// }
+///
+/// let old = serde_json::json!({ "total": 2500 });
+/// let read = OrderEvent::from_stored("order.placed", 1, old).transpose()?;
+/// let total = Money { cents: 2500, currency: "EUR".to_owned() };
+/// assert_eq!(read, Some(OrderPlaced { total }.into()));
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+///
+/// The shapes of an event have numbers. A struct without `from` has the shape 1. A struct with
+/// `from` has the next shape after the struct that it names. So the next change names `OrderPlaced`
+/// of today, under a new name, in `from`, and each older struct stays as it is.
+///
+/// Sourcery stores the number of the shape with each event. When it reads an event of an older
+/// shape, it reads the payload into the struct of that shape, and converts it through each `From`
+/// up to today's struct. It does so on each read, and the stored event stays as it is. Aggregates
+/// and projectors get today's struct alone, so each event set names today's struct alone. A
+/// conversion can run many times for one event, so it does nothing but convert.
+///
+/// An old struct stays in the code for as long as an event of its shape is stored. Never change what
+/// it reads.
+///
+/// Each process runs Sourcery 0.2 or later before the first event changes its shape. Sourcery 0.1
+/// doesn't read the number of the shape, so it reads a newer payload with the old struct. During the
+/// deploy of a new shape, a process that runs the old version of the program refuses the events of
+/// the new shape. There, [`state`](crate::Stream::state) and [`execute`](crate::Stream::execute) on
+/// a stream with such an event return [`Error::NewerShape`](crate::Error::NewerShape), and a
+/// projector waits at the event until a process of the new version runs it. The same goes for a
+/// program that goes back to its old version after the deploy.
+///
+/// An event whose `from` names a struct with another stored name doesn't compile, nor does one
+/// without the `From`, nor one that names itself:
+///
+/// ```compile_fail
+/// use redhaven_sourcery::Event;
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Event, Serialize, Deserialize)]
+/// #[event(name = "order.placed", from = OrderPlaced)]
+/// struct OrderPlaced {
+///     total: u64,
+/// }
+/// ```
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't an event",
     label = "expected an event",
@@ -122,6 +215,49 @@ use serde::de::DeserializeOwned;
 pub trait Event: Serialize + DeserializeOwned + Send + Sync + 'static {
     /// The stored name of the event, such as `"order.placed"`.
     const NAME: &'static str;
+
+    /// The number of the struct's shape: 1, or one more than the shape of the struct in `from`.
+    const SHAPE: i32 = 1;
+
+    /// Reads a payload of the shape `shape` into the struct. It reads an older shape into the
+    /// struct of that shape, by its `Deserialize`, and converts it through each `From`. `None` when
+    /// the struct doesn't know the shape, and then it never reads the payload.
+    ///
+    /// The derive writes it for a struct with `from`. An `impl` by hand with another
+    /// [`SHAPE`](Self::SHAPE) than 1 writes it too: this one reads the struct's own shape alone.
+    ///
+    /// # Errors
+    ///
+    /// `Some` of an error when the payload doesn't deserialize into the struct of its shape.
+    #[must_use]
+    fn from_shape(
+        shape: i32,
+        payload: serde_json::Value,
+    ) -> Option<Result<Self, serde_json::Error>> {
+        (shape == Self::SHAPE).then(|| serde_json::from_value(payload))
+    }
+}
+
+/// The conversion of an event from the struct of its older shape, which `#[event(from = ...)]`
+/// names: its `From`.
+///
+/// An event without it doesn't compile, with a message that names the fix.
+/// `compile-errors/tests/messages.rs` checks the message.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no conversion from its older shape `{Old}`",
+    label = "expected `impl From<{Old}> for {Self}`",
+    note = "write `impl From<{Old}> for {Self}`, which converts each stored event of the older shape"
+)]
+pub trait Converts<Old> {
+    /// The event of today's shape, from the event of the older one.
+    fn converted(old: Old) -> Self;
+}
+
+#[diagnostic::do_not_recommend]
+impl<Old, E: From<Old>> Converts<Old> for E {
+    fn converted(old: Old) -> Self {
+        old.into()
+    }
 }
 
 /// The events of one aggregate: an enum with one variant for each event struct.
@@ -209,6 +345,10 @@ pub trait EventSet: Sized + Send + Sync + 'static {
     /// The stored name of the event that the value holds.
     fn name(&self) -> &'static str;
 
+    /// The number of the shape of the event that the value holds: the
+    /// [`SHAPE`](Event::SHAPE) of its struct.
+    fn shape(&self) -> i32;
+
     /// The payload of the event that the value holds: the event struct as JSON, by its
     /// `Serialize`.
     ///
@@ -235,8 +375,9 @@ pub trait EventSet: Sized + Send + Sync + 'static {
     /// keys aren't text.
     fn payload(&self) -> Result<serde_json::Value, serde_json::Error>;
 
-    /// Builds the event with the stored name `name` from its payload, by its `Deserialize`.
-    /// `None` when no event of the set has the stored name.
+    /// Builds the event with the stored name `name` from its payload of the shape `shape`, by
+    /// [`Event::from_shape`]. `None` when no event of the set has the stored name, or when that
+    /// event doesn't know the shape. [`NAMES`](Self::NAMES) says which.
     ///
     /// ```
     /// # use redhaven_sourcery::{Event, EventSet};
@@ -252,22 +393,26 @@ pub trait EventSet: Sized + Send + Sync + 'static {
     /// # }
     /// let payload = serde_json::json!({ "total": 2500 });
     ///
-    /// let event = OrderEvent::from_stored("order.placed", payload.clone());
+    /// let event = OrderEvent::from_stored("order.placed", 1, payload.clone());
     /// assert_eq!(event.transpose()?, Some(OrderPlaced { total: 2500 }.into()));
-    /// assert!(OrderEvent::from_stored("order.refunded", payload).is_none());
+    /// assert!(OrderEvent::from_stored("order.refunded", 1, payload.clone()).is_none());
+    /// assert!(OrderEvent::from_stored("order.placed", 2, payload).is_none());
     /// # Ok::<(), serde_json::Error>(())
     /// ```
     ///
     /// # Errors
     ///
-    /// `Some` of an error when the payload doesn't deserialize into the event's struct.
+    /// `Some` of an error when the payload doesn't deserialize into the event's struct of the
+    /// shape.
     fn from_stored(
         name: &str,
+        shape: i32,
         payload: serde_json::Value,
     ) -> Option<Result<Self, serde_json::Error>>;
 }
 
-/// Whether two stored names are the same. It runs at compile time, in the check of `EventSet`.
+/// Whether two stored names are the same. It runs at compile time, in the checks of `Event` and
+/// `EventSet`.
 #[must_use]
 pub const fn same_name(a: &str, b: &str) -> bool {
     let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
@@ -278,6 +423,10 @@ pub const fn same_name(a: &str, b: &str) -> bool {
         (a, b) = (rest_a, rest_b);
     }
     a.is_empty() && b.is_empty()
+}
+
+pub(crate) fn stored_shape(shape: Option<i32>) -> i32 {
+    shape.unwrap_or(1)
 }
 
 pub(crate) const fn named_for(aggregate: &str, names: &[&str]) -> bool {

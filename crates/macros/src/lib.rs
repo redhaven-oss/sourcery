@@ -26,15 +26,19 @@
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as Tokens;
-use quote::{quote, quote_spanned};
-use syn::parse::{ParseStream, Parser};
+use quote::{ToTokens, quote, quote_spanned};
+use syn::parse::{Parse, ParseStream, Parser};
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{
-    Data, DeriveInput, Fields, FnArg, Ident, ItemFn, LitStr, ReturnType, Token, Type, Variant,
+    Data, DeriveInput, Fields, FnArg, Ident, ItemFn, LitInt, LitStr, Path, ReturnType, Token, Type,
+    Variant,
 };
 
 const TAKES_NAME: &str = "`#[event]` takes the stored name of the event, as in \
-                          `#[event(name = \"order.placed\")]`";
+                          `#[event(name = \"order.placed\")]`, and the struct of its older shape \
+                          when the event has one, as in `#[event(name = \"order.placed\", from = \
+                          OrderPlacedV1)]`";
 
 const LONGEST_NAME: usize = 128;
 
@@ -43,6 +47,10 @@ const LONGEST_NAME: usize = 128;
 /// The struct takes its stored name in `#[event(name = "order.placed")]`. The name is required,
 /// and it has 1 to 128 characters. The stored name never comes from the name of the struct or
 /// from its path. One stored name names one type, so an event has no generic parameters.
+///
+/// A struct that changed its shape names the struct of its older shape, as in
+/// `#[event(name = "order.placed", from = OrderPlacedV1)]`. The older struct is an event with the
+/// same stored name, and the event has a `From` of it.
 #[proc_macro_derive(Event, attributes(event))]
 pub fn derive_event(input: TokenStream) -> TokenStream {
     expand(event_of(input.into()))
@@ -66,6 +74,11 @@ pub fn derive_event_set(input: TokenStream) -> TokenStream {
 /// projector handles, then a `&redhaven_sourcery::Recorded`, and returns `laravel::Result<()>`.
 /// It may have lifetime parameters, and no other generic parameter. It is outside each `impl`:
 /// an `impl` holds no item that adds the projector to the program.
+///
+/// `#[projector(name = "sales", revision = 2, clear = clear_sales)]` replays the projector for each
+/// tenant that has its tables from a lower revision. The revision is an integer from 1, and 1
+/// without the argument. `clear` is an `async fn(tenant: &str) -> laravel::Result<()>` that deletes
+/// the tenant's rows of the projector's tables. A revision over 1 without `clear` doesn't compile.
 #[proc_macro_attribute]
 pub fn projector(attribute: TokenStream, item: TokenStream) -> TokenStream {
     expand(projector_of(attribute.into(), item.into()))
@@ -94,30 +107,82 @@ fn event_of(input: Tokens) -> syn::Result<Tokens> {
         );
         return Err(syn::Error::new(event.generics.span(), message));
     }
-    let name = name_of(&event)?;
+    let (name, from) = name_of(&event)?;
+    let shape = from.as_ref().map(|old| shape_after(ident, old));
+    let check = from.as_ref().map(|old| same_event(ident, old));
 
     Ok(quote! {
         impl ::redhaven_sourcery::Event for #ident {
             const NAME: &'static str = #name;
+            #shape
         }
+
+        #check
     })
 }
 
-fn name_of(event: &DeriveInput) -> syn::Result<LitStr> {
+fn shape_after(event: &Ident, old: &Path) -> Tokens {
+    let json = quote!(::redhaven_sourcery::__private::serde_json);
+    let converted = quote_spanned! {old.span()=>
+        <#old as ::redhaven_sourcery::Event>::from_shape(shape, payload).map(|read| {
+            read.map(<#event as ::redhaven_sourcery::__private::Converts<#old>>::converted)
+        })
+    };
+    quote! {
+        const SHAPE: i32 = <#old as ::redhaven_sourcery::Event>::SHAPE + 1;
+
+        fn from_shape(
+            shape: i32,
+            payload: #json::Value,
+        ) -> ::core::option::Option<::core::result::Result<Self, #json::Error>> {
+            if shape == <Self as ::redhaven_sourcery::Event>::SHAPE {
+                return ::core::option::Option::Some(#json::from_value(payload));
+            }
+            #converted
+        }
+    }
+}
+
+fn same_event(event: &Ident, old: &Path) -> Tokens {
+    let old_event = shown(old);
+    let message = format!(
+        "`{event}` and its older shape `{old_event}` have different stored names, and the shapes \
+         of one event have one. Give both the same name in `#[event(name = \"...\")]`"
+    );
+    quote_spanned! {old.span()=>
+        const _: () = ::core::assert!(
+            ::redhaven_sourcery::__private::same_name(
+                <#old as ::redhaven_sourcery::Event>::NAME,
+                <#event as ::redhaven_sourcery::Event>::NAME,
+            ),
+            "{}",
+            #message,
+        );
+    }
+}
+
+fn name_of(event: &DeriveInput) -> syn::Result<(LitStr, Option<Path>)> {
     let ident = &event.ident;
-    let mut name = None;
+    let mut found = None;
     let attributes = event.attrs.iter();
     for attribute in attributes.filter(|attribute| attribute.path().is_ident("event")) {
-        let found = attribute
-            .parse_args_with(|input: ParseStream| {
-                let key: Ident = input.parse()?;
-                input.parse::<Token![=]>()?;
-                Ok((key, input.parse::<LitStr>()?))
-            })
-            .ok()
-            .filter(|(key, _)| key == "name")
+        let mut name = None;
+        let mut from: Option<Path> = None;
+        let parsed = attribute.parse_nested_meta(|meta| {
+            if meta.path.is_ident("name") && name.is_none() {
+                name = Some(meta.value()?.parse::<LitStr>()?);
+                return Ok(());
+            }
+            if meta.path.is_ident("from") && from.is_none() {
+                from = Some(meta.value()?.parse()?);
+                return Ok(());
+            }
+            Err(meta.error(TAKES_NAME))
+        });
+        let name = name
+            .filter(|_| parsed.is_ok())
             .ok_or_else(|| syn::Error::new(attribute.span(), TAKES_NAME))?;
-        if name.replace(found.1).is_some() {
+        if found.replace((name, from)).is_some() {
             let message = format!(
                 "`{ident}` has two `#[event]` attributes, and an event has one stored name. Keep \
                  one"
@@ -125,7 +190,7 @@ fn name_of(event: &DeriveInput) -> syn::Result<LitStr> {
             return Err(syn::Error::new(attribute.span(), message));
         }
     }
-    let name: LitStr = name.ok_or_else(|| {
+    let (name, from) = found.ok_or_else(|| {
         let message = format!(
             "`{ident}` has no stored name. Add `#[event(name = \"...\")]` above it, such as \
              `#[event(name = \"order.placed\")]`. Sourcery stores the event under that name, and \
@@ -149,8 +214,15 @@ fn name_of(event: &DeriveInput) -> syn::Result<LitStr> {
         );
         return Err(syn::Error::new(name.span(), message));
     }
+    if let Some(old) = from.as_ref().filter(|old| old.is_ident(ident)) {
+        let message = format!(
+            "`{ident}` names itself in `from`, and `from` names the struct of the older shape. \
+             Keep the older struct under another name, and name that one in `from`"
+        );
+        return Err(syn::Error::new(old.span(), message));
+    }
 
-    Ok(name)
+    Ok((name, from))
 }
 
 fn event_set_of(input: Tokens) -> syn::Result<Tokens> {
@@ -181,6 +253,9 @@ fn event_set_of(input: Tokens) -> syn::Result<Tokens> {
     let arms = events.iter().map(|(variant, event)| {
         quote!(Self::#variant(_) => <#event as ::redhaven_sourcery::Event>::NAME,)
     });
+    let shapes = events.iter().map(|(variant, event)| {
+        quote!(Self::#variant(_) => <#event as ::redhaven_sourcery::Event>::SHAPE,)
+    });
     let froms = events.iter().map(|(variant, event)| {
         quote! {
             impl ::core::convert::From<#event> for #ident {
@@ -197,12 +272,13 @@ fn event_set_of(input: Tokens) -> syn::Result<Tokens> {
     let readers = events.iter().map(|(variant, event)| {
         quote! {
             if name == <#event as ::redhaven_sourcery::Event>::NAME {
-                return ::core::option::Option::Some(#json::from_value(payload).map(Self::#variant));
+                return <#event as ::redhaven_sourcery::Event>::from_shape(shape, payload)
+                    .map(|read| read.map(Self::#variant));
             }
         }
     });
     let unknown = if events.is_empty() {
-        quote!(::core::mem::drop((name, payload));)
+        quote!(::core::mem::drop((name, shape, payload));)
     } else {
         Tokens::new()
     };
@@ -218,6 +294,12 @@ fn event_set_of(input: Tokens) -> syn::Result<Tokens> {
                 }
             }
 
+            fn shape(&self) -> i32 {
+                match *self {
+                    #(#shapes)*
+                }
+            }
+
             fn payload(&self) -> ::core::result::Result<#json::Value, #json::Error> {
                 match *self {
                     #(#payloads)*
@@ -226,6 +308,7 @@ fn event_set_of(input: Tokens) -> syn::Result<Tokens> {
 
             fn from_stored(
                 name: &str,
+                shape: i32,
                 payload: #json::Value,
             ) -> ::core::option::Option<::core::result::Result<Self, #json::Error>> {
                 #(#readers)*
@@ -282,7 +365,7 @@ fn distinct(set: &Ident, events: &[(&Ident, &Type)]) -> Tokens {
         .collect()
 }
 
-fn shown(ty: &Type) -> String {
+fn shown(ty: &impl ToTokens) -> String {
     quote!(#ty).to_string().replace(' ', "")
 }
 
@@ -296,7 +379,7 @@ fn projector_of(attribute: Tokens, item: Tokens) -> syn::Result<Tokens> {
         syn::Error::new(error.span(), message)
     })?;
     let ident = &handler.sig.ident;
-    let name = projector_name(attribute, ident)?;
+    let Attribute { name, replays } = projector_attribute(attribute, ident)?;
     if handler.sig.asyncness.is_none() {
         let message = format!("the projector `{ident}` isn't async. Write it as `{SHAPE}`");
         return Err(syn::Error::new(handler.sig.fn_token.span(), message));
@@ -341,10 +424,11 @@ fn projector_of(attribute: Tokens, item: Tokens) -> syn::Result<Tokens> {
         const _: () = {
             fn __redhaven_sourcery_handle<'a>(
                 name: &str,
+                shape: i32,
                 payload: #json::Value,
                 recorded: &'a ::redhaven_sourcery::Recorded,
             ) -> #private::Handled<'a> {
-                #start::<#set, _, _, _>(name, payload, #call,)
+                #start::<#set, _, _, _>(name, shape, payload, #call,)
             }
 
             #private::inventory::submit! {
@@ -353,28 +437,106 @@ fn projector_of(attribute: Tokens, item: Tokens) -> syn::Result<Tokens> {
                     __redhaven_sourcery_handle,
                     ::core::concat!(::core::file!(), ":", ::core::line!()),
                 )
+                #replays
             }
         };
     })
 }
 
-fn projector_name(attribute: Tokens, ident: &Ident) -> syn::Result<LitStr> {
+struct Attribute {
+    name: LitStr,
+    replays: Option<Tokens>,
+}
+
+fn projector_attribute(attribute: Tokens, ident: &Ident) -> syn::Result<Attribute> {
     let takes = format!(
         "`#[projector]` takes the stored name of the projector, as in `#[projector(name = \
-         \"sales\")]`. Sourcery stores the checkpoint of `{ident}` under that name"
+         \"sales\")]`. Sourcery stores the checkpoint of `{ident}` under that name. After the \
+         name, it takes `revision` and `clear`, as in `#[projector(name = \"sales\", revision = \
+         2, clear = clear_sales)]`"
     );
     let span = attribute.span();
     let parsed = (|input: ParseStream| {
-        let key: Ident = input.parse()?;
-        input.parse::<Token![=]>()?;
-        let name: LitStr = input.parse()?;
-        Ok((key, name))
+        let (mut name, mut revision, mut clear) = (None, None, None);
+        for argument in Punctuated::<Argument, Token![,]>::parse_terminated(input)? {
+            let twice = match argument {
+                Argument::Name(value) => name.replace(value).is_some(),
+                Argument::Revision(value) => revision.replace(value).is_some(),
+                Argument::Clear(value) => clear.replace(value).is_some(),
+            };
+            if twice {
+                return Err(input.error("an argument is there twice"));
+            }
+        }
+        Ok((name, revision, clear))
     })
     .parse2(attribute);
-    let name = match parsed {
-        Ok((key, name)) if key == "name" => name,
-        _ => return Err(syn::Error::new(span, takes)),
+    let Ok((Some(name), revision, clear)) = parsed else {
+        return Err(syn::Error::new(span, takes));
     };
+    let name = checked_name(name, ident)?;
+    let number = match &revision {
+        Some(revision) => revision
+            .base10_parse::<i32>()
+            .ok()
+            .filter(|number| *number > 0)
+            .ok_or_else(|| {
+                let message = format!(
+                    "the revision of the projector `{ident}` is an integer from 1 to {}. Raise it \
+                     by 1 to replay the projector, as in `revision = 2`",
+                    i32::MAX
+                );
+                syn::Error::new(revision.span(), message)
+            })?,
+        None => 1,
+    };
+    if let (Some(revision), None, true) = (&revision, &clear, number > 1) {
+        let message = format!(
+            "the projector `{ident}` has the revision {number} and no `clear`, so Sourcery can't \
+             replay it. Write an `async fn clear_{ident}(tenant: &str) -> laravel::Result<()>` that \
+             deletes the tenant's rows of the projector's tables, and name it, as in \
+             `#[projector(name = \"{}\", revision = {number}, clear = clear_{ident})]`",
+            name.value()
+        );
+        return Err(syn::Error::new(revision.span(), message));
+    }
+    let replays = clear.map(|clear| {
+        let start = quote_spanned!(clear.span()=> ::std::boxed::Box::pin(#clear(tenant)));
+        quote! {
+            .replays(#number, {
+                fn __redhaven_sourcery_clear(
+                    tenant: &str,
+                ) -> ::redhaven_sourcery::__private::Handling<'_> {
+                    #start
+                }
+                __redhaven_sourcery_clear
+            })
+        }
+    });
+
+    Ok(Attribute { name, replays })
+}
+
+enum Argument {
+    Name(LitStr),
+    Revision(LitInt),
+    Clear(Path),
+}
+
+impl Parse for Argument {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let key: Ident = input.parse()?;
+        input.parse::<Token![=]>()?;
+        match key.to_string().as_str() {
+            "name" => input.parse().map(Self::Name),
+            "revision" => input.parse().map(Self::Revision),
+            "clear" => input.parse().map(Self::Clear),
+            _ => Err(syn::Error::new(key.span(), "no such argument")),
+        }
+    }
+}
+
+fn checked_name(name: LitStr, ident: &Ident) -> syn::Result<LitStr> {
     let length = name.value().chars().count();
     if length == 0 {
         let message = format!(
@@ -497,6 +659,12 @@ mod tests {
             quote!(#[event(name)]),
             quote!(#[event(name = order)]),
             quote!(#[event(name = "order.placed", other = "x")]),
+            quote!(#[event(name = "order.placed", name = "order.made")]),
+            quote!(#[event(name = "order.placed", from = A, from = B)]),
+            quote!(#[event(name = "order.placed", from = "A")]),
+            quote!(#[event(name = "order.placed", from)]),
+            quote!(#[event(from = OrderPlacedV1)]),
+            quote!(#[event()]),
             quote!(#[event]),
         ] {
             let expanded = error(event_of(quote!(
@@ -506,7 +674,8 @@ mod tests {
             assert_eq!(
                 expanded,
                 "`#[event]` takes the stored name of the event, as in \
-                 `#[event(name = \"order.placed\")]`",
+                 `#[event(name = \"order.placed\")]`, and the struct of its older shape when the \
+                 event has one, as in `#[event(name = \"order.placed\", from = OrderPlacedV1)]`",
                 "for {wrong}",
             );
         }
@@ -519,6 +688,68 @@ mod tests {
             two,
             "`OrderPlaced` has two `#[event]` attributes, and an event has one stored name. Keep \
              one",
+        );
+    }
+
+    #[test]
+    fn an_event_with_an_older_shape_reads_it_and_converts_it() {
+        let expected = quote! {
+            impl ::redhaven_sourcery::Event for OrderPlaced {
+                const NAME: &'static str = "order.placed";
+                const SHAPE: i32 = <old::OrderPlaced as ::redhaven_sourcery::Event>::SHAPE + 1;
+
+                fn from_shape(
+                    shape: i32,
+                    payload: ::redhaven_sourcery::__private::serde_json::Value,
+                ) -> ::core::option::Option<::core::result::Result<
+                    Self,
+                    ::redhaven_sourcery::__private::serde_json::Error
+                >> {
+                    if shape == <Self as ::redhaven_sourcery::Event>::SHAPE {
+                        return ::core::option::Option::Some(
+                            ::redhaven_sourcery::__private::serde_json::from_value(payload)
+                        );
+                    }
+                    <old::OrderPlaced as ::redhaven_sourcery::Event>::from_shape(shape, payload)
+                        .map(|read| {
+                            read.map(
+                                <OrderPlaced as ::redhaven_sourcery::__private::Converts<old::OrderPlaced>>::converted
+                            )
+                        })
+                }
+            }
+
+            const _: () = ::core::assert!(
+                ::redhaven_sourcery::__private::same_name(
+                    <old::OrderPlaced as ::redhaven_sourcery::Event>::NAME,
+                    <OrderPlaced as ::redhaven_sourcery::Event>::NAME,
+                ),
+                "{}",
+                "`OrderPlaced` and its older shape `old::OrderPlaced` have different stored names, and the shapes of one event have one. Give both the same name in `#[event(name = \"...\")]`",
+            );
+        };
+        for attribute in [
+            quote!(#[event(name = "order.placed", from = old::OrderPlaced)]),
+            quote!(#[event(from = old::OrderPlaced, name = "order.placed",)]),
+        ] {
+            let event = text(event_of(quote!(
+                #attribute
+                struct OrderPlaced;
+            )));
+            assert_eq!(event, expected.to_string());
+        }
+    }
+
+    #[test]
+    fn an_event_is_not_its_own_older_shape() {
+        let itself = error(event_of(quote!(
+            #[event(name = "order.placed", from = OrderPlaced)]
+            struct OrderPlaced;
+        )));
+        assert_eq!(
+            itself,
+            "`OrderPlaced` names itself in `from`, and `from` names the struct of the older \
+             shape. Keep the older struct under another name, and name that one in `from`",
         );
     }
 
@@ -575,6 +806,13 @@ mod tests {
                     }
                 }
 
+                fn shape(&self) -> i32 {
+                    match *self {
+                        Self::Placed(_) => <OrderPlaced as ::redhaven_sourcery::Event>::SHAPE,
+                        Self::Shipped(_) => <events::OrderShipped as ::redhaven_sourcery::Event>::SHAPE,
+                    }
+                }
+
                 fn payload(&self) -> ::core::result::Result<
                     ::redhaven_sourcery::__private::serde_json::Value,
                     ::redhaven_sourcery::__private::serde_json::Error
@@ -587,20 +825,19 @@ mod tests {
 
                 fn from_stored(
                     name: &str,
+                    shape: i32,
                     payload: ::redhaven_sourcery::__private::serde_json::Value,
                 ) -> ::core::option::Option<::core::result::Result<
                     Self,
                     ::redhaven_sourcery::__private::serde_json::Error
                 >> {
                     if name == <OrderPlaced as ::redhaven_sourcery::Event>::NAME {
-                        return ::core::option::Option::Some(
-                            ::redhaven_sourcery::__private::serde_json::from_value(payload).map(Self::Placed)
-                        );
+                        return <OrderPlaced as ::redhaven_sourcery::Event>::from_shape(shape, payload)
+                            .map(|read| read.map(Self::Placed));
                     }
                     if name == <events::OrderShipped as ::redhaven_sourcery::Event>::NAME {
-                        return ::core::option::Option::Some(
-                            ::redhaven_sourcery::__private::serde_json::from_value(payload).map(Self::Shipped)
-                        );
+                        return <events::OrderShipped as ::redhaven_sourcery::Event>::from_shape(shape, payload)
+                            .map(|read| read.map(Self::Shipped));
                     }
                     ::core::option::Option::None
                 }
@@ -669,12 +906,13 @@ mod tests {
         let reader = quote! {
             fn from_stored(
                 name: &str,
+                shape: i32,
                 payload: ::redhaven_sourcery::__private::serde_json::Value,
             ) -> ::core::option::Option<::core::result::Result<
                 Self,
                 ::redhaven_sourcery::__private::serde_json::Error
             >> {
-                ::core::mem::drop((name, payload));
+                ::core::mem::drop((name, shape, payload));
                 ::core::option::Option::None
             }
         };
@@ -780,11 +1018,13 @@ mod tests {
             const _: () = {
                 fn __redhaven_sourcery_handle<'a>(
                     name: &str,
+                    shape: i32,
                     payload: ::redhaven_sourcery::__private::serde_json::Value,
                     recorded: &'a ::redhaven_sourcery::Recorded,
                 ) -> ::redhaven_sourcery::__private::Handled<'a> {
                     ::redhaven_sourcery::__private::handled::<Sales, _, _, _>(
                         name,
+                        shape,
                         payload,
                         move |event| sales(event, ::redhaven_sourcery::__private::recorded(recorded)),
                     )
@@ -811,13 +1051,18 @@ mod tests {
         );
         let takes = "`#[projector]` takes the stored name of the projector, as in \
                      `#[projector(name = \"sales\")]`. Sourcery stores the checkpoint of `sales` \
-                     under that name";
+                     under that name. After the name, it takes `revision` and `clear`, as in \
+                     `#[projector(name = \"sales\", revision = 2, clear = clear_sales)]`";
         for wrong in [
             quote!(),
             quote!("sales"),
             quote!(title = "sales"),
             quote!(name = sales),
             quote!(name = "sales", other = "x"),
+            quote!(name = "sales", name = "x"),
+            quote!(name = "sales", revision = "2"),
+            quote!(name = "sales", clear = 1),
+            quote!(revision = 1),
         ] {
             let error = error(projector_of(wrong.clone(), handler.clone()));
             assert_eq!(error, takes, "{wrong}");
@@ -838,6 +1083,57 @@ mod tests {
             "the stored name of the projector `sales` has 129 characters, and a stored name has \
              128 at most, so that a database column holds it. Give the projector a shorter name, \
              as in `#[projector(name = \"sales\")]`"
+        );
+    }
+
+    #[test]
+    fn a_projector_takes_a_revision_from_1_and_one_over_1_needs_a_clear() {
+        let expanded = |attribute| {
+            projector_of(
+                attribute,
+                quote!(
+                    async fn sales(event: Sales, recorded: &Recorded) -> laravel::Result<()> {}
+                ),
+            )
+        };
+        let plain = text(expanded(quote!(name = "sales")));
+        assert_eq!(text(expanded(quote!(name = "sales", revision = 1,))), plain);
+        for (attribute, revision) in [
+            (quote!(name = "sales", clear = tables::clear), quote!(1i32)),
+            (
+                quote!(clear = tables::clear, revision = 2, name = "sales"),
+                quote!(2i32),
+            ),
+        ] {
+            let replays = quote! {
+                .replays(#revision, {
+                    fn __redhaven_sourcery_clear(
+                        tenant: &str,
+                    ) -> ::redhaven_sourcery::__private::Handling<'_> {
+                        ::std::boxed::Box::pin(tables::clear(tenant))
+                    }
+                    __redhaven_sourcery_clear
+                })
+            };
+            let found = text(expanded(attribute));
+            assert!(found.contains(&replays.to_string()), "{found}");
+        }
+
+        for wrong in [quote!(0), quote!(2147483648)] {
+            assert_eq!(
+                error(expanded(
+                    quote!(name = "sales", revision = #wrong, clear = clear)
+                )),
+                "the revision of the projector `sales` is an integer from 1 to 2147483647. Raise \
+                 it by 1 to replay the projector, as in `revision = 2`"
+            );
+        }
+        assert_eq!(
+            error(expanded(quote!(name = "daily", revision = 2))),
+            "the projector `sales` has the revision 2 and no `clear`, so Sourcery can't replay it. \
+             Write an `async fn clear_sales(tenant: &str) -> laravel::Result<()>` that deletes the \
+             tenant's rows of the projector's tables, and name it, as in `#[projector(name = \
+             \"daily\", revision = 2, clear = clear_sales)]`"
         );
     }
 

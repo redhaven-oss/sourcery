@@ -9,8 +9,12 @@
 //! error. It writes nothing. [`fold`] builds the state from events, and [`testing`] tests the
 //! commands.
 //!
+//! Stored events never change, and the struct of an event can. Sourcery converts an old event to
+//! today's struct each time it reads it. [`Event`] says how a struct changes.
+//!
 //! The database keeps each stream, in the table `sourcery_events`. A migration of the application
-//! creates Sourcery's tables with [`create_tables!`], on the database that the migration runs on.
+//! creates Sourcery's tables with [`create_tables!`], on the database that the migration runs on. A
+//! second migration adds columns to them with [`add_event_details!`].
 //! Add [`SourceryServiceProvider`] to the application's providers. Its own migration creates the
 //! tables of the poller, and it runs the step and the projectors in the background.
 //! [`stream`] names a stream. Its [`state`](Stream::state) reads the events, and
@@ -36,6 +40,9 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! Each event carries [`metadata`], such as who acts: the application says it once, with
+//! [`metadata::add`], and a projector reads it with [`Recorded::metadata`].
 //!
 //! Sourcery uses the database driver that the application's `laravel-rust` selects.
 //!
@@ -242,9 +249,9 @@
 //!   ends. The log has a line about the build each hour. [`SourceryServiceProvider`] says how a
 //!   build runs.
 //! - The handler takes an [`EventSet`] of the events that it handles, of any aggregates, and a
-//!   [`Recorded`]: the tenant, the aggregate, the stream, the version, the position, and the time
-//!   of the event. An event of another stored name passes it, and its payload is never
-//!   deserialized. Sourcery can't tell an event that the projector leaves out on purpose from one
+//!   [`Recorded`]: the tenant, the aggregate, the stream, the version, the position, the time, and
+//!   the [`metadata`] of the event. An event of another stored name passes it, and its payload is
+//!   never deserialized. Sourcery can't tell an event that the projector leaves out on purpose from one
 //!   that it forgot, so it says nothing of either. A payload that doesn't deserialize into its
 //!   struct is a failure of the handler.
 //! - The stored name of an event starts with its aggregate's, as [`Event`] says. So an event that
@@ -283,7 +290,7 @@
 //! - Two projectors of one stored name stop each run with [`Error::SameProjectorName`], before
 //!   any SQL.
 //! - An event that a projector adds to its event set later never reaches it for the positions
-//!   that its checkpoints passed. A later release replays a projector from the first event.
+//!   that its checkpoints passed. Raise the revision of the projector to bring in the old events.
 //!
 //! The poller of [`SourceryServiceProvider`] runs each projector for each tenant with new events,
 //! in the background. In a test, [`testing::project`] runs them.
@@ -320,6 +327,9 @@
 //! - After 10 attempts, about 8 minutes after the first, the projector stops for the tenant.
 //!   Sourcery reports [`Error::ProjectorStopped`] through `laravel::report`, once. The other
 //!   projectors, and the other tenants, run on. The projector stays stopped until it is restarted.
+//! - An event whose shape the program doesn't know is a failure with [`Error::NewerShape`], and
+//!   counts, but it never stops the projector: a newer version of the program appended it, and the
+//!   projector goes on when that version runs. A projector that doesn't name the event passes it.
 //! - A gap in the order stops the projector at once. So does an event whose stored name doesn't
 //!   start with its aggregate's, which only a writer other than Sourcery writes. Only a change of
 //!   the data fixes either, so a later attempt would fail the same way.
@@ -333,6 +343,8 @@
 //!   and SQLite's `SQLITE_FULL`, `SQLITE_IOERR` and `SQLITE_NOMEM`.
 //! - Such a failure counts no attempt only on the round's own connection. A handler's failure on
 //!   another connection, as a database that it can't reach, counts on its event.
+//! - Tables without the columns of [`add_event_details!`] count no attempt: the run returns
+//!   [`Error::NotMigrated`], and goes on once the migration ran.
 //! - A round that sat 10 seconds between statements loses its session on a slot: the database
 //!   ends it. That counts on its event too, with the text "sat 10 s between statements". The
 //!   next round runs on a fresh connection.
@@ -373,8 +385,73 @@
 //! A checkpoint keeps the ID of the event at its position. When the order holds another event
 //! there, or none, the projector stops for the tenant at once. Sourcery reports
 //! [`Error::CheckpointNotInOrder`] through `laravel::report`, once. A writer other than Sourcery
-//! that changes `sourcery_positions` leaves such a checkpoint. Delete the projector's rows of the
-//! tenant, then start the projector over from position 0.
+//! that changes `sourcery_positions` leaves such a checkpoint. Replay the projector for the tenant.
+//!
+//! # Replay
+//!
+//! A replay writes the tables of a projector again, from the first event. Fix the projector, then
+//! raise its revision by 1. After the deploy, Sourcery replays it for each tenant, in the background:
+//!
+//! ```no_run
+//! # use redhaven_sourcery::{Event, EventSet, Recorded, projector};
+//! # use serde::{Deserialize, Serialize};
+//! # #[derive(Event, Serialize, Deserialize)]
+//! # #[event(name = "order.placed")]
+//! # struct OrderPlaced { total: u64 }
+//! # #[derive(EventSet)]
+//! # enum Sales { Placed(OrderPlaced) }
+//! use laravel::db::{self, col};
+//!
+//! #[projector(name = "sales", revision = 2, clear = clear_sales)]
+//! async fn sales(event: Sales, recorded: &Recorded) -> laravel::Result<()> {
+//!     // ...
+//! #   let _ = (event, recorded);
+//!     Ok(())
+//! }
+//!
+//! async fn clear_sales(tenant: &str) -> laravel::Result<()> {
+//!     db::table("daily_sales").filter(col("tenant_id").eq(tenant)).delete().await?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! - The revision is an integer from 1, and 1 without the argument. A revision over 1 needs `clear`.
+//! - `clear` deletes the tenant's rows of each table that the projector writes. The rules of the
+//!   handler hold for it too: it writes through `laravel::db`, on the default connection, and does
+//!   nothing outside the database. It can run more than once.
+//! - The first round of a replay is one transaction. It runs `clear`, then the handler on the first
+//!   200 events at most, and moves the checkpoint there. So the readers of a tenant with 200 events
+//!   or fewer go straight from the old tables to the new ones.
+//! - A tenant with more events has incomplete tables from its first round until its build ends. So
+//!   does a tenant whose first round ran 10 seconds: the round commits the events that it handled.
+//! - Until its first round, a tenant keeps its old tables. A tenant with more than 200 events gets
+//!   no new event in them, because the replay waits for the builder.
+//! - A projector with a new name and new tables avoids both. Its tables fill while the old projector
+//!   goes on. Then move the readers to them, and remove the old projector.
+//! - When `clear` or the handler fails in the first round, nothing of the round commits: the old
+//!   tables stay, also the events before the failing one. The failure counts for the new revision
+//!   from 1, whatever failed before. It waits and stops as any failure does.
+//! - `clear` and the first round have 20 seconds together, and then the visit stops them. A tenant
+//!   with too many rows to delete in that time needs a projector with a new name and new tables.
+//!   Give each table an index that starts with `tenant_id`.
+//! - A replay runs the handler on the old events of each type that the handler names now. That
+//!   includes a type that it didn't name before.
+//! - A process whose projector has a lower revision than the checkpoint leaves the projector alone
+//!   for the tenant. That is an old process during a deploy, or each process after a rollback. It
+//!   writes nothing, and tries again after 5 minutes at most. While it stays so, Sourcery reports
+//!   [`Error::RoundStopped`] with [`Cause::NewerRevision`]. A tenant without new events isn't
+//!   visited, and so isn't reported.
+//! - Before you raise the first revision, each process must run Sourcery 0.2 or later. Sourcery 0.1
+//!   doesn't read the revision, so a process of it goes on writing the new tables with the old
+//!   handler. Make that deploy first, then the one with the revision.
+//!
+//! `laravel sourcery:replay sales` asks for the same replay with no change to the code, as for
+//! damaged tables. It asks for each tenant that has a checkpoint of the projector, or for one with
+//! `--tenant=acme`. It only marks the checkpoints, and the background replays them. When the command
+//! ends early, run it again: a tenant that already replayed then replays once more. The projector
+//! needs `clear`.
+//!
+//! In a test, [`testing::project`] replays too.
 //!
 //! # Tenants
 //!
@@ -386,7 +463,7 @@
 //! a crate doesn't update the lock file, so an application that already has Tenantry can keep an
 //! earlier one when it adds Sourcery. The provider of an earlier Tenantry sets a section of the
 //! application's config, and Sourcery finds the section. Then each [`state`](Stream::state), each
-//! [`execute`](Stream::execute), each run of a projector, its restart and its start over, and each
+//! [`execute`](Stream::execute), each run of a projector, its restart and its replay, and each
 //! step of the order returns [`Error::OldTenantry`], before any SQL.
 //!
 //! An application can call an earlier Tenantry's `run` and never add its provider. The work still
@@ -416,7 +493,7 @@
 //! each of its tables to the tenancy package, so the delete of a tenant deletes the tenant's events
 //! and its order.
 //!
-//! The migration of [`create_tables!`] goes where the tenants' tables go:
+//! The migrations of [`create_tables!`] and [`add_event_details!`] go where the tenants' tables go:
 //!
 //! - With one database for all tenants, in the application's migrations.
 //! - With a database for each tenant, in the tenant migrations, such as the folder
@@ -486,6 +563,7 @@ mod build;
 mod error;
 mod event;
 mod lease;
+pub mod metadata;
 mod order;
 mod poller;
 mod projector;
@@ -504,15 +582,15 @@ pub use self::store::{Executed, Stream, stream};
 
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::event::same_name;
+    pub use crate::event::{Converts, same_name};
     pub use crate::lease::watch_at;
     pub use crate::order::{
         End, LIMITS, Limits, Ordered, Positioned, Round, position, read, round,
     };
     pub use crate::poller::Poller;
     pub use crate::projector::{
-        Ended, Handle, Handled, Handling, Projector, Ran, Returned, Takes, handled, inventory,
-        projectors, recorded, restart, run, start_over,
+        Clear, Ended, Handle, Handled, Handling, Projector, Ran, Returned, Takes, Unread, handled,
+        inventory, projectors, recorded, replay, restart, run,
     };
     pub use crate::queue::{Claimed, Next, Read, claim, finish, read as read_signals};
     pub use crate::stop::Times;

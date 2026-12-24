@@ -21,6 +21,9 @@ const BUSY: u32 = 3;
 /// `redhaven_sourcery::testing::project().await?`. No poller runs in a test, so nothing else
 /// projects the events.
 ///
+/// A projector whose revision is higher than its checkpoint's replays: it runs `clear`, then handles
+/// each event from the first.
+///
 /// It ignores the wait of a failed projector. So a test that fixes the cause and calls `project`
 /// again retries at once. A round that ends busy runs again, 3 times at most.
 ///
@@ -50,6 +53,13 @@ pub async fn project() -> laravel::Result<()> {
                 Ended::Limits | Ended::Waits => {}
                 Ended::Held | Ended::Busy => busy = retried(busy, name)?,
                 Ended::Stopped => return Err(projector::stopped_at(name).await?.into()),
+                Ended::NewerRevision => {
+                    return Err(laravel::Error::msg(format!(
+                        "the checkpoint of the projector `{name}` has a higher revision than the \
+                         projector, or waits for a replay and the projector has no `clear`; give \
+                         the projector the checkpoint's revision and a `clear`"
+                    )));
+                }
             }
         }
     }
