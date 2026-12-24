@@ -228,6 +228,18 @@ pub enum Error {
         /// The error of the serialization.
         source: serde_json::Error,
     },
+    /// A value of [`metadata::add`](crate::metadata::add) doesn't serialize to JSON, so no event
+    /// carries it. Sourcery reports it through `laravel::report`.
+    #[error(
+        "the metadata `{key}` doesn't serialize to JSON: {source}, so no event carries it; add a \
+         value that serializes to JSON, with text as the keys of each map"
+    )]
+    InvalidMetadata {
+        /// The key of the value.
+        key: String,
+        /// The error of the serialization.
+        source: serde_json::Error,
+    },
     /// The step that gives events their positions ran inside a transaction.
     ///
     /// The step runs in transactions of its own. Its lock of the tenant's head is the first
