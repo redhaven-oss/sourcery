@@ -1,0 +1,136 @@
+# Sourcery
+
+Event sourcing for [Laravel for Rust](https://github.com/laravel/rust).
+
+- **Aggregates.** A command reads the state of one stream, and returns new events. Two writers of one stream never overwrite each other.
+- **Projectors.** An `async fn` keeps your tables up to date with the events, in order. Its writes commit once for each event. It runs in the background, in the processes that you already have.
+- **A new projector builds its history** in the background, while the others go on.
+- **Tenants.** With [Tenantry](https://crates.io/crates/redhaven-tenantry), each tenant has its own streams, order, and projections.
+
+It needs `laravel-rust` 0.5 and Rust 1.99. Its tests run on SQLite, PostgreSQL, MySQL, and MariaDB.
+
+## Installation
+
+```toml
+[dependencies]
+laravel-rust = { version = "0.5", features = ["database-postgres"] }
+redhaven-sourcery = "0.1"
+serde = { version = "1", features = ["derive"] }
+```
+
+Your application's `laravel-rust` selects the database driver, and Sourcery uses it.
+
+Add a migration that creates the tables of the events, such as `database/migrations/2026_01_01_000000_create_sourcery_tables.rs`:
+
+```rust,ignore
+redhaven_sourcery::create_tables!();
+```
+
+Add the provider to the application, then run `laravel migrate`:
+
+```rust,ignore
+Application::configure()
+    .with_providers(|providers| {
+        providers.add(redhaven_sourcery::SourceryServiceProvider);
+    })
+```
+
+## Events, commands, and a projector
+
+```rust
+use laravel::db::{self, values};
+use redhaven_sourcery::{Aggregate, Event, EventSet, Recorded, projector};
+use serde::{Deserialize, Serialize};
+
+#[derive(Event, Serialize, Deserialize, Debug, PartialEq)]
+#[event(name = "order.placed")]
+struct OrderPlaced {
+    total: i64,
+}
+
+#[derive(EventSet, Debug, PartialEq)]
+enum OrderEvent {
+    Placed(OrderPlaced),
+}
+
+#[derive(Default)]
+struct Order {
+    placed: bool,
+}
+
+impl Aggregate for Order {
+    const NAME: &'static str = "order";
+    type Event = OrderEvent;
+
+    fn apply(&mut self, event: &OrderEvent) {
+        match event {
+            OrderEvent::Placed(_) => self.placed = true,
+        }
+    }
+}
+
+impl Order {
+    fn place(&self, total: i64) -> laravel::Result<Vec<OrderEvent>> {
+        if self.placed {
+            return Err(laravel::Error::msg("the order is placed already"));
+        }
+        Ok(vec![OrderPlaced { total }.into()])
+    }
+}
+
+/// Keeps the application's table `orders`.
+#[projector(name = "orders")]
+async fn orders(event: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
+    match event {
+        OrderEvent::Placed(placed) => {
+            db::table("orders")
+                .insert(values! {
+                    tenant_id: recorded.tenant.as_str(),
+                    id: recorded.stream_id.as_str(),
+                    total: placed.total,
+                })
+                .await?;
+        }
+    }
+    Ok(())
+}
+```
+
+Run a command from a controller, a job, or anywhere else in the application:
+
+```rust,ignore
+redhaven_sourcery::stream::<Order>(id).execute(|order| order.place(2500)).await?;
+```
+
+A handler writes through `laravel::db`, and does nothing outside the database: no mail, no queued job, no request to another service. A round that fails rolls back, and runs the handler again.
+
+## Tests
+
+No projector runs in the background of a test. Call `project` after the commands:
+
+```rust,ignore
+stream::<Order>("7").execute(|order| order.place(2500)).await?;
+redhaven_sourcery::testing::project().await?;
+assert_eq!(db::table("orders").count().await?, 1);
+```
+
+`redhaven_sourcery::testing::given` tests a command without a database.
+
+## In production
+
+- The web server and the queue workers run the projectors. One process at a time leads, and another takes over when it stops. An application with neither runs `laravel sourcery:work`.
+- `SOURCERY_VISITS` sets how many tenants run at once: 4 by default. On SQLite, one runs at a time.
+- Sourcery reports what needs you through `laravel::report`, and each report names its fix: a projector that failed 10 times and stopped, a handler that runs too long, projections that fall behind, and no process that runs the projectors.
+- `laravel sourcery:restart` starts a stopped projector again.
+
+## Not there yet
+
+- A database for each tenant. Sourcery keeps the events of every tenant in the application's database.
+- A command that replays a projector from the first event. A projector with a new name starts from the first event.
+- Reactors, for mail and other effects outside the database.
+
+[The documentation](https://docs.rs/redhaven-sourcery) says how each part works.
+
+## License
+
+[MIT](LICENSE)
