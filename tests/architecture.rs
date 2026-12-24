@@ -9,10 +9,11 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 13] = [
+const LAYERS: [&str; 14] = [
     "event",
     "aggregate",
     "error",
+    "metadata",
     "tenant",
     "stop",
     "order",
@@ -77,11 +78,12 @@ const SURFACES: [(&str, &[&str], &str); 10] = [
     ),
     (
         "laravel::context",
-        &["tenant", "poller"],
-        "Only `src/tenant.rs` and `src/poller.rs` read the framework's context. `src/tenant.rs` \
-         looks for an older Tenantry only inside an application. `src/poller.rs` hands the \
-         context of a slot's tick to the slot's thread. Other modules call helpers of the \
-         framework, which find the context themselves.",
+        &["metadata", "tenant", "poller"],
+        "Only `src/metadata.rs`, `src/tenant.rs` and `src/poller.rs` read the framework's context. \
+         `src/metadata.rs` keeps the metadata of the events there. `src/tenant.rs` looks for an \
+         older Tenantry only inside an application. `src/poller.rs` hands the context of a slot's \
+         tick to the slot's thread. Other modules call helpers of the framework, which find the \
+         context themselves.",
     ),
     (
         "laravel::foundation",

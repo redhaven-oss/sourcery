@@ -6,6 +6,7 @@ Event sourcing for [Laravel for Rust](https://github.com/laravel/rust).
 - **Projectors.** An `async fn` keeps your tables up to date with the events, in order. Its writes commit once for each event. It runs in the background, in the processes that you already have.
 - **Events that change.** Give an event a new struct, and write a `From` of the old one. The stored events stay as they are, and your code sees today's struct alone.
 - **A new projector builds its history** in the background, while the others go on.
+- **Metadata.** Say once who acts, and each event carries it, with an ID that links the events of a request and its jobs.
 - **Tenants.** With [Tenantry](https://crates.io/crates/redhaven-tenantry), each tenant has its own streams, order, and projections.
 
 It needs `laravel-rust` 0.5 and Rust 1.99. Its tests run on SQLite, PostgreSQL, MySQL, and MariaDB.
@@ -110,6 +111,22 @@ redhaven_sourcery::stream::<Order>(id).execute(|order| order.place(2500)).await?
 ```
 
 A handler writes through `laravel::db`, and does nothing outside the database: no mail, no queued job, no request to another service. A round that fails rolls back, and runs the handler again.
+
+## Who did it
+
+Say it once, as in a middleware. Each event that the request and its jobs append after that carries it:
+
+```rust,ignore
+redhaven_sourcery::metadata::add("user_id", user.id);
+```
+
+A projector reads it:
+
+```rust,ignore
+let user: Option<i64> = recorded.metadata("user_id");
+```
+
+Sourcery adds a `correlation_id`, which the events of one request and its jobs share. An event is never deleted, so add the ID of a user, and never a name, an email address, or an IP address.
 
 ## Tests
 

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use laravel::db::{self, DatabaseError, Driver, ErrorKind, QueryError, Raw, Values, col, values};
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
+use serde::de::DeserializeOwned;
 
 use crate::error::{Cause, Error, Work};
 use crate::event::{self, EventSet};
@@ -54,6 +55,25 @@ pub struct Recorded {
     /// follow the order of the positions: a later position can have an earlier time, as when the
     /// clocks of two servers differ.
     pub appended_at: Timestamp,
+    metadata: Option<serde_json::Value>,
+}
+
+impl Recorded {
+    /// The value that the application added with [`metadata::add`](crate::metadata::add) before
+    /// it appended the event. Sourcery adds the value `correlation_id`.
+    ///
+    /// `None` when the event carries no value of `key`, or when the value doesn't deserialize as a
+    /// `T`. An event that Sourcery 0.1 appended carries no value.
+    ///
+    /// ```no_run
+    /// # fn example(recorded: &redhaven_sourcery::Recorded) {
+    /// let user: Option<i64> = recorded.metadata("user_id");
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn metadata<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+        T::deserialize(self.metadata.as_ref()?.get(key)?).ok()
+    }
 }
 
 /// The handler of a projector at work on one event.
@@ -972,6 +992,7 @@ async fn handled_by(projector: &Projector, tenant: &str, ordered: Ordered) -> la
         version: ordered.version,
         position: ordered.position,
         appended_at: ordered.appended_at,
+        metadata: ordered.metadata,
     };
     let shape = event::stored_shape(ordered.shape);
     let handled = (projector.handle)(&ordered.event, shape, ordered.payload, &recorded);

@@ -1,0 +1,108 @@
+//! What the application says about the events that it appends, such as who acts.
+//!
+//! The application says it once, with [`add`], as in a middleware. Each event that the same work
+//! appends after that carries it. A projector reads it with
+//! [`Recorded::metadata`](crate::Recorded::metadata).
+//!
+//! The values live in the framework's context, `laravel::context`, among the hidden values. So:
+//!
+//! - One request, one command, one job, and one `Application::scope` each have values of their own.
+//!   The tasks that a request starts with `laravel::task::spawn` share its values.
+//! - Log lines never carry them.
+//! - A queued job starts with the values of the code that dispatched it, as they were at the
+//!   dispatch. What the job adds stays in the job, and in the jobs that it dispatches.
+//!
+//! # The correlation ID
+//!
+//! The value `correlation_id` links the events of one piece of work, across its streams and its
+//! jobs. Sourcery makes it, a UUID of version 7, at the first [`add`] or the first append that
+//! finds none. The later events of the work carry the same one, and so do those of the jobs that
+//! it dispatches after that.
+//!
+//! A job that is dispatched before the first [`add`] and the first append has no correlation ID to
+//! start with, so it makes its own. Call [`add`] in a middleware, and each job of the request
+//! shares the request's.
+//!
+//! An application that has an ID of its own, as from a header, adds it as `correlation_id` before
+//! the first append. A value of `None` counts as no ID, and Sourcery makes one. A command that works through many pieces of work adds a new one at the start
+//! of each.
+
+use std::sync::{Mutex, PoisonError};
+
+use laravel::context;
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+use crate::error::Error;
+
+const VALUES: &str = "sourcery.metadata";
+const CORRELATION_ID: &str = "correlation_id";
+
+static CHANGES: Mutex<()> = Mutex::new(());
+
+/// Adds a value to the metadata of each event that the current work appends from now on.
+///
+/// Adding a key again replaces its value. An event that is appended already keeps the values that
+/// it has.
+///
+/// ```no_run
+/// use laravel::http::{Middleware, Next, Request, Response};
+///
+/// # fn user_of(request: &Request) -> i64 { 7 }
+/// struct Actor;
+///
+/// impl Middleware for Actor {
+///     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+///         redhaven_sourcery::metadata::add("user_id", user_of(&request));
+///
+///         Ok(next.run(request).await)
+///     }
+/// }
+/// ```
+///
+/// # Personal data
+///
+/// Sourcery never deletes or changes an event, so what you add stays for as long as the events
+/// do. Add the ID of a user, and never a name, an email address, or an IP address. Keep those in a
+/// table of the application, where you can delete them.
+///
+/// # A value that doesn't serialize
+///
+/// If the value can't be serialized as JSON, `add` reports
+/// [`Error::InvalidMetadata`] through `laravel::report`, and leaves
+/// the metadata unchanged.
+///
+/// # Panics
+///
+/// Panics outside the application.
+#[track_caller]
+pub fn add(key: &str, value: impl Serialize) {
+    match serde_json::to_value(value) {
+        Ok(value) => {
+            changed(|values| {
+                values.insert(key.to_owned(), value);
+            });
+        }
+        Err(source) => laravel::report(Error::InvalidMetadata {
+            key: key.to_owned(),
+            source,
+        }),
+    }
+}
+
+pub(crate) fn of_an_append() -> Value {
+    changed(|_| ())
+}
+
+#[track_caller]
+fn changed(change: impl FnOnce(&mut Map<String, Value>)) -> Value {
+    let _one_at_a_time = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut values: Map<String, Value> = context::get_hidden(VALUES).unwrap_or_default();
+    change(&mut values);
+    if values.get(CORRELATION_ID).is_none_or(Value::is_null) {
+        let made = laravel::str::uuid7().to_string();
+        values.insert(CORRELATION_ID.to_owned(), made.into());
+    }
+    context::add_hidden(VALUES, &values);
+    Value::Object(values)
+}
