@@ -9,11 +9,12 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 11] = [
+const LAYERS: [&str; 12] = [
     "event",
     "aggregate",
     "error",
     "tenant",
+    "stop",
     "order",
     "projector",
     "queue",
@@ -34,10 +35,19 @@ const SURFACES: [(&str, &[&str], &str); 10] = [
     ),
     (
         "laravel::db",
-        &["order", "projector", "queue", "lease", "store", "poller"],
+        &[
+            "stop",
+            "order",
+            "projector",
+            "queue",
+            "lease",
+            "store",
+            "poller",
+        ],
         "Only `src/store.rs`, with the streams, `src/order.rs`, with the order of each tenant's \
          events, `src/projector.rs`, with the checkpoints, `src/queue.rs`, with the signals, \
-         `src/lease.rs`, with the lease, and `src/poller.rs`, with the slots' connections and the \
+         `src/lease.rs`, with the lease, `src/stop.rs`, with the cancel and the kill of a round, \
+         and `src/poller.rs`, with the slots' connections and the \
          migration, reach the database. Add what you need to one of them, and give the other \
          modules plain values, such as an aggregate's state.",
     ),

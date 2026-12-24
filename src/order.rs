@@ -5,6 +5,7 @@ use laravel::str::Uuid;
 use laravel::time::Timestamp;
 
 use crate::error::{Error, Reach, Work};
+use crate::stop;
 use crate::tenant::{self, COLUMN, EVENTS, HEADS, POSITIONS, Reached, Tenant, UNPOSITIONED};
 
 const MARIADB_SNAPSHOT_CONFLICT: u16 = 1020;
@@ -188,6 +189,7 @@ pub async fn position(limits: Limits) -> laravel::Result<Positioned> {
         return Ok(positioned);
     }
     for _ in 0..limits.rounds {
+        stop::unless_stopped()?;
         let mut hold = Hold::default();
         let done =
             db::transaction(async |_| round_of(tenant, limits.events, &mut hold, false).await)
@@ -248,24 +250,31 @@ pub async fn round(limits: Limits) -> laravel::Result<Round> {
     hold.after(done)
 }
 
+fn has_the_settings_of_a_slot(connection: &str) -> bool {
+    connection.starts_with(SLOT) || connection == stop::CONTROL
+}
+
 pub(crate) async fn first_on_slot() -> laravel::Result<()> {
     let connection = db::default_connection()?;
-    if connection.driver() != Driver::Postgres || !connection.name().starts_with(SLOT) {
+    if connection.driver() != Driver::Postgres || !has_the_settings_of_a_slot(connection.name()) {
         return Ok(());
     }
-    db::query!(
+    let session: Option<(i32, i64, String, String)> = db::query!(
         connection,
-        "SELECT pg_backend_pid(), now(), set_config('lock_timeout', '10s', true), set_config('idle_in_transaction_session_timeout', '10s', true)"
+        "SELECT pg_backend_pid(), CAST(EXTRACT(EPOCH FROM now()) * 1000000 AS BIGINT), set_config('lock_timeout', '10s', true), set_config('idle_in_transaction_session_timeout', '10s', true)"
     )
-    .select()
+    .select_one_as()
     .await?;
+    if let Some((id, began, ..)) = session {
+        stop::in_session(id.into(), Some(began));
+    }
     Ok(())
 }
 
 pub(crate) async fn first_of_round() -> laravel::Result<()> {
     let connection = db::default_connection()?;
     if !matches!(connection.driver(), Driver::MySql | Driver::MariaDb)
-        || !connection.name().starts_with(SLOT)
+        || !has_the_settings_of_a_slot(connection.name())
     {
         return first_on_slot().await;
     }
@@ -281,6 +290,9 @@ pub(crate) async fn first_of_round() -> laravel::Result<()> {
             connection.name(),
             timeout,
         )));
+    }
+    if let Some((id, _)) = session {
+        stop::in_session(id, None);
     }
     Ok(())
 }
@@ -430,6 +442,7 @@ async fn exists(tenant: &str) -> laravel::Result<bool> {
 }
 
 async fn create(tenant: &str) -> laravel::Result<bool> {
+    stop::unless_stopped()?;
     let mut hold = Hold::default();
     let done = db::transaction(async |_| {
         let head = values! { tenant_id: tenant, position: 0_i64 };

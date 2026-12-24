@@ -33,6 +33,18 @@ pub enum Reach {
     Gone,
 }
 
+/// Why the database or Sourcery ended a round of a projector before its commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum Cause {
+    /// A statement of the round waited past the lock wait timeout, 10 seconds on a slot.
+    LockWait,
+    /// The round sat 10 seconds between two statements, and the database ended its session.
+    Idle,
+    /// The projector ran 20 seconds in one visit, and Sourcery stopped its round.
+    Long,
+}
+
 /// Why Sourcery stopped some work.
 ///
 /// Each error reaches the caller in a [`laravel::Error`], so `?` returns it from a handler with
@@ -289,6 +301,10 @@ pub enum Error {
     /// It stops after its handler fails at one event 10 times, or at once when the tenant's order
     /// has a gap or an [`EventOfNoAggregate`](Self::EventOfNoAggregate). It stays stopped until it
     /// is restarted.
+    ///
+    /// It also stops when its handler hangs: it didn't return within 30 seconds, because it blocks
+    /// its thread. Then Sourcery reports it again each hour while the thread runs, and once when
+    /// the handler returns.
     #[error(
         "the projector `{projector}` stopped for the tenant `{tenant}` at the event after position \
          {position}, after {attempts} attempts: {error}; fix the handler or the event, then \
@@ -488,6 +504,27 @@ pub enum Error {
         /// The error of the last failure.
         error: String,
     },
+    /// Rounds of a projector ended before their commit, each for the same cause. Each round rolled
+    /// back, and counted as an attempt on the checkpoint of its tenant.
+    ///
+    /// Sourcery reports it through `laravel::report`, at most once a minute for each projector and
+    /// cause. One report holds each such round since the report before it.
+    #[error("{}", round_stopped(projector, *cause, *rounds, *tenants, examples))]
+    RoundStopped {
+        /// The stored name of the projector.
+        projector: &'static str,
+        /// The ID of the first tenant of `examples`. It is empty for no tenant.
+        tenant: String,
+        /// Why the rounds ended.
+        cause: Cause,
+        /// How many rounds ended.
+        rounds: u64,
+        /// How many tenants had such a round.
+        tenants: usize,
+        /// Up to 3 of the tenants, each with the position of the projector's checkpoint: the last
+        /// position before the round.
+        examples: Vec<(String, i64)>,
+    },
     /// A stored payload doesn't deserialize into the struct of its event.
     #[error(
         "a stream of `{aggregate}` holds an event `{event}` whose payload doesn't deserialize into \
@@ -501,6 +538,47 @@ pub enum Error {
         /// The error of the deserialization.
         source: serde_json::Error,
     },
+}
+
+fn round_stopped(
+    projector: &str,
+    cause: Cause,
+    rounds: u64,
+    tenants: usize,
+    examples: &[(String, i64)],
+) -> String {
+    let (what, fix) = match cause {
+        Cause::LockWait => (
+            "waited more than 10 s for a lock",
+            "another transaction holds what the handler writes; make that transaction shorter. A \
+             lock wait never stops the projector",
+        ),
+        Cause::Idle => (
+            "sat 10 s between statements",
+            "a call between statements, such as an HTTP call or a sleep, holds the round open; \
+             move it out of the handler",
+        ),
+        Cause::Long => (
+            "ran 20 s",
+            "the handler runs too long for one round; make it faster, or split its work",
+        ),
+    };
+    let rounds = match rounds {
+        1 => "1 round".to_owned(),
+        _ => format!("{rounds} rounds"),
+    };
+    let tenants = match tenants {
+        1 => "1 tenant".to_owned(),
+        _ => format!("{tenants} tenants"),
+    };
+    let examples: Vec<_> = examples
+        .iter()
+        .map(|(tenant, position)| format!("`{tenant}` after position {position}"))
+        .collect();
+    format!(
+        "rounds of the projector `{projector}` {what}, and rolled back: {rounds} of {tenants}, as {}; {fix}",
+        examples.join(", ")
+    )
 }
 
 fn unreachable(tenant: &str, reach: Reach, work: Work) -> String {
@@ -542,6 +620,40 @@ fn other_connection(tenant: &str, found: &str, expected: &str, own_database: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round_stopped_counts_its_rounds_names_its_tenants_and_gives_the_fix_of_its_cause() {
+        let text = |cause| {
+            Error::RoundStopped {
+                projector: "sales",
+                tenant: "acme".to_owned(),
+                cause,
+                rounds: 7,
+                tenants: 2,
+                examples: vec![("acme".to_owned(), 4), ("beta".to_owned(), 0)],
+            }
+            .to_string()
+        };
+        assert_eq!(
+            text(Cause::Long),
+            "rounds of the projector `sales` ran 20 s, and rolled back: 7 rounds of 2 tenants, as \
+             `acme` after position 4, `beta` after position 0; the handler runs too long for one \
+             round; make it faster, or split its work"
+        );
+        let one = round_stopped("sales", Cause::Long, 1, 1, &[("acme".to_owned(), 4)]);
+        assert!(one.contains(": 1 round of 1 tenant, as `acme`"), "{one}");
+        let idle = text(Cause::Idle);
+        assert!(
+            idle.contains("sat 10 s between statements") && idle.contains("such as an HTTP call"),
+            "{idle}"
+        );
+        let lock = text(Cause::LockWait);
+        assert!(
+            lock.contains("more than 10 s for a lock")
+                && lock.ends_with("never stops the projector"),
+            "{lock}"
+        );
+    }
 
     #[test]
     fn tenant_unreachable_says_what_held_the_tenant_and_what_changed_nothing() {

@@ -331,6 +331,14 @@
 //! - A round that sat 10 seconds between statements loses its session on a slot: the database
 //!   ends it. That counts on its event too, with the text "sat 10 s between statements". The
 //!   next round runs on a fresh connection.
+//! - A visit stops a projector that runs 20 seconds. The round rolls back, and counts, with the
+//!   text "the round ran 20 s". A visit's round takes no more events once the projector ran 10
+//!   seconds: it commits those it handled, and the next round goes on. So the stop meets a handler
+//!   that is slow on one event, and not a batch of quick ones. [`SourceryServiceProvider`] says
+//!   what happens to a handler that blocks its thread.
+//! - Sourcery reports [`Error::RoundStopped`] through `laravel::report` for the rounds of a visit
+//!   that waited 10 seconds for a lock, sat 10 seconds between statements, or ran 20 seconds. The
+//!   report comes once a minute at most for each projector and [`Cause`], and names the fix.
 //! - A failure after the handler ran on each event of the round, as at its commit, belongs to no
 //!   event yet. The run runs the events again, one round for each, to find the event.
 //! - A commit can return an error after the database committed, as MySQL's error of its binary
@@ -476,12 +484,13 @@ mod order;
 mod poller;
 mod projector;
 mod queue;
+mod stop;
 mod store;
 mod tenant;
 pub mod testing;
 
 pub use self::aggregate::{Aggregate, fold};
-pub use self::error::{Error, Reach, Work};
+pub use self::error::{Cause, Error, Reach, Work};
 pub use self::event::{Event, EventSet, projector};
 pub use self::poller::SourceryServiceProvider;
 pub use self::projector::Recorded;
@@ -500,5 +509,6 @@ pub mod __private {
         projectors, recorded, restart, run, start_over,
     };
     pub use crate::queue::{Claimed, Next, Read, claim, finish, read as read_signals};
+    pub use crate::stop::Times;
     pub use serde_json;
 }

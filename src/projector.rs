@@ -10,9 +10,10 @@ use laravel::db::{self, DatabaseError, Driver, ErrorKind, QueryError, Raw, col, 
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
 
-use crate::error::{Error, Work};
+use crate::error::{Cause, Error, Work};
 use crate::event::{self, EventSet};
 use crate::order::{self, Hold, Limits, Ordered};
+use crate::stop;
 use crate::tenant::{CHECKPOINTS, COLUMN, HEADS, Tenant};
 
 const MOST_ATTEMPTS: u32 = 10;
@@ -242,11 +243,16 @@ enum Round {
         end: Ended,
         wait: i64,
         failure: Option<laravel::Error>,
+        cause: Option<(Cause, i64)>,
     },
 }
 
 enum Batch {
-    Handled { events: u64, position: i64 },
+    Handled {
+        events: u64,
+        position: i64,
+        cut: bool,
+    },
     NotInOrder(Error),
     Ended(Ended),
     Waits(i64),
@@ -262,6 +268,7 @@ pub(crate) struct Part {
     pub(crate) ran: Ran,
     pub(crate) wait: i64,
     pub(crate) failure: Option<laravel::Error>,
+    pub(crate) cause: Option<(Cause, i64)>,
 }
 
 #[derive(Default)]
@@ -332,6 +339,7 @@ pub(crate) async fn run_in(projector: &str, limits: Limits, waits: Waits) -> lar
         },
         wait: 0,
         failure: None,
+        cause: None,
     };
     for n in 0..limits.rounds() {
         let round = if n == 0 {
@@ -355,11 +363,13 @@ pub(crate) async fn run_in(projector: &str, limits: Limits, waits: Waits) -> lar
                 end,
                 wait,
                 failure,
+                cause,
             } => {
                 part.ran.events += events;
                 part.ran.end = end;
                 part.wait = wait;
                 part.failure = failure;
+                part.cause = cause;
                 return Ok(part);
             }
         }
@@ -493,6 +503,7 @@ async fn first_round(
             end: Ended::Held,
             wait: 0,
             failure: None,
+            cause: None,
         }
     );
     if !none || exists(tenant, projector.name).await? {
@@ -505,6 +516,7 @@ async fn first_round(
             end: Ended::NoHead,
             wait: 0,
             failure: None,
+            cause: None,
         })),
         Created::Yes => Ok(Some(round(projector, tenant, events, waits).await?)),
     }
@@ -518,101 +530,137 @@ async fn round(
 ) -> laravel::Result<Round> {
     let mut limit = events;
     let mut expected = None;
-    let mut failure: Option<(laravel::Error, Stops)> = None;
+    let mut failure: Option<Failed> = None;
     let mut unknown = None;
     let mut moved = 0;
     let connection = db::default_connection()?;
     let (driver, connection) = (connection.driver(), connection.name().to_owned());
     loop {
+        stop::unless_stopped()?;
         let mut seen = Seen::default();
         let opened = Instant::now();
         let done = db::transaction(async |_| {
             round_of(projector, tenant, limit, expected, waits, &mut seen).await
         })
         .await;
-        let ended = |end| Round::Ended {
+        let ended = |end, wait| Round::Ended {
             events: moved,
             end,
-            wait: 0,
+            wait,
             failure: None,
+            cause: None,
         };
         let error = match unless_busy(seen.hold.answer(done)?, Batch::Ended(Ended::Busy)) {
             Ok(Batch::Handled {
                 events: handled,
                 position,
+                cut,
             }) => {
                 moved += handled;
-                if let Some((failure, stops)) = failure {
-                    let (end, wait) =
-                        record(projector, tenant, position, failure.to_string(), stops).await?;
-                    return Ok(Round::Ended {
-                        events: moved,
-                        end,
-                        wait,
-                        failure: Some(failure),
-                    });
-                }
-                if unknown.is_some() && handled == 1 && moved < events {
-                    expected = Some(position);
-                    continue;
+                let cut = cut || (unknown.is_some() && stop::takes_no_more_events());
+                if !cut {
+                    if let Some(failure) = failure {
+                        return failure.record(projector, tenant, position, moved).await;
+                    }
+                    if unknown.is_some() && handled == 1 && moved < events {
+                        expected = Some(position);
+                        continue;
+                    }
                 }
                 return Ok(Round::Moved {
                     events: moved,
-                    full: moved == events,
+                    full: cut || moved == events,
                 });
             }
             Ok(Batch::NotInOrder(report)) => {
                 laravel::report(report);
-                return Ok(ended(Ended::Stopped));
+                return Ok(ended(Ended::Stopped, 0));
             }
             Ok(Batch::Ended(end)) => {
                 if let (Ended::Held, Some((position, error))) = (end, unknown) {
                     unknown_commit(projector, tenant, position, error);
                 }
-                return Ok(ended(end));
+                return Ok(ended(end, 0));
             }
-            Ok(Batch::Waits(wait)) => {
-                return Ok(Round::Ended {
-                    events: moved,
-                    end: Ended::Waits,
-                    wait,
-                    failure: None,
-                });
-            }
+            Ok(Batch::Waits(wait)) => return Ok(ended(Ended::Waits, wait)),
             Err(error) => error,
         };
         let Some(start) = seen.start else {
             return Err(error);
         };
-        let error = counted(error, driver, &connection, opened.elapsed())?;
-        let stops = stops(&error, driver);
-        let stop = stops == Stops::Now;
+        let failed = Failed::of(error, driver, &connection, opened.elapsed())?;
+        let stop = failed.stops == Stops::Now;
         match seen.failed {
             Some(before) if before > 0 => {
                 limit = before;
                 expected = Some(start);
-                failure = Some((error, stops));
+                failure = Some(failed);
             }
             None if !stop && limit > 1 => {
                 limit = 1;
                 expected = Some(start);
                 failure = None;
-                unknown = Some((start, bounded(&error.to_string())));
+                unknown = Some((start, bounded(&failed.error.to_string())));
             }
             _ => {
-                let text = bounded(&error.to_string());
-                let (end, wait) = record(projector, tenant, start, text.clone(), stops).await?;
-                if end == Ended::Held && seen.failed.is_none() && !stop {
+                let text = bounded(&failed.error.to_string());
+                let round = failed.record(projector, tenant, start, moved).await?;
+                let held = matches!(
+                    round,
+                    Round::Ended {
+                        end: Ended::Held,
+                        ..
+                    }
+                );
+                if held && seen.failed.is_none() && !stop {
                     unknown_commit(projector, tenant, start, text);
                 }
-                return Ok(Round::Ended {
-                    events: moved,
-                    end,
-                    wait,
-                    failure: Some(error),
-                });
+                return Ok(round);
             }
         }
+    }
+}
+
+#[derive(Debug)]
+struct Failed {
+    error: laravel::Error,
+    stops: Stops,
+    cause: Option<Cause>,
+}
+
+impl Failed {
+    fn of(
+        error: laravel::Error,
+        driver: Driver,
+        connection: &str,
+        open: Duration,
+    ) -> laravel::Result<Self> {
+        let idle = fault(&error, driver, connection, open) == Fault::Idle;
+        let error = counted(error, driver, connection, open)?;
+        let stops = stops(&error, driver);
+        Ok(Self {
+            error,
+            stops,
+            cause: cause(idle, stops),
+        })
+    }
+
+    async fn record(
+        self,
+        projector: &Projector,
+        tenant: &str,
+        position: i64,
+        events: u64,
+    ) -> laravel::Result<Round> {
+        let failure = self.error.to_string();
+        let (end, wait) = record(projector, tenant, position, failure, self.stops).await?;
+        Ok(Round::Ended {
+            events,
+            end,
+            wait,
+            failure: Some(self.error),
+            cause: counted_at(self.cause, end, position),
+        })
     }
 }
 
@@ -625,7 +673,7 @@ async fn round_of(
     seen: &mut Seen,
 ) -> laravel::Result<Batch> {
     order::first_of_round().await?;
-    let Some(checkpoint) = lock(tenant, projector.name).await? else {
+    let Some(checkpoint) = lock(tenant, projector.name, false).await? else {
         return Ok(Batch::Ended(Ended::Held));
     };
     if checkpoint.stopped {
@@ -660,19 +708,29 @@ async fn round_of(
         return Ok(Batch::Ended(Ended::Held));
     }
     seen.start = Some(start);
+    stop::at_checkpoint(start, checkpoint.attempts);
     let batch = order::read_in(tenant, start, events).await?;
-    let Some(last) = batch.last().map(|ordered| (ordered.position, ordered.id)) else {
+    let Some(mut last) = batch.first().map(|ordered| (ordered.position, ordered.id)) else {
         return Ok(Batch::Handled {
             events: 0,
             position: start,
+            cut: false,
         });
     };
     let mut handled = 0;
+    let mut cut = false;
     for ordered in batch {
+        if handled > 0 && stop::takes_no_more_events() {
+            cut = true;
+            break;
+        }
+        last = (ordered.position, ordered.id);
+        stop::at_event(ordered.position);
         if let Err(error) = handle(projector, tenant, ordered).await {
             seen.failed = Some(handled);
             return Err(error);
         }
+        stop::unless_stopped()?;
         handled += 1;
     }
     move_to(tenant, projector.name, last.0, last.1).await?;
@@ -682,6 +740,7 @@ async fn round_of(
     Ok(Batch::Handled {
         events: handled,
         position: last.0,
+        cut,
     })
 }
 
@@ -755,6 +814,40 @@ async fn handled_by(projector: &Projector, tenant: &str, ordered: Ordered) -> la
     }
 }
 
+pub(crate) async fn record_stopped_round(
+    projector: &'static str,
+    position: i64,
+) -> laravel::Result<Part> {
+    let failure = stop::STOPPED.to_owned();
+    let (end, wait) = record_here(projector, position, failure, Stops::AfterAStop).await?;
+    Ok(Part {
+        ran: Ran { events: 0, end },
+        wait,
+        failure: None,
+        cause: counted_at(Some(Cause::Long), end, position),
+    })
+}
+
+pub(crate) async fn record_hung(
+    projector: &'static str,
+    position: i64,
+    failure: String,
+) -> laravel::Result<()> {
+    record_here(projector, position, failure, Stops::Hung).await?;
+    Ok(())
+}
+
+async fn record_here(
+    projector: &'static str,
+    position: i64,
+    failure: String,
+    stops: Stops,
+) -> laravel::Result<(Ended, i64)> {
+    let projector = find(projector)?;
+    let tenant = Tenant::current(Work::Projector(projector.name))?;
+    record(projector, tenant.as_str(), position, failure, stops).await
+}
+
 async fn record(
     projector: &Projector,
     tenant: &str,
@@ -762,10 +855,12 @@ async fn record(
     failure: String,
     stops: Stops,
 ) -> laravel::Result<(Ended, i64)> {
+    stop::unless_stopped()?;
     let mut hold = Hold::default();
     let done = db::transaction(async |_| {
         order::first_of_round().await?;
-        let Some(checkpoint) = lock(tenant, projector.name).await? else {
+        let waits = matches!(stops, Stops::AfterAStop | Stops::Hung);
+        let Some(checkpoint) = lock(tenant, projector.name, waits).await? else {
             return Ok(((Ended::Held, 0), None));
         };
         if checkpoint.stopped {
@@ -776,8 +871,8 @@ async fn record(
         }
         let attempts = checkpoint.attempts + 1;
         let stopped = match stops {
-            Stops::Now => true,
-            Stops::After => attempts >= MOST_ATTEMPTS,
+            Stops::Now | Stops::Hung => true,
+            Stops::After | Stops::AfterAStop => attempts >= MOST_ATTEMPTS,
             Stops::Never => false,
         };
         let error = bounded(&failure);
@@ -794,6 +889,9 @@ async fn record(
             .await?;
         if !stopped {
             return Ok(((Ended::Waits, wait(attempts)), None));
+        }
+        if stops == Stops::Hung {
+            return Ok(((Ended::Stopped, 0), None));
         }
         let report = Error::ProjectorStopped {
             projector: projector.name,
@@ -865,7 +963,21 @@ fn idle(error: &laravel::Error) -> String {
 enum Stops {
     Now,
     After,
+    AfterAStop,
+    Hung,
     Never,
+}
+
+fn cause(idle: bool, stops: Stops) -> Option<Cause> {
+    if idle {
+        return Some(Cause::Idle);
+    }
+    (stops == Stops::Never).then_some(Cause::LockWait)
+}
+
+fn counted_at(cause: Option<Cause>, end: Ended, position: i64) -> Option<(Cause, i64)> {
+    let counted = matches!(end, Ended::Waits | Ended::Stopped);
+    cause.filter(|_| counted).map(|cause| (cause, position))
 }
 
 fn stops(error: &laravel::Error, driver: Driver) -> Stops {
@@ -930,9 +1042,9 @@ pub(crate) async fn stopped_at(projector: &'static str) -> laravel::Result<Error
     })
 }
 
-async fn lock(tenant: &str, projector: &str) -> laravel::Result<Option<Checkpoint>> {
+async fn lock(tenant: &str, projector: &str, waits: bool) -> laravel::Result<Option<Checkpoint>> {
     let clock = clock(db::default_connection()?.driver());
-    let row: Option<CheckpointRow> = db::table(CHECKPOINTS)
+    let checkpoint = db::table(CHECKPOINTS)
         .select((
             "position",
             "event_id",
@@ -941,10 +1053,13 @@ async fn lock(tenant: &str, projector: &str) -> laravel::Result<Option<Checkpoin
             "stopped",
             clock.alias("clock"),
         ))
-        .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector))
-        .skip_locked()
-        .first()
-        .await?;
+        .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector));
+    let checkpoint = if waits {
+        checkpoint.lock_for_update()
+    } else {
+        checkpoint.skip_locked()
+    };
+    let row: Option<CheckpointRow> = checkpoint.first().await?;
     let Some((position, event, attempts, next_attempt_at, stopped, clock)) = row else {
         return Ok(None);
     };
@@ -985,6 +1100,7 @@ enum Created {
 }
 
 async fn create(tenant: &str, projector: &'static str) -> laravel::Result<Created> {
+    stop::unless_stopped()?;
     let mut hold = Hold::default();
     let done = db::transaction(async |_| {
         let head: Option<i64> = db::table(HEADS)
@@ -1231,6 +1347,31 @@ mod tests {
         let other =
             counted(full().context("elsewhere"), Driver::Postgres, slot, short).expect("counts");
         assert_eq!(other.to_string(), "elsewhere: the database pool is closed");
+    }
+
+    #[test]
+    fn an_idle_round_and_a_lock_wait_have_a_cause_and_only_a_counted_round_carries_it() {
+        let lost =
+            || laravel::Error::from(DatabaseError::Io(std::io::ErrorKind::BrokenPipe.into()));
+        let of = |error, open| Failed::of(error, Driver::Postgres, "slot", open);
+        let idle = of(lost(), IDLE).expect("an idle round counts");
+        assert_eq!((idle.stops, idle.cause), (Stops::After, Some(Cause::Idle)));
+        assert!(
+            of(lost(), Duration::ZERO).is_err(),
+            "an outage counts nothing"
+        );
+        let other = of(laravel::Error::msg("it fails"), IDLE).expect("it counts");
+        assert_eq!(other.cause, None);
+        assert_eq!(cause(false, Stops::Never), Some(Cause::LockWait));
+        assert_eq!(cause(false, Stops::Now), None);
+
+        for end in [Ended::Waits, Ended::Stopped] {
+            assert_eq!(counted_at(idle.cause, end, 4), Some((Cause::Idle, 4)));
+            assert_eq!(counted_at(None, end, 4), None);
+        }
+        for end in [Ended::Held, Ended::Busy] {
+            assert_eq!(counted_at(idle.cause, end, 4), None, "{end:?}");
+        }
     }
 
     const DRIVERS: [Driver; 4] = [
