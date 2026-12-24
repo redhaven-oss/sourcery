@@ -134,6 +134,26 @@ fn an_event_that_can_t_read_its_older_shape_names_the_fix() {
 }
 
 #[test]
+fn snapshots_of_a_state_that_lacks_a_derive_name_what_it_lacks() {
+    for (mistake, message) in [
+        (
+            "snapshots_without_serialize",
+            "`Account: serde::Serialize` is not satisfied",
+        ),
+        (
+            "snapshots_without_deserialize",
+            "`Account: serde::de::DeserializeOwned` is not satisfied",
+        ),
+        (
+            "snapshots_without_partial_eq",
+            "can't compare `Account` with `Account`",
+        ),
+    ] {
+        names_the_fix(mistake, message);
+    }
+}
+
+#[test]
 fn a_projector_may_take_where_an_event_was_recorded_with_a_lifetime() {
     assert_eq!(messages("a_lifetime"), "");
 }

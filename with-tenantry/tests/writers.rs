@@ -1,7 +1,7 @@
 //! Each writer of Sourcery against Tenantry's delete of its tenant, at each level of the server:
 //! the append (W1), the step's round (W2) and its create of the head (W3), the projector's round
 //! (W4), its create of the checkpoint (W5), its record of a failure (W6), `restart` and
-//! `replay` (W7), and `testing::project` (W8). The last statement of each is Tenantry's hold.
+//! `replay` (W7), `testing::project` (W8), and the save of a snapshot (W9). The last statement of each is Tenantry's hold.
 //! So a writer commits before the delete locks the tenant's gate, and the delete then deletes what
 //! it wrote, or it rolls back. No row of the deleted tenant remains.
 
@@ -16,9 +16,12 @@ use common::*;
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::foundation::Application;
-use redhaven_sourcery::__private::{End, Ended, LIMITS, position, replay, restart, run as project};
-use redhaven_sourcery::{Error, Reach, Recorded, Work, projector, stream};
+use redhaven_sourcery::__private::{
+    End, Ended, LIMITS, position, replay, restart, run as project, snapshots_after,
+};
+use redhaven_sourcery::{Aggregate, Error, Reach, Recorded, Snapshots, Work, projector, stream};
 use redhaven_tenantry::{central, run, tenants};
+use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 /// The tenants whose events `c_failing` fails on.
@@ -208,6 +211,103 @@ fn held_back<T: std::fmt::Debug>(done: laravel::Result<T>, tenant: &str, work: W
         )),
         "{found}"
     );
+}
+
+/// The state of an order that saves a snapshot at each event.
+#[derive(Default, Debug, PartialEq, Serialize, Deserialize)]
+struct Counted {
+    total: u64,
+}
+
+impl Aggregate for Counted {
+    const NAME: &'static str = "order";
+    const SNAPSHOTS: Option<Snapshots<Self>> = snapshots_after(1);
+    type Event = OrderEvent;
+
+    fn apply(&mut self, OrderEvent::Placed(placed): &OrderEvent) {
+        self.total += placed.total;
+    }
+}
+
+/// The total of the stream `7` in `tenant`, from its snapshot when it has one.
+async fn total(tenant: &str) -> laravel::Result<u64> {
+    let load = || async { stream::<Counted>("7").state().await };
+    Ok(run(tenant_id(tenant), load).await?.total)
+}
+
+/// How many snapshots `tenant` has.
+async fn snapshots(tenant: &str) -> laravel::Result<u64> {
+    let table = rows(tenant).await?;
+    let found = table.iter().find(|(name, _)| *name == "sourcery_snapshots");
+    Ok(found.map_or(0, |(_, count)| *count))
+}
+
+#[laravel::test]
+async fn a_save_during_the_delete_of_its_tenant_leaves_no_snapshot() {
+    let driver = Deployment::new("saves", Mode::OneDatabase).driver();
+    if driver == Driver::Sqlite {
+        // SQLite has one writer: the save waits for the file, and never runs beside the delete.
+        return;
+    }
+    for &level in Level::each(driver) {
+        for saved in [false, true] {
+            let name = format!("saves_{}_{saved}", level.suffix());
+            let deployment = Deployment::new(&name, Mode::OneDatabase);
+            deployment
+                .run(deployment.app_at(level), async || {
+                    central(create_projected).await?;
+                    create("acme").await?;
+                    append("acme", 1).await?;
+                    if saved {
+                        assert_eq!(total("acme").await?, 1);
+                        assert_eq!(snapshots("acme").await?, 1);
+                        append("acme", 2).await?;
+                    }
+                    let found = during_the_delete("acme", async || total("acme").await).await?;
+                    assert_eq!(found, if saved { 3 } else { 1 });
+                    assert_eq!(rows("acme").await?, none());
+                    Ok(())
+                })
+                .await;
+        }
+    }
+}
+
+#[laravel::test]
+async fn a_save_after_the_delete_of_its_tenant_leaves_no_snapshot_for_a_new_tenant_of_its_id() {
+    for created in [false, true] {
+        let deployment = Deployment::new(&format!("reborn_{created}"), Mode::OneDatabase);
+        deployment
+            .run(deployment.app(|app| app), async || {
+                central(create_projected).await?;
+                create("acme").await?;
+                append("acme", 1).await?;
+                let work = async move || {
+                    db::transaction(async |_| {
+                        db::after_commit(move || async move {
+                            tenants::delete(tenant_id("acme")).await?;
+                            if created {
+                                create("acme").await?;
+                                append("acme", 5).await?;
+                            }
+                            Ok(())
+                        })
+                        .await?;
+                        stream::<Counted>("7").state().await
+                    })
+                    .await
+                };
+                assert_eq!(run(tenant_id("acme"), work).await?.total, 1);
+
+                assert_eq!(snapshots("acme").await?, 0);
+                if created {
+                    assert_eq!(total("acme").await?, 5);
+                    assert_eq!(snapshots("acme").await?, 1);
+                }
+                Ok(())
+            })
+            .await;
+    }
 }
 
 #[laravel::test]

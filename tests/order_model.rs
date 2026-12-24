@@ -58,6 +58,16 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
         "It inserts one row of `sourcery_signals`, a central table that no statement of the step \
          reads or locks. The row of each append is new, so it waits on no other row.",
     ),
+    (
+        "snapshot::build",
+        "It reads the program's own file, once in a process, before the append's transaction. It \
+         sends no statement.",
+    ),
+    (
+        "snapshot::find",
+        "It reads one row of `sourcery_snapshots`, without a lock, and only for an aggregate with \
+         snapshots. No statement of the step reads or locks that table.",
+    ),
 ];
 
 /// What the model takes of each statement: what it locks, what it waits for, and what it sees,
@@ -307,9 +317,17 @@ const AWAITS: &[(&str, &[&str])] = &[
     ),
     (
         "store::Stream::execute",
-        &["watch", "transaction(decide)", "decide", "last", "sleep"],
+        &[
+            "watch",
+            "build",
+            "transaction(decide)",
+            "decide",
+            "last",
+            "sleep",
+            "save",
+        ],
     ),
-    ("store::Stream::load", &["get"]),
+    ("store::Stream::load", &["find", "get"]),
 ];
 
 /// The SQL of each statement of a step, as the database gets it: in lower case, without quotes
