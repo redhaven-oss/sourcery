@@ -1,22 +1,26 @@
 name: Release
 
-# Publishes each crate of the workspace to crates.io when a tag such as `v0.2.0` is pushed. The tag
-# names a commit of main, and the version in `Cargo.toml`. The job reads the secret
-# `CARGO_REGISTRY_TOKEN` of the environment `release`: a crates.io token that may publish each
-# crate. Let only a `v*` tag use that environment, so that a workflow on a branch can't read the
-# token. Let only an admin push a `v*` tag, with a ruleset such as "Release tags" of the
-# repository redhaven-oss/tenantry.
+# Publishes `redhaven-sourcery` and its macros to crates.io when main gets a version in `Cargo.toml` that
+# crates.io doesn't have, then tags the commit with `v` and the version. So a pull request that
+# raises the version releases it when it merges, and no one tags by hand. A push to main whose
+# version crates.io has publishes nothing, so a run that stopped can run again. The org secret
+# `CARGO_REGISTRY_TOKEN` holds a crates.io token that may publish each crate. Give only the
+# repositories that publish access to it.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   publish:
     runs-on: ubuntu-latest
-    environment: release
     steps:
       - uses: actions/checkout@v5
         with:
@@ -24,27 +28,43 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-semver-checks
-      - name: The tag names a commit of main, and the version in Cargo.toml
+      - name: The version in Cargo.toml, and whether crates.io has it
+        id: version
         run: |
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "The tag $GITHUB_REF_NAME names a commit that main doesn't have. Tag a commit of main." >&2
-            exit 1
-          fi
           version=$(cargo metadata --no-deps --format-version 1 |
             jq -r '.packages[] | select(.name == "redhaven-sourcery") | .version')
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "The tag $GITHUB_REF_NAME isn't v$version, the version in Cargo.toml." >&2
-            exit 1
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if cargo info --color never "redhaven-sourcery@$version" --registry crates-io 2>&1 |
+            grep -qE "^version: $version( |$)"; then
+            echo "crates.io has redhaven-sourcery $version, so this run publishes nothing."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
           fi
+      - if: steps.version.outputs.new == 'true'
+        uses: Swatinem/rust-cache@v2
+      - if: steps.version.outputs.new == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks
       - name: Checks, and the tests on SQLite
+        if: steps.version.outputs.new == 'true'
         run: scripts/check
       - name: The public API against crates.io
+        if: steps.version.outputs.new == 'true'
         run: scripts/semver
       - name: Publish
-        run: cargo publish --workspace --features redhaven-sourcery/database-sqlite
+        if: steps.version.outputs.new == 'true'
+        run: scripts/publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - name: Tag the release
+        if: steps.version.outputs.new == 'true'
+        run: |
+          tag="v${{ steps.version.outputs.version }}"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "The tag $tag exists already."
+          else
+            git tag "$tag" "$GITHUB_SHA"
+            git push origin "$tag"
+          fi
