@@ -50,6 +50,7 @@ pub enum Cause {
 /// Each error reaches the caller in a [`laravel::Error`], so `?` returns it from a handler with
 /// its status. `downcast_ref::<redhaven_sourcery::Error>()` reads it back.
 #[derive(Debug, thiserror::Error, Status)]
+#[non_exhaustive]
 pub enum Error {
     /// Another writer appended to the stream first, so the command didn't decide on the stream's
     /// last events.
@@ -188,6 +189,32 @@ pub enum Error {
         /// The event's stored name.
         event: String,
     },
+    /// An event has a shape that the program doesn't know, so the program doesn't read its payload.
+    /// A newer version of the program appended it, as while a deploy runs.
+    ///
+    /// A projector that names the event fails at it, waits, and tries again. It never stops for it.
+    #[error(
+        "an event `{event}` of `{aggregate}` has the shape {shape}, which this program doesn't \
+         know: a newer version of the program appended it; finish the deploy, so that each process \
+         runs the newer version"
+    )]
+    NewerShape {
+        /// The stored name of the aggregate.
+        aggregate: String,
+        /// The event's stored name.
+        event: String,
+        /// The shape of the event's payload.
+        shape: i32,
+    },
+    /// Sourcery's tables lack the columns of [`add_event_details!`](crate::add_event_details). It
+    /// counts no attempt of a projector.
+    #[error(
+        "Sourcery's tables lack the columns that this version of Sourcery needs; add a migration \
+         that holds `redhaven_sourcery::add_event_details!();`, such as \
+         `database/migrations/2026_12_24_000000_add_sourcery_event_details.rs`, then run `laravel \
+         migrate`"
+    )]
+    NotMigrated,
     /// An event's struct doesn't serialize to JSON, so the event has no payload to append.
     #[error(
         "the event `{event}` of `{aggregate}` doesn't serialize to JSON: {source}; give its struct \

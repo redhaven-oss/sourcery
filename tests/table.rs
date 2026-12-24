@@ -1,4 +1,4 @@
-//! The tables of `create_tables!`, and what an append writes.
+//! The tables of `create_tables!` and `add_event_details!`, and what an append writes.
 
 mod common;
 
@@ -18,6 +18,8 @@ struct Row {
     version: i64,
     event: String,
     payload: serde_json::Value,
+    metadata: Option<serde_json::Value>,
+    shape: Option<i32>,
     appended_at: Timestamp,
 }
 
@@ -42,7 +44,9 @@ async fn the_table_has_a_column_for_each_fact_of_an_event() -> laravel::Result<(
             "appended_at",
             "event",
             "id",
+            "metadata",
             "payload",
+            "shape",
             "stream_id",
             "tenant_id",
             "version"
@@ -112,6 +116,7 @@ async fn an_append_writes_the_event_s_id_names_version_payload_and_time(
     assert_eq!(shipped.payload, serde_json::Value::Null);
     for row in &rows {
         assert_eq!(row.id.get_version_num(), 7);
+        assert_eq!((&row.metadata, row.shape), (&None, Some(1)));
     }
     assert_ne!(placed.id, shipped.id);
     Ok(())
@@ -229,6 +234,7 @@ async fn the_tables_of_the_order_have_the_tenant_first_in_each_key_and_its_type_
             "next_attempt_at",
             "position",
             "projector",
+            "revision",
             "stopped",
             "tenant_id"
         ]

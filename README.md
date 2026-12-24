@@ -14,7 +14,7 @@ It needs `laravel-rust` 0.5 and Rust 1.99. Its tests run on SQLite, PostgreSQL, 
 ```toml
 [dependencies]
 laravel-rust = { version = "0.5", features = ["database-postgres"] }
-redhaven-sourcery = "0.1"
+redhaven-sourcery = "0.2"
 serde = { version = "1", features = ["derive"] }
 ```
 
@@ -24,6 +24,12 @@ Add a migration that creates the tables of the events, such as `database/migrati
 
 ```rust,ignore
 redhaven_sourcery::create_tables!();
+```
+
+Add a second migration that adds columns to them, such as `database/migrations/2026_01_01_000001_add_sourcery_event_details.rs`:
+
+```rust,ignore
+redhaven_sourcery::add_event_details!();
 ```
 
 Add the provider to the application, then run `laravel migrate`:

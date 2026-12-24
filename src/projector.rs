@@ -16,6 +16,7 @@ use crate::order::{self, Hold, LIMITS, Limits, Ordered};
 use crate::stop;
 use crate::tenant::{CHECKPOINTS, COLUMN, HEADS, Tenant};
 
+const REVISION: i32 = 1;
 const MOST_ATTEMPTS: u32 = 10;
 const CLEAR_ATTEMPTS: u32 = 3;
 const IDLE: Duration = Duration::from_secs(10);
@@ -36,6 +37,8 @@ const SQLITE_PRIMARY_CODE: i32 = 0xff;
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Recorded {
+    /// The event's ID: a UUID of version 7.
+    pub id: Uuid,
     /// The ID of the event's tenant. It is empty for an event of no tenant.
     pub tenant: String,
     /// The stored name of the event's aggregate.
@@ -325,9 +328,9 @@ struct Checkpoint {
 ///
 /// [`Error::ProjectorInTransaction`] inside a transaction, [`Error::UnknownProjector`],
 /// [`Error::SameProjectorName`], an error of the scope, [`Error::TenantUnreachable`] when the
-/// tenancy package's hold doesn't let a transaction commit, or the database's error, as when the
-/// insert of the checkpoint waits past the lock wait timeout. Each round that fails changes
-/// nothing.
+/// tenancy package's hold doesn't let a transaction commit, [`Error::NotMigrated`], or the
+/// database's error, as when the insert of the checkpoint waits past the lock wait timeout. Each
+/// round that fails changes nothing.
 pub async fn run(projector: &str, limits: Limits) -> laravel::Result<Ran> {
     Ok(run_in(projector, limits, Lane::Run).await?.ran)
 }
@@ -829,6 +832,7 @@ async fn handle(projector: &Projector, tenant: &str, ordered: Ordered) -> larave
 
 async fn handled_by(projector: &Projector, tenant: &str, ordered: Ordered) -> laravel::Result<()> {
     let recorded = Recorded {
+        id: ordered.id,
         tenant: tenant.to_owned(),
         aggregate: ordered.aggregate,
         stream_id: ordered.stream_id,
@@ -837,6 +841,16 @@ async fn handled_by(projector: &Projector, tenant: &str, ordered: Ordered) -> la
         appended_at: ordered.appended_at,
     };
     let handled = (projector.handle)(&ordered.event, ordered.payload, &recorded);
+    if handled.is_some()
+        && let Some(shape) = event::unknown_shape(ordered.shape)
+    {
+        return Err(Error::NewerShape {
+            aggregate: recorded.aggregate.clone(),
+            event: ordered.event,
+            shape,
+        }
+        .into());
+    }
     if handled.is_some() && !event::of_the_aggregate(&recorded.aggregate, &ordered.event) {
         return Err(Error::EventOfNoAggregate {
             projector: projector.name,
@@ -918,7 +932,7 @@ async fn record(
         let stopped = match stops {
             Stops::Now | Stops::Hung => true,
             Stops::After | Stops::AfterAStop => attempts >= MOST_ATTEMPTS,
-            Stops::Never => false,
+            Stops::Never | Stops::NotBeforeTheDeploy => false,
         };
         let error = bounded(&failure);
         db::table(CHECKPOINTS)
@@ -963,6 +977,9 @@ enum Fault {
 }
 
 fn fault(error: &laravel::Error, driver: Driver, connection: &str, open: Duration) -> Fault {
+    if matches!(error.downcast_ref::<Error>(), Some(Error::NotMigrated)) {
+        return Fault::Outage;
+    }
     if !of_the_environment(error, driver) {
         return Fault::Handler;
     }
@@ -1011,6 +1028,7 @@ enum Stops {
     AfterAStop,
     Hung,
     Never,
+    NotBeforeTheDeploy,
 }
 
 fn cause(idle: bool, stops: Stops) -> Option<Cause> {
@@ -1026,11 +1044,10 @@ fn counted_at(cause: Option<Cause>, end: Ended, position: i64) -> Option<(Cause,
 }
 
 fn stops(error: &laravel::Error, driver: Driver) -> Stops {
-    if matches!(
-        error.downcast_ref::<Error>(),
-        Some(Error::Gap { .. } | Error::EventOfNoAggregate { .. })
-    ) {
-        return Stops::Now;
+    match error.downcast_ref::<Error>() {
+        Some(Error::Gap { .. } | Error::EventOfNoAggregate { .. }) => return Stops::Now,
+        Some(Error::NewerShape { .. }) => return Stops::NotBeforeTheDeploy,
+        _ => {}
     }
     let lock_wait = error
         .downcast_ref::<DatabaseError>()
@@ -1177,6 +1194,7 @@ async fn create(tenant: &str, projector: &'static str, lane: Lane) -> laravel::R
             position: 0_i64,
             attempts: 0_i32,
             stopped: false,
+            revision: REVISION,
         };
         let waits_for_the_builder = lane == Lane::Live && too_far_behind(head, 0);
         let checkpoint = if waits_for_the_builder || lane == Lane::Builder {
@@ -1185,7 +1203,7 @@ async fn create(tenant: &str, projector: &'static str, lane: Lane) -> laravel::R
         } else {
             checkpoint
         };
-        db::table(CHECKPOINTS).insert(checkpoint).await?;
+        order::migrated(db::table(CHECKPOINTS).insert(checkpoint).await)?;
         hold.last(tenant, Work::Projector(projector), false).await?;
         Ok(if waits_for_the_builder {
             Created::Building
@@ -1444,6 +1462,7 @@ mod tests {
         assert_eq!(other.cause, None);
         assert_eq!(cause(false, Stops::Never), Some(Cause::LockWait));
         assert_eq!(cause(false, Stops::Now), None);
+        assert_eq!(cause(false, Stops::NotBeforeTheDeploy), None);
 
         for end in [Ended::Waits, Ended::Stopped] {
             assert_eq!(counted_at(idle.cause, end, 4), Some((Cause::Idle, 4)));

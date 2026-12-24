@@ -10,7 +10,8 @@
 //! commands.
 //!
 //! The database keeps each stream, in the table `sourcery_events`. A migration of the application
-//! creates Sourcery's tables with [`create_tables!`], on the database that the migration runs on.
+//! creates Sourcery's tables with [`create_tables!`], on the database that the migration runs on. A
+//! second migration adds columns to them with [`add_event_details!`].
 //! Add [`SourceryServiceProvider`] to the application's providers. Its own migration creates the
 //! tables of the poller, and it runs the step and the projectors in the background.
 //! [`stream`] names a stream. Its [`state`](Stream::state) reads the events, and
@@ -320,6 +321,9 @@
 //! - After 10 attempts, about 8 minutes after the first, the projector stops for the tenant.
 //!   Sourcery reports [`Error::ProjectorStopped`] through `laravel::report`, once. The other
 //!   projectors, and the other tenants, run on. The projector stays stopped until it is restarted.
+//! - An event whose shape the program doesn't know is a failure with [`Error::NewerShape`], and
+//!   counts, but it never stops the projector: a newer version of the program appended it, and the
+//!   projector goes on when that version runs. A projector that doesn't name the event passes it.
 //! - A gap in the order stops the projector at once. So does an event whose stored name doesn't
 //!   start with its aggregate's, which only a writer other than Sourcery writes. Only a change of
 //!   the data fixes either, so a later attempt would fail the same way.
@@ -333,6 +337,8 @@
 //!   and SQLite's `SQLITE_FULL`, `SQLITE_IOERR` and `SQLITE_NOMEM`.
 //! - Such a failure counts no attempt only on the round's own connection. A handler's failure on
 //!   another connection, as a database that it can't reach, counts on its event.
+//! - Tables without the columns of [`add_event_details!`] count no attempt: the run returns
+//!   [`Error::NotMigrated`], and goes on once the migration ran.
 //! - A round that sat 10 seconds between statements loses its session on a slot: the database
 //!   ends it. That counts on its event too, with the text "sat 10 s between statements". The
 //!   next round runs on a fresh connection.
@@ -416,7 +422,7 @@
 //! each of its tables to the tenancy package, so the delete of a tenant deletes the tenant's events
 //! and its order.
 //!
-//! The migration of [`create_tables!`] goes where the tenants' tables go:
+//! The migrations of [`create_tables!`] and [`add_event_details!`] go where the tenants' tables go:
 //!
 //! - With one database for all tenants, in the application's migrations.
 //! - With a database for each tenant, in the tenant migrations, such as the folder

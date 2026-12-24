@@ -7,7 +7,7 @@ use laravel::db::{self, DatabaseError, ErrorKind, col, values};
 
 use crate::aggregate::{Aggregate, Named, fold};
 use crate::error::{Error, Work};
-use crate::event::EventSet;
+use crate::event::{self, EventSet};
 use crate::order::{self, Hold, still_open};
 use crate::tenant::{COLUMN, EVENTS, Tenant};
 use crate::{lease, queue};
@@ -93,7 +93,8 @@ const PAUSE_MICROSECONDS: u64 = 4_000;
 ///
 /// The tables this macro creates never change. A later release that changes a table adds a macro
 /// of its own, for a new migration file, and leaves this one as it is. So a migration that ran
-/// never changes what it means.
+/// never changes what it means. [`add_event_details!`](crate::add_event_details) is such a macro,
+/// and each application runs it too.
 #[macro_export]
 macro_rules! create_tables {
     () => {
@@ -188,6 +189,57 @@ macro_rules! create_tables {
     };
 }
 
+/// Defines a migration's `migrate` function that adds the columns of the details to Sourcery's
+/// tables.
+///
+/// Put the macro alone in a migration file of the application, beside the one of
+/// [`create_tables!`](crate::create_tables), with a later date in its name. A new application runs
+/// both migrations, in two files. An application that has the tables adds this one:
+///
+/// ```no_run
+/// // database/migrations/2026_12_24_000000_add_sourcery_event_details.rs
+/// redhaven_sourcery::add_event_details!();
+/// ```
+///
+/// Run the migration before the new version of the program starts. Sourcery 0.1 works with the
+/// columns too. Without them, this version returns
+/// [`Error::NotMigrated`](crate::Error::NotMigrated).
+///
+/// It adds two columns to `sourcery_events`:
+///
+/// | Column | Holds |
+/// | --- | --- |
+/// | `metadata` | What the application says about the event, as JSON, or none |
+/// | `shape` | Which shape of its struct the payload has, from 1. None counts as 1 |
+///
+/// And it adds one column to `sourcery_checkpoints`:
+///
+/// | Column | Holds |
+/// | --- | --- |
+/// | `revision` | The projector's revision that wrote its tables, from 1. None counts as 1 |
+///
+/// The rows that the tables already hold get none in each column. On MySQL and MariaDB, the
+/// migration adds each column with `algorithm=instant`, so the database copies no table. When the
+/// database can't, the migration fails, and doesn't copy the table instead.
+#[macro_export]
+macro_rules! add_event_details {
+    () => {
+        pub async fn migrate(tx: &mut ::laravel::db::Transaction<'_>) -> ::laravel::Result<()> {
+            tx.schema()
+                .alter("sourcery_events", |table| {
+                    table.jsonb("metadata").nullable().instant();
+                    table.integer("shape").nullable().instant();
+                })
+                .await?;
+            tx.schema()
+                .alter("sourcery_checkpoints", |table| {
+                    table.integer("revision").nullable().instant();
+                })
+                .await
+        }
+    };
+}
+
 /// The stream of the aggregate `A` whose ID is `id`, as in `stream::<Order>(id)`.
 ///
 /// The ID is the text of `id`'s `Display`, so a string, a `laravel::str::Uuid`, a
@@ -261,7 +313,8 @@ impl<A: Aggregate> Stream<A> {
     ///
     /// [`Error::NoProvider`], [`Error::InvalidName`], [`Error::InvalidId`], an error of the tenant,
     /// such as [`Error::Outside`] or [`Error::OtherConnection`], [`Error::UnknownEvent`],
-    /// [`Error::InvalidPayload`], or the database's error.
+    /// [`Error::NewerShape`], [`Error::InvalidPayload`], [`Error::NotMigrated`], or the database's
+    /// error.
     pub async fn state(&self) -> laravel::Result<A> {
         let tenant = self.check()?;
         Ok(self.load(&tenant).await?.state)
@@ -313,8 +366,8 @@ impl<A: Aggregate> Stream<A> {
     /// [`Error::Conflict`], [`Error::TenantUnreachable`], [`Error::NoProvider`],
     /// [`Error::InvalidName`], [`Error::InvalidId`],
     /// an error of the tenant, such as [`Error::Outside`] or [`Error::OtherConnection`],
-    /// [`Error::UnknownEvent`], [`Error::InvalidEvent`], [`Error::InvalidPayload`], or the
-    /// database's error.
+    /// [`Error::UnknownEvent`], [`Error::NewerShape`], [`Error::InvalidEvent`],
+    /// [`Error::InvalidPayload`], [`Error::NotMigrated`], or the database's error.
     pub async fn execute<E>(
         &self,
         command: impl Fn(&A) -> Result<Vec<A::Event>, E>,
@@ -388,8 +441,8 @@ impl<A: Aggregate> Stream<A> {
     }
 
     async fn load(&self, tenant: &Tenant) -> laravel::Result<Loaded<A>> {
-        let rows: Vec<(i64, String, serde_json::Value)> = db::table(EVENTS)
-            .select(["version", "event", "payload"])
+        let rows = db::table(EVENTS)
+            .select(["version", "event", "payload", "shape"])
             .filter(
                 col(COLUMN).eq(tenant.as_str())
                     & col("aggregate").eq(A::NAME)
@@ -398,15 +451,24 @@ impl<A: Aggregate> Stream<A> {
             .order_by("version")
             .use_write_connection()
             .get()
-            .await?;
+            .await;
+        let rows: Vec<(i64, String, serde_json::Value, Option<i32>)> = order::migrated(rows)?;
         let version = rows.last().map_or(0, |(version, ..)| *version);
         let mut events = Vec::with_capacity(rows.len());
-        for (expected, (version, event, payload)) in (1..).zip(rows) {
+        for (expected, (version, event, payload, shape)) in (1..).zip(rows) {
             if version != expected {
                 return Err(Error::BrokenStream {
                     aggregate: A::NAME,
                     id: self.id.clone(),
                     version: expected,
+                }
+                .into());
+            }
+            if let Some(shape) = event::unknown_shape(shape) {
+                return Err(Error::NewerShape {
+                    aggregate: A::NAME.to_owned(),
+                    event,
+                    shape,
                 }
                 .into());
             }
@@ -464,6 +526,8 @@ impl<A: Aggregate> Stream<A> {
                 version: version,
                 event: event.name(),
                 payload: payload,
+                metadata: None::<serde_json::Value>,
+                shape: event::SHAPE,
                 appended_at: appended_at,
             });
         }

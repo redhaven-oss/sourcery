@@ -11,6 +11,10 @@ use crate::tenant::{self, COLUMN, EVENTS, HEADS, POSITIONS, Reached, Tenant, UNP
 const MARIADB_SNAPSHOT_CONFLICT: u16 = 1020;
 const INNODB_DEADLOCK: u16 = 1213;
 const POSTGRES_DEADLOCK: &str = "40P01";
+const MYSQL_UNKNOWN_COLUMN: u16 = 1054;
+const POSTGRES_UNKNOWN_COLUMN: &str = "42703";
+const SQLITE_ERROR: &str = "1";
+const SQLITE_UNKNOWN_COLUMN: [&str; 2] = ["no such column", "has no column named"];
 const MOST_EVENTS: u64 = 500;
 const SLOT_LOCK_WAIT_SECONDS: i64 = 10;
 pub(crate) const SLOT: &str = "sourcery_visit_";
@@ -134,6 +138,10 @@ pub struct Ordered {
     pub event: String,
     /// Its payload, as JSON.
     pub payload: serde_json::Value,
+    /// What the application says about it, as JSON.
+    pub metadata: Option<serde_json::Value>,
+    /// Which shape of its struct the payload has, from 1. None counts as 1.
+    pub shape: Option<i32>,
     /// When it was appended, from `laravel::now()`.
     pub appended_at: Timestamp,
 }
@@ -465,6 +473,8 @@ type OrderedRow = (
     i64,
     String,
     serde_json::Value,
+    Option<serde_json::Value>,
+    Option<i32>,
     Timestamp,
 );
 
@@ -478,8 +488,8 @@ type OrderedRow = (
 ///
 /// # Errors
 ///
-/// An error of the scope, [`Error::Gap`] when a position after `after` has no event, or the
-/// database's error.
+/// An error of the scope, [`Error::Gap`] when a position after `after` has no event,
+/// [`Error::NotMigrated`], or the database's error.
 pub async fn read(after: i64, limit: u64) -> laravel::Result<Vec<Ordered>> {
     let tenant = Tenant::current(Work::Order)?;
     read_in(tenant.as_str(), after, limit).await
@@ -488,7 +498,7 @@ pub async fn read(after: i64, limit: u64) -> laravel::Result<Vec<Ordered>> {
 pub(crate) async fn read_in(tenant: &str, after: i64, limit: u64) -> laravel::Result<Vec<Ordered>> {
     let at = |column: &str| format!("{POSITIONS}.{column}");
     let of = |column: &str| format!("{EVENTS}.{column}");
-    let rows: Vec<OrderedRow> = db::table(POSITIONS)
+    let rows = db::table(POSITIONS)
         .join(EVENTS, col(of("id")).eq(col(at("event_id"))))
         .select([
             at("position"),
@@ -498,6 +508,8 @@ pub(crate) async fn read_in(tenant: &str, after: i64, limit: u64) -> laravel::Re
             of("version"),
             of("event"),
             of("payload"),
+            of("metadata"),
+            of("shape"),
             of("appended_at"),
         ])
         .filter(col(at(COLUMN)).eq(tenant) & col(at("position")).gt(after))
@@ -505,11 +517,22 @@ pub(crate) async fn read_in(tenant: &str, after: i64, limit: u64) -> laravel::Re
         .limit(limit)
         .use_write_connection()
         .get()
-        .await?;
+        .await;
+    let rows: Vec<OrderedRow> = migrated(rows)?;
     let mut ordered = Vec::with_capacity(rows.len());
-    for (expected, (position, id, aggregate, stream_id, version, event, payload, appended_at)) in
-        (after + 1..).zip(rows)
-    {
+    for (expected, row) in (after + 1..).zip(rows) {
+        let (
+            position,
+            id,
+            aggregate,
+            stream_id,
+            version,
+            event,
+            payload,
+            metadata,
+            shape,
+            appended_at,
+        ) = row;
         if position != expected {
             return Err(Error::Gap {
                 tenant: tenant.to_owned(),
@@ -525,10 +548,38 @@ pub(crate) async fn read_in(tenant: &str, after: i64, limit: u64) -> laravel::Re
             version,
             event,
             payload,
+            metadata,
+            shape,
             appended_at,
         });
     }
     Ok(ordered)
+}
+
+pub(crate) fn migrated<T>(done: laravel::Result<T>) -> laravel::Result<T> {
+    match done {
+        Err(error) if lacks_a_column(&error) => Err(Error::NotMigrated.into()),
+        done => done,
+    }
+}
+
+fn lacks_a_column(error: &laravel::Error) -> bool {
+    error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error)
+        .is_some_and(|server| {
+            unknown_column(server.mysql_errno, server.code.as_deref(), &server.message)
+        })
+}
+
+fn unknown_column(number: Option<u16>, code: Option<&str>, message: &str) -> bool {
+    let of_sqlite = matches!(code, None | Some(SQLITE_ERROR));
+    number == Some(MYSQL_UNKNOWN_COLUMN)
+        || code == Some(POSTGRES_UNKNOWN_COLUMN)
+        || (of_sqlite
+            && SQLITE_UNKNOWN_COLUMN
+                .iter()
+                .any(|text| message.contains(text)))
 }
 
 pub(crate) async fn event_at(tenant: &str, position: i64) -> laravel::Result<Option<Uuid>> {
@@ -767,6 +818,27 @@ mod tests {
                 !rolls_back_the_transaction(number, code),
                 "{number:?} {code:?}"
             );
+        }
+    }
+
+    #[test]
+    fn an_unknown_column_is_1054_42703_or_a_message_of_sqlite_which_has_no_code_of_its_own() {
+        for (number, code, message) in [
+            (Some(1054), Some("42S22"), "Unknown column 'shape'"),
+            (None, Some("42703"), "column \"shape\" does not exist"),
+            (None, None, "no such column: shape in select"),
+            (None, Some("1"), "table t has no column named revision"),
+        ] {
+            assert!(unknown_column(number, code, message), "{message}");
+        }
+        for (number, code, message) in [
+            (Some(1146), Some("42S02"), "Table 't' doesn't exist"),
+            (None, Some("42P01"), "relation \"t\" does not exist"),
+            (None, Some("1"), "no such table: t"),
+            (None, None, "no such table: t in select"),
+            (None, Some("1811"), "no such column: raised by a trigger"),
+        ] {
+            assert!(!unknown_column(number, code, message), "{message}");
         }
     }
 

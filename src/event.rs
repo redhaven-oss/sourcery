@@ -2,6 +2,8 @@ pub use redhaven_sourcery_macros::{Event, EventSet, projector};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+pub(crate) const SHAPE: i32 = 1;
+
 /// A fact that happened, such as an order that a customer placed.
 ///
 /// An event is a struct with a stable stored name. Derive `Event` on the struct, and give the
@@ -278,6 +280,10 @@ pub const fn same_name(a: &str, b: &str) -> bool {
         (a, b) = (rest_a, rest_b);
     }
     a.is_empty() && b.is_empty()
+}
+
+pub(crate) fn unknown_shape(shape: Option<i32>) -> Option<i32> {
+    shape.filter(|shape| *shape != SHAPE)
 }
 
 pub(crate) const fn named_for(aggregate: &str, names: &[&str]) -> bool {

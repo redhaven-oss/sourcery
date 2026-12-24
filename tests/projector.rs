@@ -132,6 +132,7 @@ async fn project(projector: &'static str, recorded: &Recorded, total: u64) -> la
             version: recorded.version,
             total: i64::try_from(total)?,
             appended_at: recorded.appended_at.as_second(),
+            event_id: recorded.id.to_string(),
         })
         .await?;
     fault(projector, recorded)
@@ -261,7 +262,7 @@ async fn create_read_tables() -> laravel::Result<()> {
              projector VARCHAR(128) NOT NULL, position BIGINT NOT NULL, \
              aggregate VARCHAR(128) NOT NULL, stream_id VARCHAR(255) NOT NULL, \
              version BIGINT NOT NULL, total BIGINT NOT NULL, appended_at BIGINT NOT NULL, \
-             PRIMARY KEY (tenant_id, projector, position))",
+             event_id VARCHAR(36) NOT NULL, PRIMARY KEY (tenant_id, projector, position))",
         )
         .statement()
         .await?;
@@ -466,6 +467,20 @@ async fn each_event_reaches_its_projector_once_in_order_with_where_it_was_record
                 row(5, "order", "2", 1),
             ]
         );
+        let ids: Vec<String> = db::table("projected")
+            .select(["event_id"])
+            .filter(col("tenant_id").eq("order"))
+            .order_by("position")
+            .get()
+            .await?;
+        let events: Vec<laravel::str::Uuid> = db::table("sourcery_positions")
+            .select(["event_id"])
+            .filter(col("tenant_id").eq("order"))
+            .order_by("position")
+            .get()
+            .await?;
+        let events: Vec<String> = events.iter().map(ToString::to_string).collect();
+        assert_eq!(ids, events);
         let appended: Vec<i64> = db::table("projected")
             .select(["appended_at"])
             .filter(col("tenant_id").eq("order"))
@@ -1880,6 +1895,56 @@ async fn a_handler_whose_own_query_fails_to_decode_stops_after_10_attempts() {
             .insert(values! { tenant_id: "decodes", total: 0_i64 })
             .await?;
         stops_after_10_attempts("decodes", "decodes", 0, "decoding column").await
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn an_event_of_a_newer_shape_never_stops_its_projector_and_another_projector_passes_it() {
+    deployed("projector_newer_shape", async || {
+        append::<Order>("newer_shape", "1", 3, false).await?;
+        drain("newer_shape").await?;
+        db::table("sourcery_events")
+            .filter(col("version").eq(2_i64))
+            .update(values! { shape: 2_i32, payload: serde_json::json!({ "sum": 2 }) })
+            .await?;
+
+        for attempt in 1..=12 {
+            let events = u64::from(attempt == 1);
+            assert_eq!(
+                run("sales", "newer_shape", LIMITS).await?,
+                ran(events, Ended::Waits)
+            );
+            let checkpoint = checkpoint_of("newer_shape", "sales").await?;
+            assert_eq!(
+                (checkpoint.position, checkpoint.attempts, checkpoint.stopped),
+                (1, attempt, false),
+                "a newer shape counts and never stops the projector"
+            );
+            assert!(checkpoint.next_attempt_at.is_some());
+            let error = checkpoint.last_error.unwrap();
+            assert!(
+                error.starts_with("an event `order.placed` of `order` has the shape 2"),
+                "{error}"
+            );
+            time_passes("newer_shape", "sales").await?;
+        }
+        assert_eq!(
+            run("shipments", "newer_shape", LIMITS).await?,
+            ran(3, Ended::Done)
+        );
+        assert_eq!(reported("newer_shape"), [] as [String; 0]);
+
+        db::table("sourcery_events")
+            .filter(col("version").eq(2_i64))
+            .update(values! { shape: 1_i32, payload: serde_json::json!({ "total": 2 }) })
+            .await?;
+        assert_eq!(
+            run("sales", "newer_shape", LIMITS).await?,
+            ran(2, Ended::Done)
+        );
+        assert_eq!(positions("newer_shape", "sales").await?, from_1(3));
+        Ok(())
     })
     .await;
 }
