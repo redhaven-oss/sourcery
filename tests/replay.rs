@@ -16,7 +16,7 @@ use common::{
 };
 use laravel::db::{self, Driver, ErrorKind, col, values};
 use laravel::foundation::Application;
-use laravel::testing::MakesConsoleRequests;
+use laravel::testing::{MakesConsoleRequests, TestCommandResult};
 use redhaven_sourcery::__private::{Ended, LIMITS, Limits, Poller, Ran, Times};
 use redhaven_sourcery::{Error, EventSet, Recorded, projector, stream};
 use redhaven_tenant_contract::{Current, Id, Listing, Reach, Reaching, Tenancy, Work};
@@ -1010,6 +1010,17 @@ async fn a_replay_asked_for_during_a_round_or_a_build_starts_from_the_first_even
     .await;
 }
 
+/// Runs `sourcery:replay daily`, which reads page after page of the tenants.
+async fn replay_each(app: &Application) -> TestCommandResult {
+    let command = async { app.command("sourcery:replay daily").await };
+    bounded(
+        "`sourcery:replay daily`",
+        "the read of the tenants begins again after its last page",
+        command,
+    )
+    .await
+}
+
 #[laravel::test]
 async fn sourcery_replay_asks_for_a_replay_of_one_tenant_or_of_each_and_the_builder_runs_it() {
     deployed("replay_command", async |app| {
@@ -1042,7 +1053,7 @@ async fn sourcery_replay_asks_for_a_replay_of_one_tenant_or_of_each_and_the_buil
         assert_eq!(revisions().await?, [Some(0), Some(3), Some(3), Some(3)]);
 
         HELD.lock().unwrap().push("held".into());
-        app.command("sourcery:replay daily")
+        replay_each(&app)
             .await
             .assert_failed()
             .assert_error_output_contains(
@@ -1055,7 +1066,7 @@ async fn sourcery_replay_asks_for_a_replay_of_one_tenant_or_of_each_and_the_buil
             .assert_failed()
             .assert_error_output_contains("couldn't run work in the tenant `held` now");
         HELD.lock().unwrap().clear();
-        app.command("sourcery:replay daily")
+        replay_each(&app)
             .await
             .assert_successful()
             .assert_output_contains("Asked for a replay of `daily` for 4 tenants");
@@ -1109,7 +1120,7 @@ async fn sourcery_replay_names_what_it_cant_replay_and_passes_over_a_tenant_that
                 })
                 .await?;
         }
-        app.command("sourcery:replay daily")
+        replay_each(&app)
             .await
             .assert_successful()
             .assert_output_contains("for 1 tenants");
@@ -1122,7 +1133,7 @@ async fn sourcery_replay_names_what_it_cant_replay_and_passes_over_a_tenant_that
             .filter(col("tenant_id").eq("deleted"))
             .update(values! { tenant_id: "deleting" })
             .await?;
-        app.command("sourcery:replay daily")
+        replay_each(&app)
             .await
             .assert_failed()
             .assert_error_output_contains("run `sourcery:replay daily --tenant=deleting`");
@@ -1147,7 +1158,7 @@ async fn sourcery_replay_goes_on_after_a_full_page_of_tenants() {
             })
             .collect();
         db::table("sourcery_checkpoints").insert(tenants).await?;
-        app.command("sourcery:replay daily")
+        replay_each(&app)
             .await
             .assert_successful()
             .assert_output_contains("for 501 tenants");
