@@ -94,8 +94,9 @@ const PAUSE_MICROSECONDS: u64 = 4_000;
 ///
 /// The tables this macro creates never change. A later release that changes a table adds a macro
 /// of its own, for a new migration file, and leaves this one as it is. So a migration that ran
-/// never changes what it means. [`add_event_details!`](crate::add_event_details) is such a macro,
-/// and each application runs it too.
+/// never changes what it means. [`add_event_details!`](crate::add_event_details) and
+/// [`add_reactions_and_snapshots!`](crate::add_reactions_and_snapshots) are such macros, and each
+/// application runs them too.
 #[macro_export]
 macro_rules! create_tables {
     () => {
@@ -195,7 +196,9 @@ macro_rules! create_tables {
 ///
 /// Put the macro alone in a migration file of the application, beside the one of
 /// [`create_tables!`](crate::create_tables), with a later date in its name. A new application runs
-/// both migrations, in two files. An application that has the tables adds this one:
+/// both migrations, in two files, and then the one of
+/// [`add_reactions_and_snapshots!`](crate::add_reactions_and_snapshots). An application that has
+/// the tables adds this one:
 ///
 /// ```no_run
 /// // database/migrations/2026_12_24_000000_add_sourcery_event_details.rs
@@ -237,6 +240,119 @@ macro_rules! add_event_details {
                 .alter("sourcery_checkpoints", |table| {
                     table.integer("revision").nullable().instant();
                     table.integer("failed_revision").nullable().instant();
+                })
+                .await
+        }
+    };
+}
+
+/// Defines a migration's `migrate` function that creates the tables of the reactors, of the
+/// reactions, and of the snapshots.
+///
+/// Put the macro alone in a migration file of the application, beside the ones of
+/// [`create_tables!`](crate::create_tables) and [`add_event_details!`](crate::add_event_details),
+/// with a later date in its name. A new application runs the three migrations, in three files. An
+/// application that has the other two adds this one:
+///
+/// ```no_run
+/// // database/migrations/2026_12_25_000000_add_sourcery_reactions_and_snapshots.rs
+/// redhaven_sourcery::add_reactions_and_snapshots!();
+/// ```
+///
+/// Run the migration before the new version of the program starts. Sourcery 0.2 works with the
+/// tables too. The migration changes no table that is there.
+///
+/// A reactor runs once for each event, outside the transaction. `sourcery_reactors` holds one row
+/// for each reactor of the program, for all tenants. So it has no `tenant_id`, and the delete of a
+/// tenant keeps its rows:
+///
+/// | Column | Holds |
+/// | --- | --- |
+/// | `reactor` | The reactor's stored name, of 128 characters at most |
+/// | `started_at` | When the reactor started: it handles the events appended from then on |
+///
+/// Its primary key is `reactor`. `sourcery_reactions` holds one row for each reaction that is due
+/// and not done. A reaction is one reactor's work for one event:
+///
+/// | Column | Holds |
+/// | --- | --- |
+/// | `tenant_id` | The ID of the event's tenant |
+/// | `reactor` | The reactor's stored name |
+/// | `event_id` | The event's ID |
+/// | `position` | The event's position: its place in its tenant's order |
+/// | `queue_at` | When the poller puts a job for the reaction on the queue, in milliseconds since 1970 by the database's clock. None when the last try failed |
+/// | `claimed_until` | Until when a job has the reaction, in milliseconds since 1970 by the database's clock, or none when no job took it |
+///
+/// Its primary key is `tenant_id`, `reactor`, and `event_id`. The index
+/// `sourcery_reactions_queue_at` on `queue_at`, `tenant_id`, `reactor`, and `event_id` lists the
+/// reactions of all tenants by `queue_at`.
+///
+/// `sourcery_snapshots` holds the saved state of a long stream:
+///
+/// | Column | Holds |
+/// | --- | --- |
+/// | `tenant_id` | The ID of the stream's tenant |
+/// | `aggregate` | The aggregate's stored name, of 128 characters at most |
+/// | `stream_id` | The stream's ID, of 255 characters at most |
+/// | `version` | The version of the last event in the state |
+/// | `build` | The build of the program that saved the state, of 64 characters at most |
+/// | `state` | The state, as the text of the JSON that the program wrote. No database changes it |
+///
+/// Its primary key is `tenant_id`, `aggregate`, and `stream_id`.
+///
+/// Each `tenant_id` has 63 characters at most, and is empty for no tenant. Each text column
+/// compares each character exactly. Sourcery names `sourcery_reactions` and `sourcery_snapshots`
+/// to the tenancy package, which deletes the rows of a tenant that it deletes.
+#[macro_export]
+macro_rules! add_reactions_and_snapshots {
+    () => {
+        pub async fn migrate(tx: &mut ::laravel::db::Transaction<'_>) -> ::laravel::Result<()> {
+            let exact = match tx.driver() {
+                ::laravel::db::Driver::MySql => ::core::option::Option::Some("utf8mb4_0900_bin"),
+                ::laravel::db::Driver::MariaDb => ::core::option::Option::Some("utf8mb4_nopad_bin"),
+                _ => ::core::option::Option::None,
+            };
+            let exactly = |column: &mut ::laravel::db::schema::ColumnDefinition| {
+                if let ::core::option::Option::Some(collation) = exact {
+                    column.collation(collation);
+                }
+            };
+            tx.schema()
+                .create("sourcery_reactors", |table| {
+                    table.charset("utf8mb4");
+                    exactly(table.string("reactor").length(128));
+                    table.timestamp("started_at");
+
+                    table.primary(["reactor"]);
+                })
+                .await?;
+            tx.schema()
+                .create("sourcery_reactions", |table| {
+                    table.charset("utf8mb4");
+                    exactly(table.string("tenant_id").length(63));
+                    exactly(table.string("reactor").length(128));
+                    table.uuid("event_id");
+                    table.big_integer("position");
+                    table.big_integer("queue_at").nullable();
+                    table.big_integer("claimed_until").nullable();
+
+                    table.primary(["tenant_id", "reactor", "event_id"]);
+                    table
+                        .index(["queue_at", "tenant_id", "reactor", "event_id"])
+                        .name("sourcery_reactions_queue_at");
+                })
+                .await?;
+            tx.schema()
+                .create("sourcery_snapshots", |table| {
+                    table.charset("utf8mb4");
+                    exactly(table.string("tenant_id").length(63));
+                    exactly(table.string("aggregate").length(128));
+                    exactly(table.string("stream_id").length(255));
+                    table.big_integer("version");
+                    exactly(table.string("build").length(64));
+                    exactly(table.long_text("state"));
+
+                    table.primary(["tenant_id", "aggregate", "stream_id"]);
                 })
                 .await
         }

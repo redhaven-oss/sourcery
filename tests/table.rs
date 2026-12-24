@@ -1,4 +1,5 @@
-//! The tables of `create_tables!` and `add_event_details!`, and what an append writes.
+//! The tables of `create_tables!`, `add_event_details!`, and `add_reactions_and_snapshots!`, and
+//! what an append writes.
 
 mod common;
 
@@ -288,6 +289,184 @@ async fn the_tenants_and_the_names_of_checkpoints_compare_each_character_exactly
 
     let count = db::table("sourcery_checkpoints").count().await?;
     assert_eq!(count, 6);
+    Ok(())
+}
+
+/// The columns of `table` that allow NULL, by name.
+async fn nullable(table: &str) -> laravel::Result<Vec<String>> {
+    let mut nullable: Vec<String> = db::default_connection()?
+        .schema()
+        .columns(table)
+        .await?
+        .into_iter()
+        .filter(|column| column.nullable)
+        .map(|column| column.name)
+        .collect();
+    nullable.sort();
+    Ok(nullable)
+}
+
+#[laravel::test(app = common::create)]
+async fn the_tables_of_the_reactions_and_the_snapshots_have_their_columns_and_keys()
+-> laravel::Result<()> {
+    let connection = db::default_connection()?;
+    let events = columns("sourcery_events").await?;
+    let type_of = |name: &str| {
+        let (_, type_name) = events.iter().find(|(column, _)| column == name).unwrap();
+        type_name.clone()
+    };
+    let name = type_of("aggregate");
+    let (id, tenant, stream) = (type_of("id"), type_of("tenant_id"), type_of("stream_id"));
+    let (whole, time) = (type_of("version"), type_of("appended_at"));
+    let (build, state) = match connection.driver() {
+        Driver::Sqlite => (name.clone(), "TEXT"),
+        Driver::Postgres => (name.replace("128", "64"), "text"),
+        Driver::MySql | Driver::MariaDb => (name.replace("128", "64"), "longtext"),
+    };
+    let typed = |columns: &[(&str, &str)]| -> Vec<(String, String)> {
+        let owned = |&(name, kind): &(&str, &str)| (name.to_owned(), kind.to_owned());
+        columns.iter().map(owned).collect()
+    };
+
+    assert_eq!(
+        columns("sourcery_reactors").await?,
+        typed(&[("reactor", &name), ("started_at", &time)])
+    );
+    assert_eq!(
+        columns("sourcery_reactions").await?,
+        typed(&[
+            ("claimed_until", &whole),
+            ("event_id", &id),
+            ("position", &whole),
+            ("queue_at", &whole),
+            ("reactor", &name),
+            ("tenant_id", &tenant),
+        ])
+    );
+    assert_eq!(
+        columns("sourcery_snapshots").await?,
+        typed(&[
+            ("aggregate", &name),
+            ("build", &build),
+            ("state", state),
+            ("stream_id", &stream),
+            ("tenant_id", &tenant),
+            ("version", &whole),
+        ])
+    );
+    assert_eq!(nullable("sourcery_reactors").await?, [""; 0]);
+    assert_eq!(
+        nullable("sourcery_reactions").await?,
+        ["claimed_until", "queue_at"]
+    );
+    assert_eq!(nullable("sourcery_snapshots").await?, [""; 0]);
+
+    assert_eq!(keys("sourcery_reactors").await?, [key(true, &["reactor"])]);
+    assert_eq!(
+        keys("sourcery_reactions").await?,
+        [key(true, &["tenant_id", "reactor", "event_id"])]
+    );
+    assert_eq!(
+        keys("sourcery_snapshots").await?,
+        [key(true, &["tenant_id", "aggregate", "stream_id"])]
+    );
+    let queue_at = connection
+        .schema()
+        .indexes("sourcery_reactions")
+        .await?
+        .into_iter()
+        .find(|index| index.name == "sourcery_reactions_queue_at")
+        .map(|index| (index.unique, index.columns));
+    assert_eq!(
+        queue_at,
+        Some(key(
+            false,
+            &["queue_at", "tenant_id", "reactor", "event_id"]
+        ))
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn the_names_and_ids_of_reactions_and_snapshots_compare_each_character_exactly()
+-> laravel::Result<()> {
+    let names = ["sales", "Sales", "sales ", "sälés"];
+    let event = laravel::str::uuid7();
+    let reaction = async |tenant: &str, reactor: &str| {
+        db::table("sourcery_reactions")
+            .insert(values! {
+                tenant_id: tenant,
+                reactor: reactor,
+                event_id: event,
+                position: 1_i64,
+            })
+            .await
+    };
+    let snapshot = async |tenant: &str, aggregate: &str, id: &str, build: &str| {
+        db::table("sourcery_snapshots")
+            .insert(values! {
+                tenant_id: tenant,
+                aggregate: aggregate,
+                stream_id: id,
+                version: 1_i64,
+                build: build,
+                state: build,
+            })
+            .await
+    };
+
+    for name in names {
+        db::table("sourcery_reactors")
+            .insert(values! { reactor: name, started_at: laravel::now().timestamp() })
+            .await?;
+        reaction("acme", name).await?;
+        reaction(name, "acme").await?;
+        snapshot(name, "order", "7", name).await?;
+        snapshot("acme", name, "7", name).await?;
+        snapshot("acme", "order", name, name).await?;
+    }
+
+    for (table, column, rows) in [
+        ("sourcery_reactors", "reactor", 1),
+        ("sourcery_reactions", "tenant_id", 1),
+        ("sourcery_reactions", "reactor", 1),
+        ("sourcery_snapshots", "tenant_id", 1),
+        ("sourcery_snapshots", "aggregate", 1),
+        ("sourcery_snapshots", "stream_id", 1),
+        ("sourcery_snapshots", "build", 3),
+        ("sourcery_snapshots", "state", 3),
+    ] {
+        for name in names {
+            let count = db::table(table)
+                .filter(col(column).eq(name))
+                .count()
+                .await?;
+            assert_eq!(count, rows, "{table}.{column}: {name:?}");
+        }
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn the_state_of_a_snapshot_comes_back_as_the_program_wrote_it() -> laravel::Result<()> {
+    let state = r#"{"b": 1.10, "a": 340282366920938463463374607431768211455, "a": "\u0000 😀"}"#;
+
+    db::table("sourcery_snapshots")
+        .insert(values! {
+            tenant_id: "",
+            aggregate: "order",
+            stream_id: "7",
+            version: 1_i64,
+            build: "1",
+            state: state,
+        })
+        .await?;
+
+    let read: Option<String> = db::table("sourcery_snapshots")
+        .select(["state"])
+        .first()
+        .await?;
+    assert_eq!(read.as_deref(), Some(state));
     Ok(())
 }
 
