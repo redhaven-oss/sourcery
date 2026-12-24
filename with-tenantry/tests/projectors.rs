@@ -631,8 +631,10 @@ async fn the_hard_stop_of_a_visit_records_it_in_the_tenant() {
                     }
                 }
             });
-            ticks.tick("sourcery:slot:0").await?;
             let stopped = async {
+                while rows_of("stuck").await?.1.is_empty() {
+                    ticks.tick("sourcery:slot:0").await?;
+                }
                 while !checkpoint_of("stuck").await?.1 {
                     laravel::task::sleep(Duration::from_millis(20)).await;
                 }
@@ -643,6 +645,96 @@ async fn the_hard_stop_of_a_visit_records_it_in_the_tenant() {
                 .expect("the hung handler stops its projector")?;
             watchdog.abort();
             assert_eq!(rows().await?.0, [], "neither round committed");
+            Ok(())
+        })
+        .await;
+}
+
+/// The poller of the application of `ticks`, with the lease.
+async fn with_the_lease(ticks: &laravel::testing::prelude::Application) -> laravel::Result<()> {
+    central(async || db::table("sourcery_signals").delete().await).await?;
+    let poller = ticks
+        .resolve::<redhaven_sourcery::__private::Poller>()
+        .await;
+    poller.use_times(|times| times.pause = Duration::ZERO);
+    let now = std::time::Instant::now();
+    poller.lease_at(now, Duration::ZERO).await
+}
+
+#[laravel::test]
+async fn the_builder_finds_each_tenant_across_the_tenants_and_builds_in_its_scope() {
+    let deployment = Deployment::new("build", Mode::OneDatabase);
+    let app = deployment.app(|app| app);
+    let ticks = app.clone();
+    deployment
+        .run(app, async || {
+            central(create_projected).await?;
+            for (tenant, events) in [("acme", 3), ("globex", 2), ("initech", 1)] {
+                create(tenant, Mode::OneDatabase).await?;
+                append(tenant, "7", events).await?;
+            }
+            with_the_lease(&ticks).await?;
+            for _ in 0..3 {
+                ticks.tick("sourcery:slot:0").await?;
+            }
+            let built: Vec<_> = [
+                projected("acme", 1..=3),
+                projected("globex", 1..=2),
+                projected("initech", 1..=1),
+            ]
+            .concat();
+            let checkpoints = vec![
+                checkpoint("acme", 3),
+                checkpoint("globex", 2),
+                checkpoint("initech", 1),
+            ];
+            assert_eq!(rows().await?, (built, checkpoints));
+
+            run(tenant_id("globex"), || {
+                redhaven_sourcery::__private::start_over("sales")
+            })
+            .await?;
+            central(async || db::table("projected").delete().await).await?;
+            let replayed = async {
+                while rows().await?.0 != projected("globex", 1..=2) {
+                    ticks.tick("sourcery:slot:0").await?;
+                }
+                Ok::<_, laravel::Error>(())
+            };
+            laravel::task::timeout(Duration::from_secs(15), replayed)
+                .await
+                .expect("the list of building checkpoints has the replay")?;
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn the_delete_of_a_tenant_during_its_build_leaves_no_row() {
+    let deployment = Deployment::new("build_deleted", Mode::OneDatabase);
+    let app = deployment.app(|app| app);
+    let ticks = app.clone();
+    deployment
+        .run(app, async || {
+            if deployment.server.is_none() {
+                return Ok(());
+            }
+            central(create_projected).await?;
+            create("acme", Mode::OneDatabase).await?;
+            append("acme", "7", 3).await?;
+            with_the_lease(&ticks).await?;
+            let gate = gate_at("acme", 2).await?;
+            let build = laravel::task::spawn(async move { ticks.tick("sourcery:slot:0").await });
+            tokio::select! {
+                () = gate.entered.notified() => {}
+                () = laravel::task::sleep(GATE_WAIT) => panic!("the build never began: {build:?}"),
+            }
+            let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
+            until_a_transaction_waits(&delete, "sourcery_checkpoints").await?;
+            gate.release.notify_one();
+            build.await??;
+            delete.await??;
+            assert_eq!(rows().await?, (vec![], vec![]));
             Ok(())
         })
         .await;

@@ -68,10 +68,12 @@ async fn work(_: Placed, recorded: &Recorded) -> laravel::Result<()> {
             };
             connection.query(sql).select().await?;
         }
-        ("stop_awaits" | "stop_queue" | "stop_unreached" | "stop_unanswered", _) => {
+        ("stop_awaits" | "stop_queue" | "stop_unreached" | "stop_unanswered" | "stop_build", _) => {
             laravel::task::sleep(Duration::from_mins(1)).await;
         }
-        ("stop_blocks" | "stop_unkilled", _) if first_time => std::thread::sleep(BLOCKED),
+        ("stop_blocks" | "stop_unkilled" | "stop_build_blocks", _) if first_time => {
+            std::thread::sleep(BLOCKED);
+        }
         ("stop_ended", _) if first_time => {
             let sql = match connection.driver() {
                 Driver::Postgres => "SET LOCAL idle_in_transaction_session_timeout = '200ms'",
@@ -866,7 +868,9 @@ async fn a_killed_read_that_the_framework_runs_again_starts_no_transaction_of_it
             append("stop_read_again", 1).await?;
             let poller = poller(&app, kills_soon).await;
             let armed = Arc::new(AtomicBool::new(true));
-            let exists = |sql: &str| sql.contains("exists") && sql.contains("sourcery_checkpoints");
+            let exists = |sql: &str| {
+                sql.starts_with("select exists") && sql.contains("sourcery_checkpoints")
+            };
             block_a_statement(&armed, exists, || std::thread::sleep(BLOCKED));
             watched_slot(&app, &poller).await;
 
@@ -1014,4 +1018,41 @@ async fn a_visit_that_panics_leaves_no_part_for_the_watchdog() {
             Ok(())
         })
         .await;
+}
+
+/// A visit of the builder past the stop: its round counts on the checkpoint, which stays building,
+/// and the visit writes no signal.
+async fn a_build_is_stopped_and_counts(tenant: &'static str, change: fn(&mut Times)) {
+    let deployment = Deployment::new(tenant);
+    let app = app(&deployment);
+    deployment
+        .run(app.clone(), async || {
+            append(tenant, 1).await?;
+            common::scoped::position(tenant, redhaven_sourcery::__private::LIMITS).await?;
+            db::table("sourcery_signals").delete().await?;
+            let poller = poller(&app, change).await;
+            watched_slot(&app, &poller).await;
+
+            let found = checkpoints(tenant).await?;
+            assert_eq!(found.len(), 1, "the builder ran one projector: {found:?}");
+            assert_eq!((found[0].0, found[0].1, found[0].3), (0, 1, false));
+            assert!(found[0].2.starts_with("the round ran 20 s"), "{found:?}");
+            let since: Vec<Option<i64>> = db::table("sourcery_checkpoints")
+                .pluck("building_since")
+                .await?;
+            assert!(matches!(since[..], [Some(_)]), "{since:?}");
+            assert_eq!(signals(tenant).await?, []);
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_cancelled_visit_of_the_builder_counts_and_signals_nothing() {
+    a_build_is_stopped_and_counts("stop_build", cancels_soon).await;
+}
+
+#[laravel::test]
+async fn a_killed_visit_of_the_builder_counts_and_signals_nothing() {
+    a_build_is_stopped_and_counts("stop_build_blocks", kills_soon).await;
 }

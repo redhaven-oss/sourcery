@@ -16,10 +16,11 @@ use laravel::db::{self, Driver};
 use laravel::foundation::{Host, ServiceProvider};
 use laravel::time::ToSpan;
 
+use crate::build::{self, Builder, Job, Request};
 use crate::error::{Error, Reach};
 use crate::lease::{self, Lease, Plan, Step, Watch};
-use crate::order::{self, End, LIMITS, Positioned, SLOT};
-use crate::projector::{self, Ended, Part, Waits, of_the_environment, wait};
+use crate::order::{self, End, LIMITS, Limits, Positioned, SLOT};
+use crate::projector::{self, Ended, Lane, Part, Projector, Ran, of_the_environment, wait};
 use crate::queue::{self, Claimed, Due, Next, PAGE, Settings};
 use crate::stop::{self, Act, CONTROL, Slot, TIMES, Tally, Times, Verdict, Watched};
 use crate::tenant::{self, Reached};
@@ -27,6 +28,7 @@ use crate::tenant::{self, Reached};
 laravel::db::migrations!(fn migrations = "migrations");
 
 const VISITS: usize = 4;
+const BUILD: &str = "sourcery::build";
 const LEASE: &str = "sourcery:lease";
 const WORK: &str = "sourcery:work";
 const WATCHDOG: &str = "sourcery:watchdog";
@@ -41,6 +43,7 @@ const TRAIL: Duration = Duration::from_secs(30);
 const RESET: Duration = Duration::from_secs(60);
 const SLOT_IDLE: Duration = Duration::from_secs(5);
 const THE_STEP: &str = "the step";
+const THE_VISIT: &str = "the visit";
 const FAILING_AT: u32 = 5;
 const FAILING_EVERY: u32 = 12;
 const PREFERENCE_STEP: Duration = Duration::from_secs(3);
@@ -88,6 +91,24 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// seconds means a proxy that shares server sessions between clients, and fails the visit. A slot
 /// runs its visits on a thread of its own, on the application's runtime. Each visit
 /// runs in a new context of the application, so a `laravel::once` of a handler lasts one visit.
+///
+/// A projector that is more than 200 events behind when it is new for a tenant, or starts over, is
+/// building there. A visit of the tenant leaves it out, and the builder of the holder runs it:
+///
+/// - When a process takes the lease, the builder looks for each tenant with events that has no
+///   checkpoint of a projector, and builds it, also when it has few events or no new ones.
+/// - A quarter of the slots, rounded up, build first, and visit when no build is ready. So a build
+///   of 4 slots runs on 1, and the other 3 only visit. With one slot, as on SQLite, a build and a
+///   visit take turns.
+/// - A build runs one projector for one tenant at a time, for 2 seconds at most, and then the next.
+///   It has the retries and the hard stop of a visit.
+/// - A build ends for the tenant with the round that reads the last event. After that, the visits
+///   of the tenant run the projector.
+/// - When a cycle over the building checkpoints changed nothing, the builder waits 10 seconds.
+/// - Each hour of a build, the log gets a line at the level info, with the target
+///   `sourcery::build`: how many checkpoints are building, for how long, how many events they are
+///   behind, how many the last hour drained, and when the build ends at this rate. A build that
+///   drained none is reported as [`Error::Lagging`].
 ///
 /// Each part of a visit, the step or a projector, has a hard stop:
 ///
@@ -140,7 +161,7 @@ impl ServiceProvider for SourceryServiceProvider {
         for n in 0..slots {
             app.ticks()
                 .every(1.millisecond(), move |poller: Inject<Poller>| {
-                    slot_tick(poller, n)
+                    slot_tick(poller, n, slots)
                 })
                 .name(format!("sourcery:slot:{n}"));
         }
@@ -261,21 +282,48 @@ fn preference(host: &Host) -> Option<Duration> {
     }
 }
 
-async fn slot_tick(poller: Inject<Poller>, n: usize) -> laravel::Result<()> {
+async fn slot_tick(poller: Inject<Poller>, n: usize, slots: usize) -> laravel::Result<()> {
     let poller = Poller::clone(&poller);
-    if n > 0 && db::default_connection()?.driver() == Driver::Sqlite {
+    let sqlite = db::default_connection()?.driver() == Driver::Sqlite;
+    if n > 0 && sqlite {
         laravel::task::sleep(WAIT_FOR_A_TENANT).await;
         return Ok(());
     }
-    let Some(tenant) = poller.next().await? else {
-        return Ok(());
-    };
-    let done = poller.dispatch(n, tenant.clone()).await;
-    poller.visited(&tenant);
-    done
+    let share = share_of_a_build(n, if sqlite { 1 } else { slots });
+    match poller.next(share).await? {
+        None => Ok(()),
+        Some(Work::Visit(tenant)) => {
+            let done = poller
+                .dispatch(n, |slot| visit(poller.clone(), tenant.clone(), slot))
+                .await;
+            poller.visited(&tenant);
+            done
+        }
+        Some(Work::Build(job)) => {
+            poller.build(n, job).await;
+            Ok(())
+        }
+    }
 }
 
-type Job = Box<dyn FnOnce() + Send>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Share {
+    Nothing,
+    First,
+    EachSecondVisit,
+}
+
+fn share_of_a_build(n: usize, slots: usize) -> Share {
+    if slots == 1 {
+        Share::EachSecondVisit
+    } else if n < slots.div_ceil(4) {
+        Share::First
+    } else {
+        Share::Nothing
+    }
+}
+
+type OnThread = Box<dyn FnOnce() + Send>;
 
 #[doc(hidden)]
 #[derive(Clone)]
@@ -284,6 +332,7 @@ pub struct Poller(Arc<Shared>);
 struct Shared {
     lease: Mutex<Lease>,
     queue: Mutex<Queue>,
+    builder: Mutex<Builder>,
     filled: tokio::sync::Notify,
     threads: Mutex<Vec<Option<Thread>>>,
     times: Mutex<Times>,
@@ -293,7 +342,7 @@ struct Shared {
 
 #[derive(Clone)]
 struct Thread {
-    jobs: Sender<Job>,
+    jobs: Sender<OnThread>,
     slot: Slot,
 }
 
@@ -313,6 +362,7 @@ struct Queue {
     polling: bool,
     polled: Option<Instant>,
     full: bool,
+    built: bool,
     stamp: Option<Instant>,
     marks: Marks,
 }
@@ -330,8 +380,15 @@ struct Trail(VecDeque<(Instant, i64)>);
 #[derive(Debug, PartialEq, Eq)]
 enum Turn {
     Take(String),
+    Build(Job),
     Poll,
+    Read(Request),
     Wait,
+}
+
+enum Work {
+    Visit(String),
+    Build(Job),
 }
 
 impl Poller {
@@ -339,6 +396,7 @@ impl Poller {
         Self(Arc::new(Shared {
             lease: Mutex::new(Lease::of(laravel::str::uuid().to_string())),
             queue: Mutex::new(Queue::default()),
+            builder: Mutex::new(Builder::default()),
             filled: tokio::sync::Notify::new(),
             threads: Mutex::new(Vec::new()),
             times: Mutex::new(TIMES),
@@ -353,6 +411,13 @@ impl Poller {
 
     fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
         self.0.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn builder(&self) -> std::sync::MutexGuard<'_, Builder> {
+        self.0
+            .builder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn threads(&self) -> std::sync::MutexGuard<'_, Vec<Option<Thread>>> {
@@ -379,8 +444,8 @@ impl Poller {
         *self.0.times.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Changes the times of the hard stop, for a test that can't wait 20 seconds. A visit uses the
-    /// times of its start.
+    /// Changes the times of the hard stop and of the builder, for a test that can't wait 20 seconds.
+    /// A visit uses the times of its start.
     pub fn use_times(&self, change: impl FnOnce(&mut Times)) {
         change(&mut self.0.times.lock().unwrap_or_else(PoisonError::into_inner));
     }
@@ -505,6 +570,7 @@ impl Poller {
         };
         if lapsed {
             self.queue().clear();
+            self.builder().clear();
             self.report_rounds(now, Duration::ZERO);
         }
         let (holder, beat) = lease::read().await?;
@@ -513,6 +579,7 @@ impl Poller {
             let rows = lease::take(&me, &holder, beat).await?;
             if self.lease().taken(now, rows) {
                 self.queue().take_over(now);
+                self.builder().start(now, names());
                 self.0.filled.notify_waiters();
             }
         }
@@ -550,21 +617,40 @@ impl Poller {
         lease::release(&me).await?;
         self.lease().lose();
         self.queue().clear();
+        self.builder().clear();
         Ok(())
     }
 
-    async fn next(&self) -> laravel::Result<Option<String>> {
+    fn turn(&self, share: Share, now: Instant) -> Turn {
+        let mut queue = self.queue();
+        if queue.builds(share, now) {
+            let Times { pause, hour, .. } = self.times();
+            match self.builder().turn(now, pause, hour) {
+                build::Turn::Take(job) => {
+                    queue.built = true;
+                    return Turn::Build(job);
+                }
+                build::Turn::Read(request) => return Turn::Read(request),
+                build::Turn::Wait => {}
+            }
+        }
+        queue.turn(now)
+    }
+
+    async fn next(&self, share: Share) -> laravel::Result<Option<Work>> {
         let deadline = Instant::now() + WAIT_FOR_A_TENANT;
         loop {
             let now = Instant::now();
             let turn = if self.valid(now) {
-                self.queue().turn(now)
+                self.turn(share, now)
             } else {
                 Turn::Wait
             };
             match turn {
-                Turn::Take(tenant) => return Ok(Some(tenant)),
+                Turn::Take(tenant) => return Ok(Some(Work::Visit(tenant))),
+                Turn::Build(job) => return Ok(Some(Work::Build(job))),
                 Turn::Poll => self.poll(now).await?,
+                Turn::Read(request) => self.read(now, request).await?,
                 Turn::Wait => {
                     if now >= deadline {
                         return Ok(None);
@@ -601,20 +687,71 @@ impl Poller {
         filled
     }
 
+    async fn read(&self, now: Instant, request: Request) -> laravel::Result<()> {
+        let (answer, error) = match in_tenant("", build::read(request.clone())).await {
+            (Ok(_), Some(Ok(answer))) => (Some(answer), None),
+            (Err(error), _) | (_, Some(Err(error))) => (None, Some(error)),
+            (Ok(reached), None) => (
+                None,
+                Some(laravel::Error::msg(format!(
+                    "the tenancy package gave `{reached:?}` for central work, and ran none of it"
+                ))),
+            ),
+        };
+        let pause = self.times().pause;
+        let progress = self.builder().answered(now, pause, &request, answer);
+        if let Some(progress) = progress {
+            tracing::info!(target: BUILD, "{progress}");
+            if let Some(lagging) = progress.lagging() {
+                laravel::report(lagging);
+            }
+        }
+        error.map_or(Ok(()), Err)
+    }
+
+    async fn build(&self, n: usize, job: Job) {
+        let built = self
+            .dispatch(n, |slot| build_visit(self.clone(), job.clone(), slot))
+            .await;
+        let outcome = built.unwrap_or_else(|error| Outcome::of(failed(THE_VISIT, &error)));
+        let (next, failing) = next_signal(&job.tenant, &outcome, job.attempts);
+        let (moved, missed) = (outcome.moved(), outcome.missed());
+        let attempts = next.map_or(0, |next| next.attempts);
+        self.builder().ended(&job, moved, missed, attempts);
+        if let Some(failing) = failing {
+            laravel::report(failing);
+        }
+    }
+
+    async fn build_on(&self, slot: &Slot, job: &Job) -> laravel::Result<Outcome> {
+        if !self.valid(Instant::now()) {
+            return Ok(Outcome::of(Want::Later));
+        }
+        let part = build_part(self.clone(), slot.clone(), job.clone());
+        let (reached, ran) = in_tenant(&job.tenant, unwound(Box::pin(part))).await;
+        Ok(reached_outcome(reached, ran))
+    }
+
     fn visited(&self, tenant: &str) {
         self.queue().in_flight.remove(tenant);
     }
 
-    async fn dispatch(&self, n: usize, tenant: String) -> laravel::Result<()> {
+    async fn dispatch<T: Send + 'static, V>(
+        &self,
+        n: usize,
+        visit: impl FnOnce(Slot) -> V,
+    ) -> laravel::Result<T>
+    where
+        V: Future<Output = laravel::Result<T>> + Send + 'static,
+    {
         let context = Context::current().ok_or_else(|| {
             laravel::Error::msg("a slot runs its visits inside a tick of the application")
         })?;
         let Thread { jobs, slot } = self.thread(n)?;
-        let visit = visit(self.clone(), tenant, slot.clone());
-        let visit = slot.clone().scope(visit);
+        let visit = slot.clone().scope(visit(slot.clone()));
         let (sent, received) = tokio::sync::oneshot::channel();
         let handle = tokio::runtime::Handle::current();
-        let job: Job = Box::new(move || {
+        let job: OnThread = Box::new(move || {
             let done = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 handle.block_on(context.scope(visit))
             }));
@@ -634,7 +771,7 @@ impl Poller {
         if let Some(Some(thread)) = threads.get(n) {
             return Ok(thread.clone());
         }
-        let (sender, jobs) = std::sync::mpsc::channel::<Job>();
+        let (sender, jobs) = std::sync::mpsc::channel::<OnThread>();
         std::thread::Builder::new()
             .name(format!("sourcery-slot-{n}"))
             .spawn(move || {
@@ -705,12 +842,22 @@ impl Queue {
         self.stamp = Some(now);
     }
 
-    fn turn(&mut self, now: Instant) -> Turn {
+    fn polls(&self, now: Instant) -> bool {
         let due = self
             .polled
             .is_none_or(|polled| now.saturating_duration_since(polled) >= POLL)
             || (self.tenants.is_empty() && self.full);
-        if !self.polling && due {
+        !self.polling && due
+    }
+
+    fn builds(&self, share: Share, now: Instant) -> bool {
+        let a_visit_is_next =
+            share == Share::EachSecondVisit && self.built && !self.tenants.is_empty();
+        share != Share::Nothing && !a_visit_is_next && !self.polls(now)
+    }
+
+    fn turn(&mut self, now: Instant) -> Turn {
+        if self.polls(now) {
             self.polling = true;
             return Turn::Poll;
         }
@@ -719,6 +866,7 @@ impl Queue {
         };
         self.queued.remove(&tenant);
         self.in_flight.insert(tenant.clone());
+        self.built = false;
         Turn::Take(tenant)
     }
 
@@ -855,6 +1003,15 @@ async fn visit(poller: Poller, tenant: String, slot: Slot) -> laravel::Result<()
     on_connection_of(&slot, || Box::pin(poller.visit_on(&slot, &tenant))).await
 }
 
+async fn build_visit(poller: Poller, job: Job, slot: Slot) -> laravel::Result<Outcome> {
+    on_connection_of(&slot, || Box::pin(poller.build_on(&slot, &job))).await
+}
+
+fn names() -> Vec<&'static str> {
+    let projectors = projector::projectors().unwrap_or_default();
+    projectors.into_iter().map(Projector::name).collect()
+}
+
 async fn on_connection_of<T, W: Future<Output = laravel::Result<T>>>(
     slot: &Slot,
     work: impl FnOnce() -> W,
@@ -945,6 +1102,7 @@ struct Outcome {
     failure: Option<(String, String)>,
     ended: bool,
     keeps_the_continuation: bool,
+    ran: Option<Ran>,
 }
 
 impl Outcome {
@@ -985,6 +1143,15 @@ impl Outcome {
         }
     }
 
+    fn moved(&self) -> bool {
+        self.ran
+            .is_some_and(|ran| ran.events > 0 || ran.end == Ended::Done)
+    }
+
+    const fn missed(&self) -> bool {
+        self.keep || self.failure.is_some()
+    }
+
     fn of(want: Want) -> Self {
         let mut outcome = Self::default();
         outcome.add(want);
@@ -1018,53 +1185,121 @@ fn reached_outcome(reached: laravel::Result<Reached>, ran: Option<Outcome>) -> O
     match reached {
         Ok(Reached::Yes) => ran.unwrap_or_else(|| {
             Outcome::of(failed(
-                "the visit",
+                THE_VISIT,
                 &"the tenancy package gave `Yes` and ran no work",
             ))
         }),
         Ok(Reached::Later) => Outcome::of(Want::Soon),
         Ok(Reached::Gone) => Outcome::of(Want::Nothing),
-        Err(error) => Outcome::of(failed("the visit", &error)),
+        Err(error) => Outcome::of(failed(THE_VISIT, &error)),
     }
 }
 
 async fn unwound(parts: impl Future<Output = Outcome>) -> Outcome {
     let mut parts = pin!(parts);
     std::future::poll_fn(|context| {
-        std::panic::catch_unwind(AssertUnwindSafe(|| parts.as_mut().poll(context))).unwrap_or_else(
-            |panic| Poll::Ready(Outcome::of(failed("the visit", &panicked(&*panic)))),
-        )
+        std::panic::catch_unwind(AssertUnwindSafe(|| parts.as_mut().poll(context)))
+            .unwrap_or_else(|panic| Poll::Ready(Outcome::of(failed(THE_VISIT, &panicked(&*panic)))))
     })
     .await
 }
 
-async fn parts(poller: Poller, slot: Slot, tenant: String, attempts: u32) -> Outcome {
-    if let Err(error) = tenant::one_database(&tenant, tenant::own_database()) {
-        return Outcome::of(failed("the visit", &error));
+struct Visit {
+    poller: Poller,
+    slot: Slot,
+    tenant: String,
+    attempts: u32,
+    times: Times,
+    driver: Driver,
+}
+
+impl Visit {
+    fn of(poller: Poller, slot: Slot, tenant: String, attempts: u32) -> laravel::Result<Self> {
+        tenant::one_database(&tenant, tenant::own_database())?;
+        let times = poller.times();
+        Ok(Self {
+            poller,
+            slot,
+            tenant,
+            attempts: attempts.saturating_add(1),
+            times,
+            driver: db::default_connection()?.driver(),
+        })
     }
+
+    fn watched(&self, projector: Option<&'static str>) -> Watched {
+        Watched::of(projector, &self.tenant, self.attempts, self.times)
+    }
+
+    async fn step(&self, limits: Limits, outcome: &mut Outcome) {
+        let watched = self.watched(None);
+        let (step, ended) = self.slot.run(watched, order::position(limits)).await;
+        let verdict = ended.verdict(matches!(step, Some(Ok(_))));
+        outcome.add(match (verdict, step) {
+            (Verdict::Ran, Some(step)) => of_step(step, self.driver),
+            (Verdict::Counts, _) => failed(THE_STEP, &stop::STOPPED),
+            _ => Want::Outage,
+        });
+        outcome.after(&self.slot, &ended);
+    }
+
+    async fn project(&self, name: &'static str, limits: Limits, lane: Lane, outcome: &mut Outcome) {
+        if self.poller.skips(name) {
+            outcome.add(Want::Soon);
+            return;
+        }
+        let part = projector::run_in(name, limits, lane);
+        let (part, ended) = self.slot.run(self.watched(Some(name)), part).await;
+        let verdict = ended.verdict(matches!(part, Some(Ok(_))));
+        outcome.after(&self.slot, &ended);
+        let part = match (verdict, part, ended.position) {
+            (Verdict::Ran, Some(part), _) => part,
+            (Verdict::Counts, _, Some(position)) if !ended.hung() => {
+                let record = || projector::record_stopped_round(name, position);
+                Box::pin(on_connection_of(&self.slot, record)).await
+            }
+            _ => {
+                outcome.add(Want::Outage);
+                return;
+            }
+        };
+        if let Ok(part) = &part {
+            outcome.ran = Some(part.ran);
+            if let Some(cause) = part.cause {
+                self.poller.tally().add(name, &self.tenant, cause);
+            }
+        }
+        outcome.add(of_projector(name, part, self.driver));
+    }
+}
+
+async fn build_part(poller: Poller, slot: Slot, job: Job) -> Outcome {
+    let visit = match Visit::of(poller, slot, job.tenant, job.attempts) {
+        Ok(visit) => visit,
+        Err(error) => return Outcome::of(failed(THE_VISIT, &error)),
+    };
+    let mut outcome = Outcome::default();
+    let limits = LIMITS.lasting(BUDGET);
+    visit
+        .project(job.projector, limits, Lane::Builder, &mut outcome)
+        .await;
+    outcome
+}
+
+async fn parts(poller: Poller, slot: Slot, tenant: String, attempts: u32) -> Outcome {
+    let visit = match Visit::of(poller, slot, tenant, attempts) {
+        Ok(visit) => visit,
+        Err(error) => return Outcome::of(failed(THE_VISIT, &error)),
+    };
     let projectors = match projector::projectors() {
         Ok(projectors) => projectors,
-        Err(error) => return Outcome::of(failed("the visit", &error)),
-    };
-    let driver = match db::default_connection() {
-        Ok(connection) => connection.driver(),
-        Err(error) => return Outcome::of(failed("the visit", &error)),
+        Err(error) => return Outcome::of(failed(THE_VISIT, &error)),
     };
     let started = Instant::now();
-    let times = poller.times();
-    let attempts = attempts.saturating_add(1);
     let parts = projectors.len();
     let mut outcome = Outcome::default();
-    let step = order::position(LIMITS.lasting(share(BUDGET, left(parts, 0))));
-    let watched = Watched::of(None, &tenant, attempts, times);
-    let (step, ended) = slot.run(watched, step).await;
-    let verdict = ended.verdict(matches!(step, Some(Ok(_))));
-    outcome.add(match (verdict, step) {
-        (Verdict::Ran, Some(step)) => of_step(step, driver),
-        (Verdict::Counts, _) => failed(THE_STEP, &stop::STOPPED),
-        _ => Want::Outage,
-    });
-    outcome.after(&slot, &ended);
+    let limits = LIMITS.lasting(share(BUDGET, left(parts, 0)));
+    visit.step(limits, &mut outcome).await;
     for (ran, projector) in (1..).zip(projectors) {
         if outcome.ended {
             return outcome;
@@ -1074,35 +1309,10 @@ async fn parts(poller: Poller, slot: Slot, tenant: String, attempts: u32) -> Out
             outcome.add(Want::Now);
             return outcome;
         }
-        let name = projector.name();
-        if poller.skips(name) {
-            outcome.add(Want::Soon);
-            continue;
-        }
         let limits = LIMITS.lasting(share(remaining, left(parts, ran)));
-        let part = projector::run_in(name, limits, Waits::Kept);
-        let watched = Watched::of(Some(name), &tenant, attempts, times);
-        let (part, ended) = slot.run(watched, part).await;
-        let verdict = ended.verdict(matches!(part, Some(Ok(_))));
-        outcome.after(&slot, &ended);
-        let part = match (verdict, part, ended.position) {
-            (Verdict::Ran, Some(part), _) => part,
-            (Verdict::Counts, _, Some(position)) if !ended.hung() => {
-                let record = || projector::record_stopped_round(name, position);
-                Box::pin(on_connection_of(&slot, record)).await
-            }
-            _ => {
-                outcome.add(Want::Outage);
-                continue;
-            }
-        };
-        if let Ok(Part {
-            cause: Some(cause), ..
-        }) = &part
-        {
-            poller.tally().add(name, &tenant, *cause);
-        }
-        outcome.add(of_projector(name, part, driver));
+        visit
+            .project(projector.name(), limits, Lane::Live, &mut outcome)
+            .await;
     }
     outcome
 }
@@ -1148,7 +1358,7 @@ fn unfailed(error: &laravel::Error, driver: Driver) -> Option<Want> {
 fn of_projector(name: &str, part: laravel::Result<Part>, driver: Driver) -> Want {
     match part {
         Ok(part) => match part.ran.end {
-            Ended::Done | Ended::Stopped | Ended::NoHead => Want::Nothing,
+            Ended::Done | Ended::Stopped | Ended::NoHead | Ended::Building => Want::Nothing,
             Ended::Limits => Want::Now,
             Ended::Held | Ended::Busy => Want::Soon,
             Ended::Waits => Want::After(part.wait),
@@ -1304,6 +1514,72 @@ mod tests {
         assert_eq!(queue.tenants.len(), 500);
         assert_eq!(claimed.iter().filter(|claimed| **claimed).count(), 498);
         assert!(!claimed.last().copied().unwrap_or(true));
+    }
+
+    #[test]
+    fn a_quarter_of_the_slots_rounded_up_builds_first_and_one_slot_takes_turns() {
+        let first = |slots| {
+            (0..slots)
+                .take_while(|n| share_of_a_build(*n, slots) == Share::First)
+                .count()
+        };
+        assert_eq!(share_of_a_build(0, 1), Share::EachSecondVisit);
+        assert_eq!([2, 4, 5, 8, 9].map(first), [1, 1, 2, 2, 3]);
+        assert_eq!(share_of_a_build(1, 4), Share::Nothing);
+        assert_eq!(share_of_a_build(2, 5), Share::Nothing);
+    }
+
+    #[test]
+    fn a_poll_that_is_due_goes_before_a_build_and_one_slot_visits_a_ready_tenant_between_two() {
+        let start = Instant::now();
+        let mut queue = Queue::default();
+        for share in [Share::First, Share::EachSecondVisit] {
+            assert!(!queue.builds(share, start), "the poll is due");
+        }
+        assert_eq!(queue.turn(start), Turn::Poll);
+        queue.filled(start, &[due(1, "a")], &[], (0, 0, false));
+        (queue.polling, queue.polled) = (false, Some(start));
+        assert!(!queue.builds(Share::Nothing, start));
+        assert!(queue.builds(Share::First, start));
+        assert!(queue.builds(Share::EachSecondVisit, start), "it built none");
+
+        queue.built = true;
+        assert!(queue.builds(Share::First, start));
+        assert!(!queue.builds(Share::EachSecondVisit, start), "`a` is ready");
+        assert_eq!(queue.turn(start), Turn::Take("a".into()));
+        assert!(
+            queue.builds(Share::EachSecondVisit, start),
+            "`a` had its turn"
+        );
+        queue.built = true;
+        assert!(
+            queue.builds(Share::EachSecondVisit, start),
+            "no tenant is ready"
+        );
+    }
+
+    #[test]
+    fn a_build_moves_with_an_event_or_at_its_end_and_misses_its_checkpoint_unless_it_ran() {
+        let ran = |events, end| Outcome {
+            ran: Some(Ran { events, end }),
+            ..Outcome::default()
+        };
+        assert!(ran(1, Ended::Waits).moved());
+        assert!(ran(0, Ended::Done).moved());
+        assert!(!ran(0, Ended::Waits).moved());
+        assert!(!Outcome::default().moved());
+
+        for want in [
+            Want::Later,
+            Want::Outage,
+            Want::Soon,
+            failed("the visit", &"it broke"),
+        ] {
+            assert!(Outcome::of(want).missed());
+        }
+        for want in [Want::Gone, Want::Nothing, Want::Now, Want::After(5)] {
+            assert!(!Outcome::of(want).missed());
+        }
     }
 
     #[test]

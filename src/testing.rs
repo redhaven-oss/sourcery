@@ -10,7 +10,7 @@ use std::fmt::Debug;
 
 use crate::aggregate::{Aggregate, Named, fold};
 use crate::order::{self, End, LIMITS};
-use crate::projector::{self, Ended, Waits};
+use crate::projector::{self, Ended, Lane};
 
 const BUSY: u32 = 3;
 
@@ -41,12 +41,12 @@ pub async fn project() -> laravel::Result<()> {
         let name = projector.name();
         let mut busy = 0;
         loop {
-            let part = projector::run_in(name, LIMITS, Waits::Ignored).await?;
+            let part = projector::run_in(name, LIMITS, Lane::Test).await?;
             if let Some(failure) = part.failure {
                 return Err(failure);
             }
             match part.ran.end {
-                Ended::Done | Ended::NoHead => break,
+                Ended::Done | Ended::NoHead | Ended::Building => break,
                 Ended::Limits | Ended::Waits => {}
                 Ended::Held | Ended::Busy => busy = retried(busy, name)?,
                 Ended::Stopped => return Err(projector::stopped_at(name).await?.into()),

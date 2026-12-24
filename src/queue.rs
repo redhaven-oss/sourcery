@@ -6,7 +6,7 @@ use crate::tenant;
 
 pub(crate) const SIGNALS: &str = "sourcery_signals";
 pub(crate) const PAGE: usize = 500;
-const PAGE_ROWS: u64 = 500;
+pub(crate) const PAGE_ROWS: u64 = 500;
 const CONTINUATION_MILLISECONDS: i64 = 30_000;
 const CLAMP_MILLISECONDS: i64 = 300_000;
 

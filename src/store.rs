@@ -80,9 +80,11 @@ const PAUSE_MICROSECONDS: u64 = 4_000;
 /// | `last_error` | The error of the last failure, of 1000 characters at most |
 /// | `next_attempt_at` | When the next attempt may start, in milliseconds since 1970 by the database's clock |
 /// | `stopped` | Whether the projector stopped for the tenant |
+/// | `building_since` | When the checkpoint began to build, in milliseconds since 1970 by the database's clock, or none for a live one |
 ///
 /// Its primary key is `tenant_id` and `projector`, and `projector` compares each character
-/// exactly too.
+/// exactly too. The index `sourcery_checkpoints_building` on `building_since`, `tenant_id`, and
+/// `projector` lists the building checkpoints, oldest first.
 ///
 /// Each `tenant_id` has 63 characters at most, is empty for no tenant, and compares each character
 /// exactly. Sourcery names each table and its column `tenant_id` to the tenancy package, through
@@ -174,8 +176,12 @@ macro_rules! create_tables {
                     table.string("last_error").length(1000).nullable();
                     table.big_integer("next_attempt_at").nullable();
                     table.boolean("stopped");
+                    table.big_integer("building_since").nullable();
 
                     table.primary(["tenant_id", "projector"]);
+                    table
+                        .index(["building_since", "tenant_id", "projector"])
+                        .name("sourcery_checkpoints_building");
                 })
                 .await
         }
