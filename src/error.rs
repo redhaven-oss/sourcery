@@ -190,13 +190,14 @@ pub enum Error {
         event: String,
     },
     /// An event has a shape that the program doesn't know, so the program doesn't read its payload.
-    /// A newer version of the program appended it, as while a deploy runs.
+    /// A newer version of the program appended it, as while a deploy runs. Or an event set still
+    /// names the struct of an older shape. [`Event`](crate::Event) says how a struct changes.
     ///
     /// A projector that names the event fails at it, waits, and tries again. It never stops for it.
     #[error(
         "an event `{event}` of `{aggregate}` has the shape {shape}, which this program doesn't \
          know: a newer version of the program appended it; finish the deploy, so that each process \
-         runs the newer version"
+         runs the newer version, and name today's struct of the event in each event set"
     )]
     NewerShape {
         /// The stored name of the aggregate.
@@ -322,14 +323,16 @@ pub enum Error {
     /// deserialize into its struct. It is a failure of the projector at the event.
     #[error(
         "the projector `{projector}` reads the event `{event}` at position {position}, and its \
-         payload doesn't deserialize into its struct: {source}; give the struct a `Deserialize` \
-         that reads each payload it stored"
+         payload of shape {shape} doesn't deserialize into the struct of that shape: {source}; \
+         give the struct a `Deserialize` that reads each payload it stored"
     )]
     ProjectorPayload {
         /// The stored name of the projector.
         projector: &'static str,
         /// The stored name of the event.
         event: String,
+        /// The shape of the event's payload.
+        shape: i32,
         /// The position of the event.
         position: i64,
         /// The error of the deserialization.
@@ -599,14 +602,17 @@ pub enum Error {
     },
     /// A stored payload doesn't deserialize into the struct of its event.
     #[error(
-        "a stream of `{aggregate}` holds an event `{event}` whose payload doesn't deserialize into \
-         its struct: {source}; give the struct a `Deserialize` that reads each payload it stored"
+        "a stream of `{aggregate}` holds an event `{event}` whose payload of shape {shape} doesn't \
+         deserialize into the struct of that shape: {source}; give the struct a \
+         `Deserialize` that reads each payload it stored"
     )]
     InvalidPayload {
         /// The stored name of the aggregate.
         aggregate: &'static str,
         /// The event's stored name.
         event: String,
+        /// The shape of the event's payload.
+        shape: i32,
         /// The error of the deserialization.
         source: serde_json::Error,
     },

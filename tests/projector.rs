@@ -585,7 +585,7 @@ async fn a_payload_that_doesnt_deserialize_is_a_failure_of_the_projector_at_its_
         assert!(
             error.starts_with(
                 "the projector `strict` reads the event `order.placed` at position 2, and its \
-                 payload doesn't deserialize into its struct: invalid type: integer `1`"
+                 payload of shape 1 doesn't deserialize into the struct of that shape: invalid type: integer `1`"
             ),
             "{error}"
         );

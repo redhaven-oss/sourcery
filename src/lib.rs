@@ -9,6 +9,9 @@
 //! error. It writes nothing. [`fold`] builds the state from events, and [`testing`] tests the
 //! commands.
 //!
+//! Stored events never change, and the struct of an event can. Sourcery converts an old event to
+//! today's struct each time it reads it. [`Event`] says how a struct changes.
+//!
 //! The database keeps each stream, in the table `sourcery_events`. A migration of the application
 //! creates Sourcery's tables with [`create_tables!`], on the database that the migration runs on. A
 //! second migration adds columns to them with [`add_event_details!`].
@@ -514,15 +517,15 @@ pub use self::store::{Executed, Stream, stream};
 
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::event::same_name;
+    pub use crate::event::{Converts, same_name};
     pub use crate::lease::watch_at;
     pub use crate::order::{
         End, LIMITS, Limits, Ordered, Positioned, Round, position, read, round,
     };
     pub use crate::poller::Poller;
     pub use crate::projector::{
-        Ended, Handle, Handled, Handling, Projector, Ran, Returned, Takes, handled, inventory,
-        projectors, recorded, restart, run, start_over,
+        Ended, Handle, Handled, Handling, Projector, Ran, Returned, Takes, Unread, handled,
+        inventory, projectors, recorded, restart, run, start_over,
     };
     pub use crate::queue::{Claimed, Next, Read, claim, finish, read as read_signals};
     pub use crate::stop::Times;

@@ -114,6 +114,26 @@ fn an_event_whose_stored_name_isn_t_its_aggregate_s_names_the_fix() {
 }
 
 #[test]
+fn an_event_that_can_t_read_its_older_shape_names_the_fix() {
+    names_the_fix(
+        "no_conversion",
+        "`OrderPlacedV2` has no conversion from its older shape `OrderPlaced`: expected \
+         `impl From<OrderPlaced> for OrderPlacedV2`",
+    );
+    names_the_fix(
+        "another_name",
+        "`OrderMade` and its older shape `OrderPlaced` have different stored names, and the \
+         shapes of one event have one. Give both the same name in `#[event(name = \"...\")]`",
+    );
+    names_the_fix("from_no_event", "`Order` isn't an event");
+    names_the_fix(
+        "from_itself",
+        "`OrderPlacedV2` names itself in `from`, and `from` names the struct of the older shape",
+    );
+    names_the_fix("from_each_other", "cycle detected");
+}
+
+#[test]
 fn a_projector_may_take_where_an_event_was_recorded_with_a_lifetime() {
     assert_eq!(messages("a_lifetime"), "");
 }
