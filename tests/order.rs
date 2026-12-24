@@ -1635,6 +1635,17 @@ async fn on_postgresql_a_round_that_the_database_ends_in_a_deadlock_is_busy_and_
                 // The deadlock of MySQL and MariaDB is the one with the delete of a tenant beside it.
                 return Ok(());
             }
+            // PostgreSQL ends the one that looks for a deadlock while there is one, and each looks
+            // once in a wait. The round looks after 3 seconds, and the writer too late to be it.
+            let connection = db::default_connection()?;
+            connection
+                .query(
+                    "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET deadlock_timeout = 3000', \
+                     current_database()); END $$",
+                )
+                .statement()
+                .await?;
+            connection.disconnect();
             append("s", "7", 3).await?;
             drain("s").await?;
             append("s", "7", 2).await?;
@@ -1644,6 +1655,10 @@ async fn on_postgresql_a_round_that_the_database_ends_in_a_deadlock_is_busy_and_
                 let (held, go) = (Arc::clone(&held), Arc::clone(&go));
                 async move {
                     db::transaction(async |_| {
+                        db::default_connection()?
+                            .query("SET LOCAL deadlock_timeout = '1min'")
+                            .statement()
+                            .await?;
                         let event = laravel::str::uuid();
                         db::table("sourcery_positions")
                             .insert(values! { tenant_id: "s", position: 4_i64, event_id: event })
