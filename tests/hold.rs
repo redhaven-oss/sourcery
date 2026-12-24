@@ -11,9 +11,7 @@ use common::deployment::{Deployment, driver, settled};
 use common::{Order, OrderEvent, bounded, slot, sourcery};
 use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::foundation::Application;
-use redhaven_sourcery::__private::{
-    End, Ended, LIMITS, Poller, position, restart, run, start_over,
-};
+use redhaven_sourcery::__private::{End, Ended, LIMITS, Poller, position, replay, restart, run};
 use redhaven_sourcery::{Error, Reach, Recorded, Work, projector, stream};
 use redhaven_tenant_contract::{Current, Id, Listing, Reaching, Tenancy};
 
@@ -136,11 +134,15 @@ fn list(_: Option<Id>, _: u32) -> Listing {
 
 redhaven_tenant_contract::tenancy!(Tenancy::new("holds").visits(run_in, hold, connection, list));
 
-#[projector(name = "totals")]
+#[projector(name = "totals", clear = clear_totals)]
 async fn totals(_: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
     if FAILING.lock().unwrap().contains(&recorded.tenant) {
         return Err(laravel::Error::msg("the handler fails"));
     }
+    statement().await
+}
+
+async fn clear_totals(_: &str) -> laravel::Result<()> {
     statement().await
 }
 
@@ -517,7 +519,7 @@ async fn a_step_a_run_and_a_restart_whose_hold_meets_40001_or_1020_end_busy_or_r
 
             gives(id, Gives::Serialization);
             let before = held(id);
-            let error = in_tenant(id, start_over("totals"))
+            let error = in_tenant(id, replay("totals"))
                 .await
                 .expect_err("the hold fails each time");
             assert_eq!(server_error(&error), conflict_of(false));
@@ -572,7 +574,7 @@ async fn a_step_or_a_projector_that_writes_nothing_runs_no_hold() {
             let positioned = in_tenant("nothing", position(LIMITS)).await?;
             let ran = in_tenant("nothing", run("totals", LIMITS)).await?;
             in_tenant("nothing", restart("totals")).await?;
-            in_tenant("nothing", start_over("totals")).await?;
+            assert!(!in_tenant("nothing", replay("totals")).await?);
 
             assert_eq!(positioned.events, 0);
             assert_eq!(
@@ -669,8 +671,8 @@ async fn a_failure_whose_record_the_hold_holds_back_counts_nothing_and_a_restart
             assert_eq!(checkpoint("record_later").await?, Some((1, 1, false)));
             gives("record_later", Gives::Gone);
             let restarted = in_tenant("record_later", restart("totals")).await;
-            let started_over = in_tenant("record_later", start_over("totals")).await;
-            for done in [restarted, started_over] {
+            let replayed = in_tenant("record_later", replay("totals")).await;
+            for done in [restarted, replayed.map(drop)] {
                 let error = done.expect_err("the update is held back");
                 unreachable(
                     &error,
@@ -680,6 +682,39 @@ async fn a_failure_whose_record_the_hold_holds_back_counts_nothing_and_a_restart
                 );
             }
             assert_eq!(checkpoint("record_later").await?, Some((1, 1, false)));
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_build_whose_end_the_hold_holds_back_stays_building() {
+    let deployment = Deployment::new("hold_built");
+    let app = deployment.configure().create();
+    deployment
+        .run(app, async || {
+            execute("built_later", 1).await?;
+            in_tenant("built_later", position(LIMITS)).await?;
+            in_tenant("built_later", run("totals", LIMITS)).await?;
+            let building = || db::table("sourcery_checkpoints").filter(col("building_since").eq(5));
+            db::table("sourcery_checkpoints")
+                .update(values! { building_since: 5_i64 })
+                .await?;
+            gives("built_later", Gives::Later);
+            let error = in_tenant("built_later", run("totals", LIMITS))
+                .await
+                .expect_err("the end of the build is held back");
+            unreachable(
+                &error,
+                "built_later",
+                Reach::Later,
+                Work::Projector("totals"),
+            );
+            assert_eq!(building().count().await?, 1);
+
+            gives("built_later", Gives::Yes);
+            in_tenant("built_later", run("totals", LIMITS)).await?;
+            assert_eq!(building().count().await?, 0);
             Ok(())
         })
         .await;

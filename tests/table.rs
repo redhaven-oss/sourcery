@@ -232,6 +232,7 @@ async fn the_tables_of_the_order_have_the_tenant_first_in_each_key_and_its_type_
             "attempts",
             "building_since",
             "event_id",
+            "failed_revision",
             "last_error",
             "next_attempt_at",
             "position",

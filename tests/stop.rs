@@ -91,7 +91,7 @@ async fn work(_: Placed, recorded: &Recorded) -> laravel::Result<()> {
         }
         ("stop_batch" | "stop_batch_again", _) => laravel::task::sleep(MS(150)).await,
         ("stop_late", 2) => {
-            laravel::task::sleep(MS(250)).await;
+            laravel::task::sleep(MS(2100)).await;
             return Err(laravel::Error::msg("the second event fails"));
         }
         ("stop_locks", _) => return Err(lock_wait_timeout()),
@@ -986,7 +986,7 @@ async fn a_failure_late_in_a_batch_counts_after_the_events_before_it_commit() {
     deployment
         .run(app.clone(), async || {
             append("stop_late", 2).await?;
-            poller(&app, |times| times.batch = MS(200)).await;
+            poller(&app, |times| times.batch = MS(2000)).await;
             slot(&app, 0).await;
 
             let (position, attempts, ..) = checkpoints("stop_late").await?[0].clone();

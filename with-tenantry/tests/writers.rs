@@ -1,7 +1,7 @@
 //! Each writer of Sourcery against Tenantry's delete of its tenant, at each level of the server:
 //! the append (W1), the step's round (W2) and its create of the head (W3), the projector's round
 //! (W4), its create of the checkpoint (W5), its record of a failure (W6), `restart` and
-//! `start_over` (W7), and `testing::project` (W8). The last statement of each is Tenantry's hold.
+//! `replay` (W7), and `testing::project` (W8). The last statement of each is Tenantry's hold.
 //! So a writer commits before the delete locks the tenant's gate, and the delete then deletes what
 //! it wrote, or it rolls back. No row of the deleted tenant remains.
 
@@ -16,9 +16,7 @@ use common::*;
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::foundation::Application;
-use redhaven_sourcery::__private::{
-    End, Ended, LIMITS, position, restart, run as project, start_over,
-};
+use redhaven_sourcery::__private::{End, Ended, LIMITS, position, replay, restart, run as project};
 use redhaven_sourcery::{Error, Reach, Recorded, Work, projector, stream};
 use redhaven_tenantry::{central, run, tenants};
 use tokio::sync::Notify;
@@ -26,7 +24,7 @@ use tokio::sync::Notify;
 /// The tenants whose events `c_failing` fails on.
 static FAILING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-#[projector(name = "b_sales")]
+#[projector(name = "b_sales", clear = clear_sales)]
 async fn sales(event: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
     let OrderEvent::Placed(placed) = event;
     db::table("projected")
@@ -35,6 +33,14 @@ async fn sales(event: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
             position: recorded.position,
             total: i64::try_from(placed.total)?,
         })
+        .await?;
+    Ok(())
+}
+
+async fn clear_sales(tenant: &str) -> laravel::Result<()> {
+    db::table("projected")
+        .filter(col("tenant_id").eq(tenant))
+        .delete()
         .await?;
     Ok(())
 }
@@ -267,7 +273,9 @@ async fn each_writer_during_the_delete_of_its_tenant_writes_nothing_and_no_row_o
                     assert!(error.to_string().contains("stayed busy"), "{error}");
                     let clears = [
                         laravel::task::spawn(run(acme(), || restart("c_failing"))),
-                        laravel::task::spawn(run(acme(), || start_over("b_sales"))),
+                        laravel::task::spawn(run(acme(), async || {
+                            replay("b_sales").await.map(drop)
+                        })),
                     ];
                     Ok(clears)
                 })

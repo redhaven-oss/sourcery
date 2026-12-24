@@ -12,7 +12,7 @@ use common::deployment::{
     Deployment, connection_id, driver, lock_waits, settled, signalled, snapshot_isolation,
     tables_locked_by, together,
 };
-use common::scoped::{position, restart, round, run, start_over};
+use common::scoped::{position, replay, restart, round, run};
 use common::{Order, OrderError, OrderEvent, OrderPlaced, OrderShipped, server_error, sourcery};
 use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::testing::prelude::*;
@@ -53,13 +53,21 @@ enum Sales {
 }
 
 /// Writes a row of `projected` for each event of `order` and of `cart`.
-#[projector(name = "sales")]
+#[projector(name = "sales", clear = clear_sales)]
 async fn sales(event: Sales, recorded: &Recorded) -> laravel::Result<()> {
     let total = match event {
         Sales::Placed(OrderPlaced { total }) | Sales::CartPlaced(CartPlaced { total }) => total,
         Sales::Shipped(OrderShipped) => 0,
     };
     project("sales", recorded, total).await
+}
+
+async fn clear_sales(tenant: &str) -> laravel::Result<()> {
+    db::table("projected")
+        .filter(col("tenant_id").eq(tenant) & col("projector").eq("sales"))
+        .delete()
+        .await?;
+    Ok(())
 }
 
 #[derive(EventSet, Debug)]
@@ -780,8 +788,8 @@ async fn a_checkpoint_whose_event_left_its_position_stops_the_projector_and_is_r
         let message = "the checkpoint of the projector `sales` for the tenant `reused` is at \
                        position 2, but the tenant's order holds another event there, or none: a \
                        run raced the delete of a tenant with this ID, or a writer other than \
-                       Sourcery changed `sourcery_positions`; delete the projector's rows of the \
-                       tenant, then start the projector over for the tenant, from position 0";
+                       Sourcery changed `sourcery_positions`; give the projector a `clear`, then \
+                       run `sourcery:replay sales --tenant=reused`";
         assert_eq!(reported("reused"), [message]);
         let stopped = Checkpoint {
             last_error: Some(message.to_owned()),
@@ -801,12 +809,8 @@ async fn a_checkpoint_whose_event_left_its_position_stops_the_projector_and_is_r
         };
         assert_eq!(streams().await?, ["1", "1"]);
 
-        db::table("projected")
-            .filter(col("tenant_id").eq("reused"))
-            .delete()
-            .await?;
-        start_over("sales", "reused").await?;
-        assert_eq!(checkpoint_of("reused", "sales").await?, Checkpoint::at(0));
+        assert!(replay("sales", "reused").await?);
+        assert_eq!(checkpoint_of("reused", "sales").await?, Checkpoint::at(2));
         assert_eq!(run("sales", "reused", LIMITS).await?, ran(3, Ended::Done));
         assert_eq!(positions("reused", "sales").await?, from_1(3));
         assert_eq!(streams().await?, ["2", "2", "2"]);
@@ -824,7 +828,7 @@ async fn a_checkpoint_whose_event_left_its_position_stops_the_projector_and_is_r
         assert!(reports[0].contains("is at position 1, but"), "{reports:?}");
         assert_eq!(checkpoint_of("reused", "sales").await?, Checkpoint::at(3));
 
-        start_over("sales", "nobody_else").await?;
+        assert!(!replay("sales", "nobody_else").await?);
         assert_eq!(checkpoint("nobody_else", "sales").await?, None);
         Ok(())
     })
@@ -1256,16 +1260,19 @@ async fn the_first_statement_of_each_transaction_of_a_run_is_the_lock_of_its_che
         let lock = match driver() {
             Driver::Sqlite => {
                 "select position, event_id, attempts, next_attempt_at, stopped, building_since, \
+                 revision, failed_revision, \
                  cast((julianday('now') - 2440587.5) * 86400000 as integer) as clock from sourcery_checkpoints where \
                  tenant_id = ? and projector = ? limit 1"
             }
             Driver::Postgres => {
                 "select position, event_id, attempts, next_attempt_at, stopped, building_since, \
+                 revision, failed_revision, \
                  cast(extract(epoch from clock_timestamp()) * 1000 as bigint) as clock from sourcery_checkpoints \
                  where tenant_id = $1 and projector = $2 limit 1 for update skip locked"
             }
             _ => {
                 "select position, event_id, attempts, next_attempt_at, stopped, building_since, \
+                 revision, failed_revision, \
                  cast(timestampdiff(microsecond, '1970-01-01 00:00:00', utc_timestamp(6)) div \
                  1000 as signed) as clock from sourcery_checkpoints where tenant_id = ? and \
                  projector = ? limit 1 for update skip locked"

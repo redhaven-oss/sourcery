@@ -94,11 +94,12 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// runs its visits on a thread of its own, on the application's runtime. Each visit
 /// runs in a new context of the application, so a `laravel::once` of a handler lasts one visit.
 ///
-/// A projector that is more than 200 events behind when it is new for a tenant, or starts over, is
+/// A projector that is more than 200 events behind when it is new for a tenant, or replays, is
 /// building there. A visit of the tenant leaves it out, and the builder of the holder runs it:
 ///
 /// - When a process takes the lease, the builder looks for each tenant with events that has no
-///   checkpoint of a projector, and builds it, also when it has few events or no new ones.
+///   checkpoint of a projector, or one of a lower revision, and builds it, also when it has few
+///   events or no new ones.
 /// - A quarter of the slots, rounded up, build first, and visit when no build is ready. So a build
 ///   of 4 slots runs on 1, and the other 3 only visit. With one slot, as on SQLite, a build and a
 ///   visit take turns.
@@ -132,10 +133,12 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// Each minute at most, the holder reports [`Error::RoundStopped`] for the rounds of a projector
 /// that ended in a lock wait, sat idle, or ran 20 seconds.
 ///
-/// It adds two commands. `sourcery:work` polls until it is stopped. `sourcery:restart <projector>
+/// It adds three commands. `sourcery:work` polls until it is stopped. `sourcery:restart <projector>
 /// [tenant]` enters the tenant through the tenancy package, clears the failure and the stop of the
 /// projector's checkpoint there, and signals the tenant, so that the next visit runs the projector.
-/// Without a tenant, it restarts the projector for no tenant.
+/// Without a tenant, it restarts the projector for no tenant. `sourcery:replay <projector>
+/// [--tenant=<id>]` asks for a replay of the projector for the tenant, or for each tenant that has a
+/// checkpoint, and the builder runs it, as the [crate docs](crate#replay) say.
 pub struct SourceryServiceProvider;
 
 impl ServiceProvider for SourceryServiceProvider {
@@ -169,6 +172,7 @@ impl ServiceProvider for SourceryServiceProvider {
         }
         app.commands().add::<Polling>();
         app.commands().add::<Restart>();
+        app.commands().add::<Replay>();
     }
 
     async fn boot(&self, _: &Container) -> laravel::Result<()> {
@@ -244,6 +248,128 @@ async fn restart(projector: &str, tenant: &str) -> laravel::Result<()> {
         }
     }
     queue::signal(tenant).await
+}
+
+#[derive(clap::Parser)]
+#[command(
+    name = "sourcery:replay",
+    about = "Asks for a replay of a projector from the first event, which the background runs"
+)]
+struct Replay {
+    #[arg(help = "The stored name of the projector")]
+    projector: String,
+    #[arg(
+        long,
+        help = "The tenant's ID; without it, the projector replays for each tenant with a \
+                checkpoint, and `--tenant=` is no tenant"
+    )]
+    tenant: Option<String>,
+}
+
+#[laravel::console::command]
+impl Replay {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        let projector = projector::replayable(&self.projector)?.name();
+        let tenants = match self.tenant {
+            Some(tenant) => {
+                replay_one(projector, &tenant).await?;
+                1
+            }
+            None => replay_each(projector).await?,
+        };
+        console.line(format!(
+            "Asked for a replay of `{projector}` for {tenants} tenants; the background runs it, \
+             and a tenant's tables keep their rows until its replay begins."
+        ));
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Asked {
+    Yes,
+    NoCheckpoint,
+    Gone,
+    Later,
+}
+
+async fn ask_for_a_replay(projector: &'static str, tenant: &str) -> laravel::Result<Asked> {
+    let (reached, replays) = in_tenant(tenant, projector::replay(projector)).await;
+    match (reached?, replays) {
+        (Reached::Yes, Some(Ok(true))) => Ok(Asked::Yes),
+        (Reached::Yes, Some(Ok(false))) => Ok(Asked::NoCheckpoint),
+        (Reached::Yes, Some(Err(error))) => match error.downcast_ref::<Error>() {
+            Some(Error::TenantUnreachable { reach, .. }) => Ok(match reach {
+                Reach::Gone => Asked::Gone,
+                Reach::Later => Asked::Later,
+            }),
+            _ => Err(error),
+        },
+        (Reached::Gone, _) => Ok(Asked::Gone),
+        _ => Ok(Asked::Later),
+    }
+}
+
+async fn replay_one(projector: &'static str, tenant: &str) -> laravel::Result<()> {
+    let error = match ask_for_a_replay(projector, tenant).await? {
+        Asked::Yes => return Ok(()),
+        Asked::NoCheckpoint => format!(
+            "`{projector}` has no checkpoint for the tenant `{tenant}`, so there is nothing to \
+             replay: its first run handles each event"
+        ),
+        Asked::Gone => format!("the tenancy package has no tenant `{tenant}`"),
+        Asked::Later => format!(
+            "the tenancy package couldn't run work in the tenant `{tenant}` now; run \
+             `sourcery:replay {projector} --tenant={tenant}` again"
+        ),
+    };
+    Err(laravel::Error::msg(error))
+}
+
+async fn replay_each(projector: &'static str) -> laravel::Result<usize> {
+    let mut replays = 0;
+    let mut held = Vec::new();
+    let mut after = None;
+    loop {
+        let page = in_central(build::with_a_checkpoint(projector, after)).await?;
+        let full = page.len() == PAGE;
+        after = page.last().cloned();
+        for tenant in page {
+            match ask_for_a_replay(projector, &tenant).await? {
+                Asked::Yes => replays += 1,
+                Asked::NoCheckpoint | Asked::Gone => {}
+                Asked::Later => held.push(tenant),
+            }
+        }
+        if !full {
+            break;
+        }
+    }
+    if held.is_empty() {
+        return Ok(replays);
+    }
+    let commands: Vec<_> = held
+        .iter()
+        .map(|tenant| format!("`sourcery:replay {projector} --tenant={tenant}`"))
+        .collect();
+    Err(laravel::Error::msg(format!(
+        "asked for a replay of `{projector}` for {replays} tenants, and the tenancy package \
+         couldn't run work in {} more now; run {}",
+        held.len(),
+        commands.join(", ")
+    )))
+}
+
+async fn in_central<T: Send + 'static>(
+    work: impl Future<Output = laravel::Result<T>> + Send + 'static,
+) -> laravel::Result<T> {
+    match in_tenant("", work).await {
+        (Ok(_), Some(done)) => done,
+        (Err(error), _) => Err(error),
+        (Ok(reached), None) => Err(laravel::Error::msg(format!(
+            "the tenancy package gave `{reached:?}` for central work, and ran none of it"
+        ))),
+    }
 }
 
 async fn in_tenant<T: Send + 'static>(
@@ -709,15 +835,9 @@ impl Poller {
     }
 
     async fn read(&self, now: Instant, request: Request) -> laravel::Result<()> {
-        let (answer, error) = match in_tenant("", build::read(request.clone())).await {
-            (Ok(_), Some(Ok(answer))) => (Some(answer), None),
-            (Err(error), _) | (_, Some(Err(error))) => (None, Some(error)),
-            (Ok(reached), None) => (
-                None,
-                Some(laravel::Error::msg(format!(
-                    "the tenancy package gave `{reached:?}` for central work, and ran none of it"
-                ))),
-            ),
+        let (answer, error) = match in_central(build::read(request.clone())).await {
+            Ok(answer) => (Some(answer), None),
+            Err(error) => (None, Some(error)),
         };
         let pause = self.times().pause;
         let progress = self.builder().answered(now, pause, &request, answer);
@@ -1446,7 +1566,7 @@ fn of_projector(name: &str, part: laravel::Result<Part>, driver: Driver) -> Want
             Ended::Done | Ended::Stopped | Ended::NoHead | Ended::Building => Want::Nothing,
             Ended::Limits => Want::Now,
             Ended::Held | Ended::Busy => Want::Soon,
-            Ended::Waits => Want::After(part.wait),
+            Ended::Waits | Ended::NewerRevision => Want::After(part.wait),
         },
         Err(error) => {
             unfailed(&error, driver).unwrap_or_else(|| part_failed(&the_projector(name), &error))

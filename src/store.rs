@@ -213,11 +213,12 @@ macro_rules! create_tables {
 /// | `metadata` | What the application says about the event, as a JSON object. None for an event that Sourcery 0.1 appended |
 /// | `shape` | Which shape of its struct the payload has, from 1. None counts as 1 |
 ///
-/// And it adds one column to `sourcery_checkpoints`:
+/// And it adds two columns to `sourcery_checkpoints`:
 ///
 /// | Column | Holds |
 /// | --- | --- |
-/// | `revision` | The projector's revision that wrote its tables, from 1. None counts as 1 |
+/// | `revision` | The projector's revision that wrote its tables, from 1. None counts as 1, and 0 asks for a replay |
+/// | `failed_revision` | The projector's revision whose failure `attempts`, `last_error`, `next_attempt_at`, and `stopped` hold. None counts as `revision` |
 ///
 /// The rows that the tables already hold get none in each column. On MySQL and MariaDB, the
 /// migration adds each column with `algorithm=instant`, so the database copies no table. When the
@@ -235,6 +236,7 @@ macro_rules! add_event_details {
             tx.schema()
                 .alter("sourcery_checkpoints", |table| {
                     table.integer("revision").nullable().instant();
+                    table.integer("failed_revision").nullable().instant();
                 })
                 .await
         }
