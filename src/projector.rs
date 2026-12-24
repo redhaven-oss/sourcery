@@ -107,12 +107,10 @@ impl Projector {
     /// The projector at the revision `revision`, whose tables `clear` clears before Sourcery replays
     /// the events of a tenant.
     #[must_use]
-    pub const fn replays(self, revision: i32, clear: Clear) -> Self {
-        Self {
-            revision,
-            clear: Some(clear),
-            ..self
-        }
+    pub const fn replays(mut self, revision: i32, clear: Clear) -> Self {
+        self.revision = revision;
+        self.clear = Some(clear);
+        self
     }
 
     pub(crate) const fn name(&self) -> &'static str {
