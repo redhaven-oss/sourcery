@@ -464,25 +464,27 @@ impl<A: Aggregate> Stream<A> {
                 }
                 .into());
             }
-            if let Some(shape) = event::unknown_shape(shape) {
-                return Err(Error::NewerShape {
-                    aggregate: A::NAME.to_owned(),
-                    event,
-                    shape,
-                }
-                .into());
-            }
-            let read = A::Event::from_stored(&event, payload);
+            let shape = event::stored_shape(shape);
+            let read = A::Event::from_stored(&event, shape, payload);
             let Some(read) = read else {
-                return Err(Error::UnknownEvent {
-                    aggregate: A::NAME,
-                    event,
-                }
-                .into());
+                let error = if A::Event::NAMES.contains(&event.as_str()) {
+                    Error::NewerShape {
+                        aggregate: A::NAME.to_owned(),
+                        event,
+                        shape,
+                    }
+                } else {
+                    Error::UnknownEvent {
+                        aggregate: A::NAME,
+                        event,
+                    }
+                };
+                return Err(error.into());
             };
             events.push(read.map_err(|source| Error::InvalidPayload {
                 aggregate: A::NAME,
                 event,
+                shape,
                 source,
             })?);
         }
@@ -527,7 +529,7 @@ impl<A: Aggregate> Stream<A> {
                 event: event.name(),
                 payload: payload,
                 metadata: None::<serde_json::Value>,
-                shape: event::SHAPE,
+                shape: event.shape(),
                 appended_at: appended_at,
             });
         }

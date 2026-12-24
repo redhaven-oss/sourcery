@@ -26,15 +26,17 @@
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as Tokens;
-use quote::{quote, quote_spanned};
+use quote::{ToTokens, quote, quote_spanned};
 use syn::parse::{ParseStream, Parser};
 use syn::spanned::Spanned;
 use syn::{
-    Data, DeriveInput, Fields, FnArg, Ident, ItemFn, LitStr, ReturnType, Token, Type, Variant,
+    Data, DeriveInput, Fields, FnArg, Ident, ItemFn, LitStr, Path, ReturnType, Token, Type, Variant,
 };
 
 const TAKES_NAME: &str = "`#[event]` takes the stored name of the event, as in \
-                          `#[event(name = \"order.placed\")]`";
+                          `#[event(name = \"order.placed\")]`, and the struct of its older shape \
+                          when the event has one, as in `#[event(name = \"order.placed\", from = \
+                          OrderPlacedV1)]`";
 
 const LONGEST_NAME: usize = 128;
 
@@ -43,6 +45,10 @@ const LONGEST_NAME: usize = 128;
 /// The struct takes its stored name in `#[event(name = "order.placed")]`. The name is required,
 /// and it has 1 to 128 characters. The stored name never comes from the name of the struct or
 /// from its path. One stored name names one type, so an event has no generic parameters.
+///
+/// A struct that changed its shape names the struct of its older shape, as in
+/// `#[event(name = "order.placed", from = OrderPlacedV1)]`. The older struct is an event with the
+/// same stored name, and the event has a `From` of it.
 #[proc_macro_derive(Event, attributes(event))]
 pub fn derive_event(input: TokenStream) -> TokenStream {
     expand(event_of(input.into()))
@@ -94,30 +100,82 @@ fn event_of(input: Tokens) -> syn::Result<Tokens> {
         );
         return Err(syn::Error::new(event.generics.span(), message));
     }
-    let name = name_of(&event)?;
+    let (name, from) = name_of(&event)?;
+    let shape = from.as_ref().map(|old| shape_after(ident, old));
+    let check = from.as_ref().map(|old| same_event(ident, old));
 
     Ok(quote! {
         impl ::redhaven_sourcery::Event for #ident {
             const NAME: &'static str = #name;
+            #shape
         }
+
+        #check
     })
 }
 
-fn name_of(event: &DeriveInput) -> syn::Result<LitStr> {
+fn shape_after(event: &Ident, old: &Path) -> Tokens {
+    let json = quote!(::redhaven_sourcery::__private::serde_json);
+    let converted = quote_spanned! {old.span()=>
+        <#old as ::redhaven_sourcery::Event>::from_shape(shape, payload).map(|read| {
+            read.map(<#event as ::redhaven_sourcery::__private::Converts<#old>>::converted)
+        })
+    };
+    quote! {
+        const SHAPE: i32 = <#old as ::redhaven_sourcery::Event>::SHAPE + 1;
+
+        fn from_shape(
+            shape: i32,
+            payload: #json::Value,
+        ) -> ::core::option::Option<::core::result::Result<Self, #json::Error>> {
+            if shape == <Self as ::redhaven_sourcery::Event>::SHAPE {
+                return ::core::option::Option::Some(#json::from_value(payload));
+            }
+            #converted
+        }
+    }
+}
+
+fn same_event(event: &Ident, old: &Path) -> Tokens {
+    let old_event = shown(old);
+    let message = format!(
+        "`{event}` and its older shape `{old_event}` have different stored names, and the shapes \
+         of one event have one. Give both the same name in `#[event(name = \"...\")]`"
+    );
+    quote_spanned! {old.span()=>
+        const _: () = ::core::assert!(
+            ::redhaven_sourcery::__private::same_name(
+                <#old as ::redhaven_sourcery::Event>::NAME,
+                <#event as ::redhaven_sourcery::Event>::NAME,
+            ),
+            "{}",
+            #message,
+        );
+    }
+}
+
+fn name_of(event: &DeriveInput) -> syn::Result<(LitStr, Option<Path>)> {
     let ident = &event.ident;
-    let mut name = None;
+    let mut found = None;
     let attributes = event.attrs.iter();
     for attribute in attributes.filter(|attribute| attribute.path().is_ident("event")) {
-        let found = attribute
-            .parse_args_with(|input: ParseStream| {
-                let key: Ident = input.parse()?;
-                input.parse::<Token![=]>()?;
-                Ok((key, input.parse::<LitStr>()?))
-            })
-            .ok()
-            .filter(|(key, _)| key == "name")
+        let mut name = None;
+        let mut from: Option<Path> = None;
+        let parsed = attribute.parse_nested_meta(|meta| {
+            if meta.path.is_ident("name") && name.is_none() {
+                name = Some(meta.value()?.parse::<LitStr>()?);
+                return Ok(());
+            }
+            if meta.path.is_ident("from") && from.is_none() {
+                from = Some(meta.value()?.parse()?);
+                return Ok(());
+            }
+            Err(meta.error(TAKES_NAME))
+        });
+        let name = name
+            .filter(|_| parsed.is_ok())
             .ok_or_else(|| syn::Error::new(attribute.span(), TAKES_NAME))?;
-        if name.replace(found.1).is_some() {
+        if found.replace((name, from)).is_some() {
             let message = format!(
                 "`{ident}` has two `#[event]` attributes, and an event has one stored name. Keep \
                  one"
@@ -125,7 +183,7 @@ fn name_of(event: &DeriveInput) -> syn::Result<LitStr> {
             return Err(syn::Error::new(attribute.span(), message));
         }
     }
-    let name: LitStr = name.ok_or_else(|| {
+    let (name, from) = found.ok_or_else(|| {
         let message = format!(
             "`{ident}` has no stored name. Add `#[event(name = \"...\")]` above it, such as \
              `#[event(name = \"order.placed\")]`. Sourcery stores the event under that name, and \
@@ -149,8 +207,15 @@ fn name_of(event: &DeriveInput) -> syn::Result<LitStr> {
         );
         return Err(syn::Error::new(name.span(), message));
     }
+    if let Some(old) = from.as_ref().filter(|old| old.is_ident(ident)) {
+        let message = format!(
+            "`{ident}` names itself in `from`, and `from` names the struct of the older shape. \
+             Keep the older struct under another name, and name that one in `from`"
+        );
+        return Err(syn::Error::new(old.span(), message));
+    }
 
-    Ok(name)
+    Ok((name, from))
 }
 
 fn event_set_of(input: Tokens) -> syn::Result<Tokens> {
@@ -181,6 +246,9 @@ fn event_set_of(input: Tokens) -> syn::Result<Tokens> {
     let arms = events.iter().map(|(variant, event)| {
         quote!(Self::#variant(_) => <#event as ::redhaven_sourcery::Event>::NAME,)
     });
+    let shapes = events.iter().map(|(variant, event)| {
+        quote!(Self::#variant(_) => <#event as ::redhaven_sourcery::Event>::SHAPE,)
+    });
     let froms = events.iter().map(|(variant, event)| {
         quote! {
             impl ::core::convert::From<#event> for #ident {
@@ -197,12 +265,13 @@ fn event_set_of(input: Tokens) -> syn::Result<Tokens> {
     let readers = events.iter().map(|(variant, event)| {
         quote! {
             if name == <#event as ::redhaven_sourcery::Event>::NAME {
-                return ::core::option::Option::Some(#json::from_value(payload).map(Self::#variant));
+                return <#event as ::redhaven_sourcery::Event>::from_shape(shape, payload)
+                    .map(|read| read.map(Self::#variant));
             }
         }
     });
     let unknown = if events.is_empty() {
-        quote!(::core::mem::drop((name, payload));)
+        quote!(::core::mem::drop((name, shape, payload));)
     } else {
         Tokens::new()
     };
@@ -218,6 +287,12 @@ fn event_set_of(input: Tokens) -> syn::Result<Tokens> {
                 }
             }
 
+            fn shape(&self) -> i32 {
+                match *self {
+                    #(#shapes)*
+                }
+            }
+
             fn payload(&self) -> ::core::result::Result<#json::Value, #json::Error> {
                 match *self {
                     #(#payloads)*
@@ -226,6 +301,7 @@ fn event_set_of(input: Tokens) -> syn::Result<Tokens> {
 
             fn from_stored(
                 name: &str,
+                shape: i32,
                 payload: #json::Value,
             ) -> ::core::option::Option<::core::result::Result<Self, #json::Error>> {
                 #(#readers)*
@@ -282,7 +358,7 @@ fn distinct(set: &Ident, events: &[(&Ident, &Type)]) -> Tokens {
         .collect()
 }
 
-fn shown(ty: &Type) -> String {
+fn shown(ty: &impl ToTokens) -> String {
     quote!(#ty).to_string().replace(' ', "")
 }
 
@@ -341,10 +417,11 @@ fn projector_of(attribute: Tokens, item: Tokens) -> syn::Result<Tokens> {
         const _: () = {
             fn __redhaven_sourcery_handle<'a>(
                 name: &str,
+                shape: i32,
                 payload: #json::Value,
                 recorded: &'a ::redhaven_sourcery::Recorded,
             ) -> #private::Handled<'a> {
-                #start::<#set, _, _, _>(name, payload, #call,)
+                #start::<#set, _, _, _>(name, shape, payload, #call,)
             }
 
             #private::inventory::submit! {
@@ -497,6 +574,12 @@ mod tests {
             quote!(#[event(name)]),
             quote!(#[event(name = order)]),
             quote!(#[event(name = "order.placed", other = "x")]),
+            quote!(#[event(name = "order.placed", name = "order.made")]),
+            quote!(#[event(name = "order.placed", from = A, from = B)]),
+            quote!(#[event(name = "order.placed", from = "A")]),
+            quote!(#[event(name = "order.placed", from)]),
+            quote!(#[event(from = OrderPlacedV1)]),
+            quote!(#[event()]),
             quote!(#[event]),
         ] {
             let expanded = error(event_of(quote!(
@@ -506,7 +589,8 @@ mod tests {
             assert_eq!(
                 expanded,
                 "`#[event]` takes the stored name of the event, as in \
-                 `#[event(name = \"order.placed\")]`",
+                 `#[event(name = \"order.placed\")]`, and the struct of its older shape when the \
+                 event has one, as in `#[event(name = \"order.placed\", from = OrderPlacedV1)]`",
                 "for {wrong}",
             );
         }
@@ -519,6 +603,68 @@ mod tests {
             two,
             "`OrderPlaced` has two `#[event]` attributes, and an event has one stored name. Keep \
              one",
+        );
+    }
+
+    #[test]
+    fn an_event_with_an_older_shape_reads_it_and_converts_it() {
+        let expected = quote! {
+            impl ::redhaven_sourcery::Event for OrderPlaced {
+                const NAME: &'static str = "order.placed";
+                const SHAPE: i32 = <old::OrderPlaced as ::redhaven_sourcery::Event>::SHAPE + 1;
+
+                fn from_shape(
+                    shape: i32,
+                    payload: ::redhaven_sourcery::__private::serde_json::Value,
+                ) -> ::core::option::Option<::core::result::Result<
+                    Self,
+                    ::redhaven_sourcery::__private::serde_json::Error
+                >> {
+                    if shape == <Self as ::redhaven_sourcery::Event>::SHAPE {
+                        return ::core::option::Option::Some(
+                            ::redhaven_sourcery::__private::serde_json::from_value(payload)
+                        );
+                    }
+                    <old::OrderPlaced as ::redhaven_sourcery::Event>::from_shape(shape, payload)
+                        .map(|read| {
+                            read.map(
+                                <OrderPlaced as ::redhaven_sourcery::__private::Converts<old::OrderPlaced>>::converted
+                            )
+                        })
+                }
+            }
+
+            const _: () = ::core::assert!(
+                ::redhaven_sourcery::__private::same_name(
+                    <old::OrderPlaced as ::redhaven_sourcery::Event>::NAME,
+                    <OrderPlaced as ::redhaven_sourcery::Event>::NAME,
+                ),
+                "{}",
+                "`OrderPlaced` and its older shape `old::OrderPlaced` have different stored names, and the shapes of one event have one. Give both the same name in `#[event(name = \"...\")]`",
+            );
+        };
+        for attribute in [
+            quote!(#[event(name = "order.placed", from = old::OrderPlaced)]),
+            quote!(#[event(from = old::OrderPlaced, name = "order.placed",)]),
+        ] {
+            let event = text(event_of(quote!(
+                #attribute
+                struct OrderPlaced;
+            )));
+            assert_eq!(event, expected.to_string());
+        }
+    }
+
+    #[test]
+    fn an_event_is_not_its_own_older_shape() {
+        let itself = error(event_of(quote!(
+            #[event(name = "order.placed", from = OrderPlaced)]
+            struct OrderPlaced;
+        )));
+        assert_eq!(
+            itself,
+            "`OrderPlaced` names itself in `from`, and `from` names the struct of the older \
+             shape. Keep the older struct under another name, and name that one in `from`",
         );
     }
 
@@ -575,6 +721,13 @@ mod tests {
                     }
                 }
 
+                fn shape(&self) -> i32 {
+                    match *self {
+                        Self::Placed(_) => <OrderPlaced as ::redhaven_sourcery::Event>::SHAPE,
+                        Self::Shipped(_) => <events::OrderShipped as ::redhaven_sourcery::Event>::SHAPE,
+                    }
+                }
+
                 fn payload(&self) -> ::core::result::Result<
                     ::redhaven_sourcery::__private::serde_json::Value,
                     ::redhaven_sourcery::__private::serde_json::Error
@@ -587,20 +740,19 @@ mod tests {
 
                 fn from_stored(
                     name: &str,
+                    shape: i32,
                     payload: ::redhaven_sourcery::__private::serde_json::Value,
                 ) -> ::core::option::Option<::core::result::Result<
                     Self,
                     ::redhaven_sourcery::__private::serde_json::Error
                 >> {
                     if name == <OrderPlaced as ::redhaven_sourcery::Event>::NAME {
-                        return ::core::option::Option::Some(
-                            ::redhaven_sourcery::__private::serde_json::from_value(payload).map(Self::Placed)
-                        );
+                        return <OrderPlaced as ::redhaven_sourcery::Event>::from_shape(shape, payload)
+                            .map(|read| read.map(Self::Placed));
                     }
                     if name == <events::OrderShipped as ::redhaven_sourcery::Event>::NAME {
-                        return ::core::option::Option::Some(
-                            ::redhaven_sourcery::__private::serde_json::from_value(payload).map(Self::Shipped)
-                        );
+                        return <events::OrderShipped as ::redhaven_sourcery::Event>::from_shape(shape, payload)
+                            .map(|read| read.map(Self::Shipped));
                     }
                     ::core::option::Option::None
                 }
@@ -669,12 +821,13 @@ mod tests {
         let reader = quote! {
             fn from_stored(
                 name: &str,
+                shape: i32,
                 payload: ::redhaven_sourcery::__private::serde_json::Value,
             ) -> ::core::option::Option<::core::result::Result<
                 Self,
                 ::redhaven_sourcery::__private::serde_json::Error
             >> {
-                ::core::mem::drop((name, payload));
+                ::core::mem::drop((name, shape, payload));
                 ::core::option::Option::None
             }
         };
@@ -780,11 +933,13 @@ mod tests {
             const _: () = {
                 fn __redhaven_sourcery_handle<'a>(
                     name: &str,
+                    shape: i32,
                     payload: ::redhaven_sourcery::__private::serde_json::Value,
                     recorded: &'a ::redhaven_sourcery::Recorded,
                 ) -> ::redhaven_sourcery::__private::Handled<'a> {
                     ::redhaven_sourcery::__private::handled::<Sales, _, _, _>(
                         name,
+                        shape,
                         payload,
                         move |event| sales(event, ::redhaven_sourcery::__private::recorded(recorded)),
                     )
