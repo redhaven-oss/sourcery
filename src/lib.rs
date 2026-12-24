@@ -518,3 +518,7 @@ pub mod __private {
     pub use crate::stop::Times;
     pub use serde_json;
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct Readme;

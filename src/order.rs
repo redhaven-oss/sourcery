@@ -566,104 +566,6 @@ fn rolls_back_the_transaction(number: Option<u16>, code: Option<&str>) -> bool {
     snapshot_conflict(number) || number == Some(INNODB_DEADLOCK) || code == Some(POSTGRES_DEADLOCK)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[derive(Debug)]
-    struct InTheErrorOfItsQuery(DatabaseError);
-
-    impl std::fmt::Display for InTheErrorOfItsQuery {
-        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(formatter, "{} (SQL: the query of the gate)", self.0)
-        }
-    }
-
-    impl std::error::Error for InTheErrorOfItsQuery {
-        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-            Some(&self.0)
-        }
-    }
-
-    #[test]
-    fn a_hold_that_fails_in_the_database_returns_the_database_s_error_as_itself() {
-        let password: laravel::Error = laravel::Error::msg("no password");
-        let errors = [
-            DatabaseError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "broken",
-            )),
-            DatabaseError::Tls("handshake".to_owned()),
-            DatabaseError::PoolTimedOut,
-            DatabaseError::PoolClosed,
-            DatabaseError::Encode("bad".to_owned()),
-            DatabaseError::ColumnDecode {
-                index: "generation".to_owned(),
-                source: "not text".into(),
-            },
-            DatabaseError::ColumnNotFound("generation".to_owned()),
-            DatabaseError::Protocol("out of sync".to_owned()),
-            DatabaseError::Password(password),
-        ];
-        for error in errors {
-            let expected = format!("{error:?}");
-            let in_a_query: Box<dyn std::error::Error + Send + Sync> =
-                laravel::Error::from(InTheErrorOfItsQuery(error)).into();
-            let held = held_back("acme", true, &*in_a_query);
-            let found = held
-                .downcast_ref::<DatabaseError>()
-                .map(|found| format!("{found:?}"));
-            assert_eq!(found.as_deref(), Some(expected.as_str()), "{held:?}");
-            assert!(!older_snapshot(&held));
-        }
-
-        let other: Box<dyn std::error::Error + Send + Sync> = "the package's own error".into();
-        let held = held_back("acme", false, &*other);
-        assert!(held.downcast_ref::<DatabaseError>().is_none());
-        assert_eq!(held.to_string(), "the package's own error");
-    }
-
-    #[test]
-    fn a_serialization_failure_and_the_snapshot_conflict_of_mariadb_are_of_an_older_snapshot() {
-        use ErrorKind::{Deadlock, Other, SerializationFailure};
-        assert!(of_an_older_snapshot(SerializationFailure, None));
-        assert!(of_an_older_snapshot(Other, Some(1020)));
-        assert!(of_an_older_snapshot(SerializationFailure, Some(1213)));
-        assert!(!of_an_older_snapshot(Deadlock, Some(1213)));
-        assert!(!of_an_older_snapshot(Other, Some(1205)));
-        assert!(!of_an_older_snapshot(Other, None));
-    }
-
-    #[test]
-    fn a_deadlock_and_the_snapshot_conflict_of_mariadb_end_the_round_and_a_lock_wait_ends_no_round()
-    {
-        assert!(rolls_back_the_transaction(Some(1020), Some("HY000")));
-        assert!(rolls_back_the_transaction(Some(1213), Some("40001")));
-        assert!(rolls_back_the_transaction(None, Some("40P01")));
-        for (number, code) in [
-            (Some(1205), Some("HY000")),
-            (Some(1062), Some("23000")),
-            (None, Some("40001")),
-            (None, Some("55P03")),
-            (None, Some("23505")),
-            (None, None),
-        ] {
-            assert!(
-                !rolls_back_the_transaction(number, code),
-                "{number:?} {code:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn only_the_snapshot_conflict_of_mariadb_means_the_other_writer_is_still_open() {
-        assert!(snapshot_conflict(Some(1020)));
-        for number in [None, Some(1062), Some(1213), Some(1205), Some(1021)] {
-            assert!(!snapshot_conflict(number), "{number:?}");
-        }
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct Hold {
     failed: Option<laravel::Error>,
@@ -777,4 +679,102 @@ fn of_the_database(error: &(dyn std::error::Error + 'static)) -> Option<Database
         DatabaseError::Password(error) => DatabaseError::Password(error.clone()),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct InTheErrorOfItsQuery(DatabaseError);
+
+    impl std::fmt::Display for InTheErrorOfItsQuery {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "{} (SQL: the query of the gate)", self.0)
+        }
+    }
+
+    impl std::error::Error for InTheErrorOfItsQuery {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn a_hold_that_fails_in_the_database_returns_the_database_s_error_as_itself() {
+        let password: laravel::Error = laravel::Error::msg("no password");
+        let errors = [
+            DatabaseError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken",
+            )),
+            DatabaseError::Tls("handshake".to_owned()),
+            DatabaseError::PoolTimedOut,
+            DatabaseError::PoolClosed,
+            DatabaseError::Encode("bad".to_owned()),
+            DatabaseError::ColumnDecode {
+                index: "generation".to_owned(),
+                source: "not text".into(),
+            },
+            DatabaseError::ColumnNotFound("generation".to_owned()),
+            DatabaseError::Protocol("out of sync".to_owned()),
+            DatabaseError::Password(password),
+        ];
+        for error in errors {
+            let expected = format!("{error:?}");
+            let in_a_query: Box<dyn std::error::Error + Send + Sync> =
+                laravel::Error::from(InTheErrorOfItsQuery(error)).into();
+            let held = held_back("acme", true, &*in_a_query);
+            let found = held
+                .downcast_ref::<DatabaseError>()
+                .map(|found| format!("{found:?}"));
+            assert_eq!(found.as_deref(), Some(expected.as_str()), "{held:?}");
+            assert!(!older_snapshot(&held));
+        }
+
+        let other: Box<dyn std::error::Error + Send + Sync> = "the package's own error".into();
+        let held = held_back("acme", false, &*other);
+        assert!(held.downcast_ref::<DatabaseError>().is_none());
+        assert_eq!(held.to_string(), "the package's own error");
+    }
+
+    #[test]
+    fn a_serialization_failure_and_the_snapshot_conflict_of_mariadb_are_of_an_older_snapshot() {
+        use ErrorKind::{Deadlock, Other, SerializationFailure};
+        assert!(of_an_older_snapshot(SerializationFailure, None));
+        assert!(of_an_older_snapshot(Other, Some(1020)));
+        assert!(of_an_older_snapshot(SerializationFailure, Some(1213)));
+        assert!(!of_an_older_snapshot(Deadlock, Some(1213)));
+        assert!(!of_an_older_snapshot(Other, Some(1205)));
+        assert!(!of_an_older_snapshot(Other, None));
+    }
+
+    #[test]
+    fn a_deadlock_and_the_snapshot_conflict_of_mariadb_end_the_round_and_a_lock_wait_ends_no_round()
+    {
+        assert!(rolls_back_the_transaction(Some(1020), Some("HY000")));
+        assert!(rolls_back_the_transaction(Some(1213), Some("40001")));
+        assert!(rolls_back_the_transaction(None, Some("40P01")));
+        for (number, code) in [
+            (Some(1205), Some("HY000")),
+            (Some(1062), Some("23000")),
+            (None, Some("40001")),
+            (None, Some("55P03")),
+            (None, Some("23505")),
+            (None, None),
+        ] {
+            assert!(
+                !rolls_back_the_transaction(number, code),
+                "{number:?} {code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_snapshot_conflict_of_mariadb_means_the_other_writer_is_still_open() {
+        assert!(snapshot_conflict(Some(1020)));
+        for number in [None, Some(1062), Some(1213), Some(1205), Some(1021)] {
+            assert!(!snapshot_conflict(number), "{number:?}");
+        }
+    }
 }
