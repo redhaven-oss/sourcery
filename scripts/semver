@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 for crate in $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.publish != []) | .name' | sort); do
-  if ! info=$(cargo info "$crate" --registry crates-io 2>&1); then
+  if ! info=$(cargo info --color never "$crate" --registry crates-io 2>&1); then
     if grep -q "could not find \`$crate\`" <<<"$info"; then
       echo "$crate isn't on crates.io yet, so it has no version to compare with."
       continue

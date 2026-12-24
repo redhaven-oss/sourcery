@@ -65,4 +65,4 @@ An agent works with your account. So its pull requests are yours, and you answer
 
 ## Releases
 
-An admin of the repository releases. The tag, such as `v0.2.0`, names a commit of `main` and the version in `Cargo.toml`. Then `.github/workflows/release.yml` publishes each crate to crates.io.
+A pull request releases when it raises the version in `Cargo.toml` and merges. On that push to `main`, `.github/workflows/release.yml` checks the crates, publishes them to crates.io, and tags the commit, such as `v0.2.0`.
