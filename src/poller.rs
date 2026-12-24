@@ -570,7 +570,6 @@ impl Poller {
         };
         if lapsed {
             self.queue().clear();
-            self.builder().clear();
             self.report_rounds(now, Duration::ZERO);
         }
         let (holder, beat) = lease::read().await?;
@@ -617,7 +616,6 @@ impl Poller {
         lease::release(&me).await?;
         self.lease().lose();
         self.queue().clear();
-        self.builder().clear();
         Ok(())
     }
 

@@ -146,10 +146,6 @@ impl Builder {
         });
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.build = None;
-    }
-
     pub(crate) fn turn(&mut self, now: Instant, pause: Duration, hour: Duration) -> Turn {
         let Some(build) = &mut self.build else {
             return Turn::Wait;
@@ -600,14 +596,12 @@ mod tests {
     }
 
     #[test]
-    fn a_builder_without_the_lease_does_nothing() {
+    fn a_builder_does_nothing_before_the_first_lease() {
         let now = Instant::now();
         let mut builder = Builder::default();
         assert_eq!(builder.turn(now, PAUSE, HOUR), Turn::Wait);
         builder.start(now, vec!["a"]);
         assert_ne!(builder.turn(now, PAUSE, HOUR), Turn::Wait);
-        builder.clear();
-        assert_eq!(builder.turn(now, PAUSE, HOUR), Turn::Wait);
     }
 
     #[test]
@@ -665,7 +659,6 @@ mod tests {
         let mut machine = Machine::of(&["a"]);
         machine.page(&missing("a", None), tenants(&["x"]));
         let old = machine.takes("x", "a");
-        machine.builder.clear();
         machine.builder.start(machine.now, vec!["a"]);
         machine.page(&missing("a", None), tenants(&["x", "y"]));
         let other = machine.takes("y", "a");
