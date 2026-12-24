@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
-use laravel::db::{self, Driver, col};
+use laravel::db::{self, Driver, col, values};
 use laravel::queue::{IntoMiddleware, Queueable, job};
 use laravel::testing::prelude::*;
 use redhaven_sourcery::__private::{End, LIMITS, Round, position, read, round};
@@ -312,6 +312,72 @@ async fn the_delete_of_a_tenant_deletes_its_events_and_keeps_the_others() {
             })
             .await;
     }
+}
+
+/// The tenants of the rows of `sourcery_reactions` and of `sourcery_snapshots`.
+async fn tenants_of_reactions_and_snapshots() -> laravel::Result<[Vec<String>; 2]> {
+    let tenants = async |table: &str| {
+        db::table(table)
+            .select(["tenant_id"])
+            .order_by("tenant_id")
+            .get()
+            .await
+    };
+    Ok([
+        tenants("sourcery_reactions").await?,
+        tenants("sourcery_snapshots").await?,
+    ])
+}
+
+#[laravel::test]
+async fn the_delete_of_a_tenant_deletes_its_reactions_and_snapshots_and_needs_no_such_table() {
+    let deployment = Deployment::new("reactions", Mode::OneDatabase);
+    deployment
+        .run(deployment.app(|app| app), async || {
+            create_acme_and_globex().await?;
+            run(tenant_id("globex"), || execute::<Order>(1)).await?;
+            central(|| async {
+                for tenant in ["acme", "globex"] {
+                    db::table("sourcery_reactions")
+                        .insert(values! {
+                            tenant_id: tenant,
+                            reactor: "mail",
+                            event_id: laravel::str::uuid7(),
+                            position: 1_i64,
+                        })
+                        .await?;
+                    db::table("sourcery_snapshots")
+                        .insert(values! {
+                            tenant_id: tenant,
+                            aggregate: "order",
+                            stream_id: "7",
+                            version: 1_i64,
+                            build: "1",
+                            state: "{}",
+                        })
+                        .await?;
+                }
+                Ok::<_, laravel::Error>(())
+            })
+            .await?;
+
+            tenants::delete(tenant_id("acme")).await?;
+            let left = central(tenants_of_reactions_and_snapshots).await?;
+            assert_eq!(left, [["globex"], ["globex"]]);
+
+            central(|| async {
+                for table in ["reactors", "reactions", "snapshots"] {
+                    let table = format!("sourcery_{table}");
+                    db::default_connection()?.schema().drop(&table).await?;
+                }
+                Ok::<_, laravel::Error>(())
+            })
+            .await?;
+            tenants::delete(tenant_id("globex")).await?;
+            assert_eq!(central(|| rows("order")).await?, NONE);
+            Ok(())
+        })
+        .await;
 }
 
 /// The position of each event of `tenant` and of no tenant, and the rows of `tenant` in the

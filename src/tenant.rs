@@ -14,6 +14,8 @@ pub(crate) const UNPOSITIONED: &str = "sourcery_unpositioned";
 pub(crate) const POSITIONS: &str = "sourcery_positions";
 pub(crate) const HEADS: &str = "sourcery_heads";
 pub(crate) const CHECKPOINTS: &str = "sourcery_checkpoints";
+pub(crate) const REACTIONS: &str = "sourcery_reactions";
+pub(crate) const SNAPSHOTS: &str = "sourcery_snapshots";
 pub(crate) const COLUMN: &str = "tenant_id";
 const LONGEST_ID: usize = 63;
 
@@ -32,6 +34,8 @@ redhaven_tenant_contract::tenant_table!(TenantTable::new(UNPOSITIONED, COLUMN));
 redhaven_tenant_contract::tenant_table!(TenantTable::new(POSITIONS, COLUMN));
 redhaven_tenant_contract::tenant_table!(TenantTable::new(HEADS, COLUMN).locked_first());
 redhaven_tenant_contract::tenant_table!(TenantTable::new(CHECKPOINTS, COLUMN).locked_first());
+redhaven_tenant_contract::tenant_table!(TenantTable::new(REACTIONS, COLUMN));
+redhaven_tenant_contract::tenant_table!(TenantTable::new(SNAPSHOTS, COLUMN));
 
 pub(crate) struct Tenant(Option<Id>);
 

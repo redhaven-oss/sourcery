@@ -34,6 +34,12 @@ Add a second migration that adds columns to them, such as `database/migrations/2
 redhaven_sourcery::add_event_details!();
 ```
 
+Add a third migration that creates the tables of the reactions and the snapshots, such as `database/migrations/2026_01_01_000002_add_sourcery_reactions_and_snapshots.rs`:
+
+```rust,ignore
+redhaven_sourcery::add_reactions_and_snapshots!();
+```
+
 Add the provider to the application, then run `laravel migrate`:
 
 ```rust,ignore

@@ -191,12 +191,14 @@ pub fn placed<A: Places>(total: u64) -> impl Fn(&A) -> Result<Vec<A::Event>, Ord
     move |_| Ok(vec![A::placed(total)])
 }
 
-/// Each table of `create_tables!`, by name.
-pub const TABLES: [&str; 5] = [
+/// Each table of Sourcery that holds rows of tenants, by name.
+pub const TABLES: [&str; 7] = [
     "sourcery_checkpoints",
     "sourcery_events",
     "sourcery_heads",
     "sourcery_positions",
+    "sourcery_reactions",
+    "sourcery_snapshots",
     "sourcery_unpositioned",
 ];
 
@@ -209,7 +211,7 @@ pub fn tenant_tables() -> Vec<(&'static str, &'static str)> {
     tables
 }
 
-/// Each table of `create_tables!`, with its tenant column.
+/// Each table of `TABLES`, with its tenant column.
 pub fn each_table_with_its_tenant() -> Vec<(&'static str, &'static str)> {
     TABLES.iter().map(|table| (*table, "tenant_id")).collect()
 }

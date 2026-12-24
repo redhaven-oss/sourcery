@@ -14,7 +14,8 @@
 //!
 //! The database keeps each stream, in the table `sourcery_events`. A migration of the application
 //! creates Sourcery's tables with [`create_tables!`], on the database that the migration runs on. A
-//! second migration adds columns to them with [`add_event_details!`].
+//! second migration adds columns to them with [`add_event_details!`]. A third one creates the tables
+//! of the reactions and the snapshots with [`add_reactions_and_snapshots!`].
 //! Add [`SourceryServiceProvider`] to the application's providers. Its own migration creates the
 //! tables of the poller, and it runs the step and the projectors in the background.
 //! [`stream`] names a stream. Its [`state`](Stream::state) reads the events, and
@@ -490,10 +491,11 @@
 //!
 //! The column `tenant_id` holds the tenant's ID, and is empty for a stream of no tenant. Each read
 //! filters on it, and each append writes it. Each tenant has an order of its own. Sourcery names
-//! each of its tables to the tenancy package, so the delete of a tenant deletes the tenant's events
-//! and its order.
+//! each of its tables with the column to the tenancy package, so the delete of a tenant deletes the
+//! tenant's events and its order.
 //!
-//! The migrations of [`create_tables!`] and [`add_event_details!`] go where the tenants' tables go:
+//! The migrations of [`create_tables!`], [`add_event_details!`], and
+//! [`add_reactions_and_snapshots!`] go where the tenants' tables go:
 //!
 //! - With one database for all tenants, in the application's migrations.
 //! - With a database for each tenant, in the tenant migrations, such as the folder
