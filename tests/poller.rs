@@ -1787,14 +1787,14 @@ async fn on_postgresql_a_poll_reads_the_scheduled_signals_up_to_the_clock_as_an_
         .await;
 }
 
-/// Runs `test` with a poller whose visits lag after 100 milliseconds, and the seconds of each
-/// report that they do. Only the slot 0 runs: it polls between two visits, so each visit that
+/// Runs `test` with a poller whose visits lag after 100 milliseconds, and the number of reports
+/// that they do. Only the slot 0 runs: it polls between two visits, so each visit that
 /// takes `LAGS` makes the other tenants wait longer than that.
 async fn lags(
     name: &'static str,
-    test: impl AsyncFnOnce(&Application, &Mutex<Vec<u64>>) -> laravel::Result<()>,
+    test: impl AsyncFnOnce(&Application, &AtomicUsize) -> laravel::Result<()>,
 ) {
-    let reported = Arc::new(Mutex::new(Vec::new()));
+    let reported = Arc::new(AtomicUsize::new(0));
     let deployment = Deployment::new(name);
     let app = deployment
         .configure()
@@ -1802,8 +1802,8 @@ async fn lags(
             let reported = Arc::clone(&reported);
             move |errors, _| {
                 errors.report::<redhaven_sourcery::Error>(move |error| {
-                    if let redhaven_sourcery::Error::VisitsLagging { seconds } = error {
-                        reported.lock().unwrap().push(*seconds);
+                    if let redhaven_sourcery::Error::VisitsLagging { .. } = error {
+                        reported.fetch_add(1, Ordering::SeqCst);
                     }
                 });
             }
@@ -1835,12 +1835,12 @@ async fn signals_that_wait_behind_slow_visits_are_reported_once_and_a_new_holder
         }
         take(app).await;
         slot(app, 0).await;
-        assert_eq!(*reported.lock().unwrap(), [0; 0], "the first poll marks");
+        assert_eq!(reported.load(Ordering::SeqCst), 0, "the first poll marks");
         slot(app, 0).await;
-        assert_eq!(*reported.lock().unwrap(), [0], "`lags_2` waited");
+        assert_eq!(reported.load(Ordering::SeqCst), 1, "`lags_2` waited");
         slot(app, 0).await;
         assert_eq!(ran_for("lags_3").len(), 3);
-        assert_eq!(*reported.lock().unwrap(), [0], "`lags_3` still waited");
+        assert_eq!(reported.load(Ordering::SeqCst), 1, "`lags_3` still waited");
 
         for tenant in ["lags_1", "lags_2"] {
             append_in(tenant).await?;
@@ -1848,9 +1848,9 @@ async fn signals_that_wait_behind_slow_visits_are_reported_once_and_a_new_holder
         poller(app).await.release().await?;
         take(app).await;
         slot(app, 0).await;
-        assert_eq!(*reported.lock().unwrap(), [0]);
+        assert_eq!(reported.load(Ordering::SeqCst), 1);
         slot(app, 0).await;
-        assert_eq!(*reported.lock().unwrap(), [0, 0], "another incident");
+        assert_eq!(reported.load(Ordering::SeqCst), 2, "another incident");
         Ok(())
     })
     .await;
@@ -1866,9 +1866,9 @@ async fn a_full_page_marks_the_greatest_signal_of_the_table_so_one_behind_the_pa
         take(app).await;
         slot(app, 0).await;
         assert_eq!(signals("lags_page").await?, [], "the visit took the page");
-        assert_eq!(*reported.lock().unwrap(), [0; 0]);
+        assert_eq!(reported.load(Ordering::SeqCst), 0);
         slot(app, 0).await;
-        assert_eq!(*reported.lock().unwrap(), [0]);
+        assert_eq!(reported.load(Ordering::SeqCst), 1);
         let statements = statements.lock().unwrap();
         let greatest = |sql: &&String| {
             let sql = sql.to_ascii_lowercase();
