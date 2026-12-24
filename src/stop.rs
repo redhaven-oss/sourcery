@@ -574,7 +574,9 @@ mod tests {
         part.times.batch = Duration::from_millis(1);
         let work = async {
             assert!(unless_stopped().is_ok());
-            laravel::task::sleep(Duration::from_millis(30)).await;
+            while unless_stopped().is_ok() {
+                laravel::task::sleep(Duration::from_millis(1)).await;
+            }
             assert!(takes_no_more_events());
             unless_stopped().map_err(|error| error.to_string())
         };

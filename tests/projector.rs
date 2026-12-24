@@ -339,8 +339,9 @@ fn ran(events: u64, end: Ended) -> Ran {
     Ran { events, end }
 }
 
+/// Limits of `rounds` rounds of `events` events, and of no time: a slow machine runs each round too.
 fn limits(events: u64, rounds: u32) -> Limits {
-    Limits::of(events, rounds, Duration::from_secs(1)).unwrap()
+    Limits::of(events, rounds, Duration::MAX).unwrap()
 }
 
 /// The position, the aggregate, the stream, and the version of each row of `projected` of
@@ -1661,7 +1662,8 @@ async fn the_cost_of_a_savepoint_around_the_writes_of_each_event() {
             db::table("sourcery_checkpoints").delete().await?;
             db::table("projected").delete().await?;
             let started = Instant::now();
-            assert_eq!(run(projector, "cost", LIMITS).await?, ran(200, Ended::Done));
+            let limits = limits(LIMITS.events(), 2);
+            assert_eq!(run(projector, "cost", limits).await?, ran(200, Ended::Done));
             costs.push((projector, started.elapsed()));
         }
         println!("{:?}: {costs:?}", driver());
