@@ -41,6 +41,9 @@
 //! # }
 //! ```
 //!
+//! Each event carries [`metadata`], such as who acts: the application says it once, with
+//! [`metadata::add`], and a projector reads it with [`Recorded::metadata`].
+//!
 //! Sourcery uses the database driver that the application's `laravel-rust` selects.
 //!
 //! A whole aggregate, with one command and its tests:
@@ -246,9 +249,9 @@
 //!   ends. The log has a line about the build each hour. [`SourceryServiceProvider`] says how a
 //!   build runs.
 //! - The handler takes an [`EventSet`] of the events that it handles, of any aggregates, and a
-//!   [`Recorded`]: the tenant, the aggregate, the stream, the version, the position, and the time
-//!   of the event. An event of another stored name passes it, and its payload is never
-//!   deserialized. Sourcery can't tell an event that the projector leaves out on purpose from one
+//!   [`Recorded`]: the tenant, the aggregate, the stream, the version, the position, the time, and
+//!   the [`metadata`] of the event. An event of another stored name passes it, and its payload is
+//!   never deserialized. Sourcery can't tell an event that the projector leaves out on purpose from one
 //!   that it forgot, so it says nothing of either. A payload that doesn't deserialize into its
 //!   struct is a failure of the handler.
 //! - The stored name of an event starts with its aggregate's, as [`Event`] says. So an event that
@@ -495,6 +498,7 @@ mod build;
 mod error;
 mod event;
 mod lease;
+pub mod metadata;
 mod order;
 mod poller;
 mod projector;

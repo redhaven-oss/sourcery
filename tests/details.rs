@@ -104,9 +104,9 @@ async fn the_migration_keeps_each_row_and_the_program_reads_and_appends_after_it
         let events = read(0, 10).await?;
         let details: Vec<_> = events
             .iter()
-            .map(|event| (event.version, event.metadata.clone(), event.shape))
+            .map(|event| (event.version, event.metadata.is_some(), event.shape))
             .collect();
-        assert_eq!(details, [(1, None, None), (2, None, Some(1))]);
+        assert_eq!(details, [(1, false, None), (2, true, Some(1))]);
 
         let done = Ran {
             events: 2,
@@ -119,7 +119,7 @@ async fn the_migration_keeps_each_row_and_the_program_reads_and_appends_after_it
             .filter(col("metadata").is_null())
             .count()
             .await?;
-        assert_eq!(without, 2, "no metadata is NULL, and not the JSON `null`");
+        assert_eq!(without, 1, "an event of before the migration has NULL");
         db::table("sourcery_events")
             .filter(col("version").eq(1_i64))
             .update(values! { metadata: serde_json::json!({ "user": 3 }) })

@@ -138,7 +138,8 @@ pub struct Ordered {
     pub event: String,
     /// Its payload, as JSON.
     pub payload: serde_json::Value,
-    /// What the application says about it, as JSON.
+    /// What the application says about it, as a JSON object. None for an event that Sourcery 0.1
+    /// appended.
     pub metadata: Option<serde_json::Value>,
     /// Which shape of its struct the payload has, from 1. None counts as 1.
     pub shape: Option<i32>,

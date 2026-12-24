@@ -116,7 +116,9 @@ async fn an_append_writes_the_event_s_id_names_version_payload_and_time(
     assert_eq!(shipped.payload, serde_json::Value::Null);
     for row in &rows {
         assert_eq!(row.id.get_version_num(), 7);
-        assert_eq!((&row.metadata, row.shape), (&None, Some(1)));
+        let metadata = row.metadata.as_ref().unwrap();
+        assert!(metadata["correlation_id"].is_string(), "{metadata}");
+        assert_eq!(row.shape, Some(1));
     }
     assert_ne!(placed.id, shipped.id);
     Ok(())

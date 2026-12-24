@@ -8,6 +8,7 @@ use laravel::db::{self, DatabaseError, ErrorKind, col, values};
 use crate::aggregate::{Aggregate, Named, fold};
 use crate::error::{Error, Work};
 use crate::event::{self, EventSet};
+use crate::metadata;
 use crate::order::{self, Hold, still_open};
 use crate::tenant::{COLUMN, EVENTS, Tenant};
 use crate::{lease, queue};
@@ -209,7 +210,7 @@ macro_rules! create_tables {
 ///
 /// | Column | Holds |
 /// | --- | --- |
-/// | `metadata` | What the application says about the event, as JSON, or none |
+/// | `metadata` | What the application says about the event, as a JSON object. None for an event that Sourcery 0.1 appended |
 /// | `shape` | Which shape of its struct the payload has, from 1. None counts as 1 |
 ///
 /// And it adds one column to `sourcery_checkpoints`:
@@ -349,6 +350,9 @@ impl<A: Aggregate> Stream<A> {
     /// instead. A deadlock or a serialization failure comes back as the database's own error.
     /// Events appended in a transaction that rolls back are gone, and no other connection sees
     /// them before the commit.
+    ///
+    /// Each event carries the values of [`metadata::add`](crate::metadata::add), as they are when it
+    /// is appended.
     ///
     /// The last statement of an append is the tenancy package's hold, through
     /// `redhaven-tenant-contract`. It lets the append commit while the tenant is there and no
@@ -510,6 +514,7 @@ impl<A: Aggregate> Stream<A> {
             return Ok(false);
         }
         let appended_at = laravel::now().timestamp();
+        let metadata = metadata::of_an_append();
         let mut rows = Vec::with_capacity(events.len());
         let mut ids = Vec::with_capacity(events.len());
         for (version, event) in (loaded.version + 1..).zip(&events) {
@@ -528,7 +533,7 @@ impl<A: Aggregate> Stream<A> {
                 version: version,
                 event: event.name(),
                 payload: payload,
-                metadata: None::<serde_json::Value>,
+                metadata: metadata.clone(),
                 shape: event.shape(),
                 appended_at: appended_at,
             });

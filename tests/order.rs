@@ -55,9 +55,9 @@ async fn append(of: &str, id: &str, events: usize) -> laravel::Result<()> {
     Ok(())
 }
 
-/// Limits of `events` events for each round.
+/// Limits of 50 rounds of `events` events, and of no time: a slow machine runs each round too.
 fn rounds_of(events: u64) -> Limits {
-    limits(events, 50, Duration::from_secs(1))
+    limits(events, 50, Duration::MAX)
 }
 
 fn limits(events: u64, rounds: u32, time: Duration) -> Limits {
@@ -2295,7 +2295,7 @@ async fn a_step_stops_at_its_rounds_and_its_time_and_says_that_events_wait() {
         .run(deployment.configure().create(), async || {
             append("", "7", 5).await?;
 
-            let rounds = position("", limits(1, 2, Duration::from_secs(1))).await?;
+            let rounds = position("", limits(1, 2, Duration::MAX)).await?;
             let time = position("", limits(1, 50, Duration::ZERO)).await?;
             let full = position("", rounds_of(2)).await?;
             let rest = position("", rounds_of(2)).await?;

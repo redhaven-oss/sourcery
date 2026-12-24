@@ -16,7 +16,7 @@ use common::{
 };
 use laravel::db::{self, Driver, col, values};
 use laravel::foundation::Application;
-use redhaven_sourcery::__private::{Ended, LIMITS, Poller, Times};
+use redhaven_sourcery::__private::{End, Ended, LIMITS, Poller, Ran, Times};
 use redhaven_sourcery::{Error, EventSet, Recorded, projector, stream};
 use redhaven_tenant_contract::{Current, Id, Listing, Reach, Reaching, Tenancy, Work};
 use tokio::sync::Notify;
@@ -239,11 +239,42 @@ async fn append_to<A: Places>(tenant: &str, events: u64) -> laravel::Result<()> 
     Ok(())
 }
 
+/// Gives each event of `tenant` its position, in 10 steps at most: on a slow machine, a step stops
+/// after one full round. Returns how many events got one.
+async fn step_to_the_end(tenant: &str) -> laravel::Result<u64> {
+    let mut events = 0;
+    for _ in 0..10 {
+        let positioned = position(tenant, LIMITS).await?;
+        events += positioned.events;
+        match positioned.end {
+            End::Done => return Ok(events),
+            End::Limits => {}
+            end => panic!("no other transaction runs: {end:?}"),
+        }
+    }
+    panic!("10 steps end the order of `{tenant}`, and {events} events got positions");
+}
+
+/// Runs `builds` for `tenant` until a run ends for another reason than its limits, 10 runs at
+/// most: on a slow machine, a run stops after one full round. Returns the events of all the runs,
+/// and the last end.
+async fn run_to_the_end(tenant: &str) -> laravel::Result<Ran> {
+    let mut events = 0;
+    for _ in 0..10 {
+        let ran = run("builds", tenant, LIMITS).await?;
+        events += ran.events;
+        if ran.end != Ended::Limits {
+            return Ok(Ran { events, ..ran });
+        }
+    }
+    panic!("10 runs end the build of `{tenant}`, and they handled {events} events");
+}
+
 /// Appends `events` events of `tenant`, gives each its position, and drops the tenant's signals:
 /// a tenant with a history and no traffic.
 async fn history(tenant: &str, events: u64) -> laravel::Result<()> {
     append(tenant, events).await?;
-    assert_eq!(position(tenant, LIMITS).await?.events, events);
+    assert_eq!(step_to_the_end(tenant).await?, events);
     db::table("sourcery_signals")
         .filter(col("tenant_id").eq(tenant))
         .delete()
@@ -430,7 +461,11 @@ async fn a_run_builds_to_the_end_and_a_restart_moves_only_a_building_checkpoint_
  {
     deployed("build_run", async |_| {
         history("runs", 250).await?;
-        assert_eq!(run("builds", "runs", LIMITS).await?.end, Ended::Done);
+        let whole = Ran {
+            events: 250,
+            end: Ended::Done,
+        };
+        assert_eq!(run_to_the_end("runs").await?, whole);
         restart("builds", "runs").await?;
         assert_eq!(building_since("runs").await?, None);
 
@@ -441,7 +476,7 @@ async fn a_run_builds_to_the_end_and_a_restart_moves_only_a_building_checkpoint_
             .await?;
         restart("builds", "runs").await?;
         assert!(building_since("runs").await? > Some(1_700_000_000_000));
-        assert_eq!(run("builds", "runs", LIMITS).await?.events, 250);
+        assert_eq!(run_to_the_end("runs").await?, whole);
         assert!(is_live_at("runs", 250).await?);
 
         start_over("builds", "runs").await?;

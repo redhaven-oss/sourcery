@@ -11,7 +11,7 @@ use laravel::db::{self, Driver, col};
 use laravel::queue::{IntoMiddleware, Queueable, job};
 use laravel::testing::prelude::*;
 use redhaven_sourcery::__private::{End, LIMITS, Round, position, read, round};
-use redhaven_sourcery::{Aggregate, Executed, stream};
+use redhaven_sourcery::{Aggregate, Executed, metadata, stream};
 use redhaven_tenantry::{TenantId, central, in_tenant, run, tenants};
 use tokio::sync::Notify;
 
@@ -211,6 +211,46 @@ async fn a_job_with_in_tenant_appends_to_its_tenant_and_a_job_without_it_is_outs
             })
             .await;
     }
+}
+
+/// The metadata of each event of the tenant `tenant`, in the order of the events' IDs.
+async fn metadata_of(tenant: &str) -> laravel::Result<Vec<serde_json::Value>> {
+    db::table("sourcery_events")
+        .select(["metadata"])
+        .filter(col("tenant_id").eq(tenant))
+        .order_by("id")
+        .get()
+        .await
+}
+
+#[laravel::test]
+async fn the_metadata_of_a_request_reaches_the_events_of_its_tenant_and_of_its_job() {
+    let deployment = Deployment::new("metadata", Mode::OneDatabase);
+    deployment
+        .run(deployment.app(|app| app), async || {
+            create_acme_and_globex().await?;
+            metadata::add("user_id", 7);
+            run(tenant_id("acme"), || async {
+                execute::<Order>(1).await?;
+                PlaceOrder {
+                    label: "metadata".to_owned(),
+                    tenant_id: Some(tenant_id("acme")),
+                }
+                .dispatch()
+                .on_connection("sync")
+                .await
+            })
+            .await?;
+            central(|| execute::<Plan>(1)).await?;
+
+            assert_eq!(outcomes_of("metadata"), ["placed"]);
+            let acme = metadata_of("acme").await?;
+            assert_eq!((acme.len(), &acme[0]["user_id"]), (2, &7.into()));
+            assert_eq!(acme[1], acme[0]);
+            assert_eq!(metadata_of("").await?, acme[..1]);
+            Ok(())
+        })
+        .await;
 }
 
 #[laravel::test]
