@@ -454,6 +454,24 @@ async fn a_run_builds_to_the_end_and_a_restart_moves_only_a_building_checkpoint_
 }
 
 #[laravel::test]
+async fn a_build_that_ends_without_an_event_ends_no_build_of_another_tenant_or_projector() {
+    deployed("build_ends_alone", async |_| {
+        for (tenant, projector) in [("ends", "builds"), ("ends", "other"), ("other", "builds")] {
+            insert(5, tenant, projector, 0).await?;
+        }
+        assert_eq!(run("builds", "ends", LIMITS).await?.events, 0);
+        assert!(is_live_at("ends", 0).await?);
+        let building = db::table("sourcery_checkpoints")
+            .filter(col("building_since").eq(5_i64))
+            .count()
+            .await?;
+        assert_eq!(building, 2, "the others build on");
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
 async fn the_builder_leaves_a_checkpoint_that_went_live_since_it_read_the_list() {
     deployed("build_went_live", async |app| {
         for tenant in ["a", "b"] {
