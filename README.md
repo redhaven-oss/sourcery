@@ -7,6 +7,7 @@ Event sourcing for [Laravel for Rust](https://github.com/laravel/rust).
 - **Events that change.** Give an event a new struct, and write a `From` of the old one. The stored events stay as they are, and your code sees today's struct alone.
 - **A new projector builds its history** in the background, while the others go on.
 - **Metadata.** Say once who acts, and each event carries it, with an ID that links the events of a request and its jobs.
+- **Snapshots.** One line lets a stream of thousands of events load from its saved state. A deploy never meets an old state.
 - **Tenants.** With [Tenantry](https://crates.io/crates/redhaven-tenantry), each tenant has its own streams, order, and projections.
 
 It needs `laravel-rust` 0.5 and Rust 1.99. Its tests run on SQLite, PostgreSQL, MySQL, and MariaDB.
@@ -133,6 +134,19 @@ let user: Option<i64> = recorded.metadata("user_id");
 ```
 
 Sourcery adds a `correlation_id`, which the events of one request and its jobs share. An event is never deleted, so add the ID of a user, and never a name, an email address, or an IP address.
+
+## Snapshots
+
+A stream of 1,000 small events loads in a few milliseconds, so most aggregates need no snapshots. For streams of thousands of events, derive `PartialEq`, `Serialize`, and `Deserialize` on the aggregate, and add one line:
+
+```rust,ignore
+impl Aggregate for Account {
+    const SNAPSHOTS: Option<Snapshots<Self>> = Snapshots::ON;
+    // ...
+}
+```
+
+Sourcery then saves the state each 1,000 events, and loads only the events after it. After a deploy, each long stream loads in full once. You can delete the rows of `sourcery_snapshots` at any time. When you change stored events by hand, delete the snapshot of their stream too.
 
 ## Tests
 

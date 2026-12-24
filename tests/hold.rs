@@ -4,16 +4,19 @@
 
 mod common;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::deployment::{Deployment, driver, settled};
 use common::{Order, OrderEvent, bounded, slot, sourcery};
 use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::foundation::Application;
-use redhaven_sourcery::__private::{End, Ended, LIMITS, Poller, position, replay, restart, run};
-use redhaven_sourcery::{Error, Reach, Recorded, Work, projector, stream};
+use redhaven_sourcery::__private::{
+    End, Ended, LIMITS, Poller, position, replay, restart, run, snapshots_after,
+};
+use redhaven_sourcery::{Aggregate, Error, Reach, Recorded, Snapshots, Work, projector, stream};
 use redhaven_tenant_contract::{Current, Id, Listing, Reaching, Tenancy};
+use serde::{Deserialize, Serialize};
 
 /// What the hold gives for a tenant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,6 +296,73 @@ async fn an_append_whose_hold_gives_later_or_gone_rolls_back_and_says_why() {
                 assert_eq!(held(id), 1, "the append doesn't run again");
                 assert_eq!(rows(id).await?, counted([0; 5]));
                 assert_eq!(signals(id).await?, []);
+            }
+            Ok(())
+        })
+        .await;
+}
+
+/// The state of an order that saves a snapshot at each event.
+#[derive(Default, PartialEq, Serialize, Deserialize)]
+struct Counted {
+    events: u64,
+}
+
+impl Aggregate for Counted {
+    const NAME: &'static str = "order";
+    const SNAPSHOTS: Option<Snapshots<Self>> = snapshots_after(1);
+    type Event = OrderEvent;
+
+    fn apply(&mut self, _: &OrderEvent) {
+        self.events += 1;
+    }
+}
+
+#[laravel::test]
+async fn a_save_of_a_snapshot_ends_with_the_hold_and_keeps_the_row_only_when_it_gives_yes() {
+    let reported = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&reported);
+    let deployment = Deployment::new("hold_snapshot");
+    let app = deployment
+        .configure()
+        .with_errors(move |errors, _| {
+            errors.report_all(move |error| kept.lock().unwrap().push(format!("{error:#}")));
+        })
+        .create();
+    deployment
+        .run(app, async || {
+            for (id, given, saved) in [
+                ("save_yes", Gives::Yes, 1),
+                ("save_later", Gives::Later, 0),
+                ("save_gone", Gives::Gone, 0),
+                ("save_serialization", Gives::Serialization, 0),
+                ("save_snapshot", Gives::Snapshot, 0),
+                ("save_fails", Gives::Fails, 0),
+            ] {
+                execute(id, 1).await?;
+                gives(id, given);
+                let load =
+                    async || in_tenant(id, async { stream::<Counted>("7").state().await }).await;
+                assert_eq!(load().await?.events, 1);
+                assert_eq!(held(id), 2, "the append's hold, then the save's");
+                in_tenant(id, async {
+                    db::transaction(async |_| stream::<Counted>("7").state().await).await
+                })
+                .await?;
+                assert_eq!(held(id), 3 - saved, "after a commit, in the tenant too");
+                let snapshots = db::table("sourcery_snapshots")
+                    .filter(col("tenant_id").eq(id))
+                    .count()
+                    .await?;
+                assert_eq!(snapshots, u64::try_from(saved)?, "{id}");
+            }
+            let reported = reported.lock().unwrap().clone();
+            assert_eq!(reported.len(), 2, "{reported:?}");
+            for report in reported {
+                assert!(
+                    report.contains("the package couldn't read the gate"),
+                    "{report}"
+                );
             }
             Ok(())
         })
