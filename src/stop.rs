@@ -15,7 +15,7 @@ pub(crate) const STOPPED: &str = "the round ran 20 s, and Sourcery stopped it: t
 const EXAMPLES: usize = 3;
 const NO_SUCH_THREAD: u16 = 1094;
 
-/// The times of the hard stop of a part, and of its reports.
+/// The times of the hard stop of a part, of its reports, and of the builder.
 #[derive(Clone, Copy, Debug)]
 pub struct Times {
     /// When the visit cancels the part, from its start.
@@ -32,8 +32,12 @@ pub struct Times {
     pub batch: Duration,
     /// The least time between two reports of one projector and cause.
     pub minute: Duration,
-    /// The time between two reports of a hung part.
+    /// The time between two reports of a hung part, and between two sums of the building
+    /// checkpoints.
     pub hour: Duration,
+    /// How long the builder waits after a cycle that changed nothing, after a failed read, and
+    /// before it scans again.
+    pub pause: Duration,
 }
 
 pub(crate) const TIMES: Times = Times {
@@ -45,6 +49,7 @@ pub(crate) const TIMES: Times = Times {
     batch: Duration::from_secs(10),
     minute: Duration::from_mins(1),
     hour: Duration::from_hours(1),
+    pause: Duration::from_secs(10),
 };
 
 tokio::task_local! {
@@ -433,6 +438,7 @@ mod tests {
         assert_eq!((TIMES.kill, TIMES.kill + TIMES.hung), (S(25), S(30)));
         assert_eq!((TIMES.batch, TIMES.reply), (S(10), S(5)));
         assert_eq!((TIMES.minute, TIMES.hour), (S(60), S(3_600)));
+        assert_eq!(TIMES.pause, S(10));
     }
 
     #[test]

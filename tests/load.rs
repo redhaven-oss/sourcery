@@ -71,9 +71,11 @@ fn random() -> u64 {
     x ^ (x >> 31)
 }
 
-/// Whether `load` fails now, once in `times`.
+/// Whether `load` fails now: the first time, so that a slow run has a failure too, and then once in
+/// `times`.
 fn fails(times: u64) -> bool {
-    let fails = FAILING.load(Ordering::Relaxed) && random().is_multiple_of(times);
+    let first = FAILED.load(Ordering::Relaxed) == 0;
+    let fails = FAILING.load(Ordering::Relaxed) && (first || random().is_multiple_of(times));
     if fails {
         FAILED.fetch_add(1, Ordering::Relaxed);
     }

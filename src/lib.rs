@@ -236,6 +236,11 @@
 //!   state of a projector is in its tables.
 //! - The stored name, in `#[projector(name = "...")]`, has 1 to 128 characters. It names the
 //!   projector's checkpoints. A projector with a new name starts again from the first event.
+//! - A new projector builds the history of each tenant in the background, also of a tenant without
+//!   new events. The projectors of a visit go on meanwhile. An event reaches the new projector
+//!   once its checkpoint has passed the events before it, so its tables are behind until the build
+//!   ends. The log has a line about the build each hour. [`SourceryServiceProvider`] says how a
+//!   build runs.
 //! - The handler takes an [`EventSet`] of the events that it handles, of any aggregates, and a
 //!   [`Recorded`]: the tenant, the aggregate, the stream, the version, the position, and the time
 //!   of the event. An event of another stored name passes it, and its payload is never
@@ -477,6 +482,7 @@
 )]
 
 mod aggregate;
+mod build;
 mod error;
 mod event;
 mod lease;

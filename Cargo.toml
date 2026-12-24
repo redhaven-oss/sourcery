@@ -60,6 +60,8 @@ serde = "1"
 # The payload of an event: the JSON that `EventSet` writes and reads.
 serde_json = "1"
 thiserror = "2"
+# The log line of a build. The framework logs through `tracing`, and has no way of its own.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 # A slot's thread runs its visit on the application's runtime, through its `Handle`, and hands the
 # result back on a oneshot channel. The framework already runs on Tokio.
 tokio = { version = "1", default-features = false, features = ["rt", "sync"] }

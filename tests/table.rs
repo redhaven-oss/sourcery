@@ -223,6 +223,7 @@ async fn the_tables_of_the_order_have_the_tenant_first_in_each_key_and_its_type_
         names(&checkpoints),
         [
             "attempts",
+            "building_since",
             "event_id",
             "last_error",
             "next_attempt_at",
@@ -237,6 +238,17 @@ async fn the_tables_of_the_order_have_the_tenant_first_in_each_key_and_its_type_
     assert_eq!(
         keys("sourcery_checkpoints").await?,
         [key(true, &["tenant_id", "projector"])]
+    );
+    let building = db::default_connection()?
+        .schema()
+        .indexes("sourcery_checkpoints")
+        .await?
+        .into_iter()
+        .find(|index| index.name == "sourcery_checkpoints_building")
+        .map(|index| (index.unique, index.columns));
+    assert_eq!(
+        building,
+        Some(key(false, &["building_since", "tenant_id", "projector"]))
     );
     Ok(())
 }

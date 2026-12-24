@@ -6,13 +6,13 @@ use std::pin::Pin;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use laravel::db::{self, DatabaseError, Driver, ErrorKind, QueryError, Raw, col, values};
+use laravel::db::{self, DatabaseError, Driver, ErrorKind, QueryError, Raw, Values, col, values};
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
 
 use crate::error::{Cause, Error, Work};
 use crate::event::{self, EventSet};
-use crate::order::{self, Hold, Limits, Ordered};
+use crate::order::{self, Hold, LIMITS, Limits, Ordered};
 use crate::stop;
 use crate::tenant::{CHECKPOINTS, COLUMN, HEADS, Tenant};
 
@@ -195,7 +195,7 @@ fn find(name: &str) -> Result<&'static Projector, Error> {
 }
 
 /// What one call of [`run`] did.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ran {
     /// How many events the checkpoint passed: each that the handler handled, and each that the
     /// projector doesn't name.
@@ -231,6 +231,9 @@ pub enum Ended {
     /// The tenant had no head, so no event has a position, and the run created no checkpoint. A
     /// tenant that was deleted has none.
     NoHead,
+    /// The checkpoint is building, and too many events follow it for a visit of the tenant. The
+    /// builder runs the projector on them.
+    Building,
 }
 
 enum Round {
@@ -259,9 +262,11 @@ enum Batch {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Waits {
-    Kept,
-    Ignored,
+pub(crate) enum Lane {
+    Live,
+    Builder,
+    Run,
+    Test,
 }
 
 pub(crate) struct Part {
@@ -278,7 +283,7 @@ struct Seen {
     hold: Hold,
 }
 
-type CheckpointRow = (i64, Option<Uuid>, i32, Option<i64>, bool, i64);
+type CheckpointRow = (i64, Option<Uuid>, i32, Option<i64>, bool, Option<i64>, i64);
 
 struct Checkpoint {
     position: i64,
@@ -286,6 +291,7 @@ struct Checkpoint {
     attempts: u32,
     next_attempt_at: Option<i64>,
     stopped: bool,
+    building: bool,
     clock: i64,
 }
 
@@ -313,6 +319,8 @@ struct Checkpoint {
 /// timeout counts the same way, and never stops the projector: another transaction held a row,
 /// and the handler is not at fault.
 ///
+/// It runs a building checkpoint too. The round that reads the last event ends the build.
+///
 /// # Errors
 ///
 /// [`Error::ProjectorInTransaction`] inside a transaction, [`Error::UnknownProjector`],
@@ -321,10 +329,10 @@ struct Checkpoint {
 /// insert of the checkpoint waits past the lock wait timeout. Each round that fails changes
 /// nothing.
 pub async fn run(projector: &str, limits: Limits) -> laravel::Result<Ran> {
-    Ok(run_in(projector, limits, Waits::Kept).await?.ran)
+    Ok(run_in(projector, limits, Lane::Run).await?.ran)
 }
 
-pub(crate) async fn run_in(projector: &str, limits: Limits, waits: Waits) -> laravel::Result<Part> {
+pub(crate) async fn run_in(projector: &str, limits: Limits, lane: Lane) -> laravel::Result<Part> {
     if db::in_transaction()? {
         return Err(Error::ProjectorInTransaction.into());
     }
@@ -343,9 +351,9 @@ pub(crate) async fn run_in(projector: &str, limits: Limits, waits: Waits) -> lar
     };
     for n in 0..limits.rounds() {
         let round = if n == 0 {
-            first_round(projector, tenant, limits.events(), waits).await?
+            first_round(projector, tenant, limits.events(), lane).await?
         } else {
-            Some(round(projector, tenant, limits.events(), waits).await?)
+            Some(round(projector, tenant, limits.events(), lane).await?)
         };
         let Some(round) = round else {
             part.ran.end = Ended::Busy;
@@ -383,7 +391,7 @@ pub(crate) async fn run_in(projector: &str, limits: Limits, waits: Waits) -> lar
 
 /// Clears the failure and the stop of the projector with the stored name `projector` for the
 /// tenant, so that its next run tries the event after its checkpoint again. A tenant without a
-/// checkpoint keeps none.
+/// checkpoint keeps none. A building checkpoint goes to the end of the list of the builder.
 ///
 /// It updates the checkpoint, so it waits for a round that holds the checkpoint to end. When it
 /// updated the checkpoint, the tenancy package's hold is the last statement of its transaction,
@@ -408,7 +416,8 @@ pub async fn restart(projector: &str) -> laravel::Result<()> {
 /// Moves the checkpoint of the projector with the stored name `projector` for the tenant to
 /// position 0, and clears its failure and its stop, so that its next run handles each event of
 /// the tenant from the first. It changes no table of the projector. A later release replays
-/// projectors with it. A tenant without a checkpoint keeps none.
+/// projectors with it. A tenant without a checkpoint keeps none. The checkpoint is building from
+/// then on, so the builder runs those events.
 ///
 /// It updates the checkpoint, so it waits for a round that holds the checkpoint to end. When it
 /// updated the checkpoint, the tenancy package's hold is the last statement of its transaction,
@@ -457,28 +466,30 @@ async fn cleared(
     hold: &mut Hold,
 ) -> laravel::Result<()> {
     db::transaction(async |_| {
-        let checkpoint = db::table(CHECKPOINTS)
-            .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name));
+        let checkpoint = || {
+            db::table(CHECKPOINTS)
+                .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name))
+        };
+        let cleared = values! {
+            attempts: 0_i32,
+            last_error: None::<String>,
+            next_attempt_at: None::<i64>,
+            stopped: false,
+        };
+        let now = clock(db::default_connection()?.driver());
         let updated = if from_0 {
-            checkpoint
-                .update(values! {
-                    position: 0_i64,
-                    event_id: None::<Uuid>,
-                    attempts: 0_i32,
-                    last_error: None::<String>,
-                    next_attempt_at: None::<i64>,
-                    stopped: false,
-                })
-                .await?
+            let from_0 = cleared
+                .set("position", 0_i64)
+                .set("event_id", None::<Uuid>)
+                .set("building_since", now);
+            checkpoint().update(from_0).await?
         } else {
-            checkpoint
-                .update(values! {
-                    attempts: 0_i32,
-                    last_error: None::<String>,
-                    next_attempt_at: None::<i64>,
-                    stopped: false,
-                })
-                .await?
+            let updated = checkpoint().update(cleared).await?;
+            checkpoint()
+                .filter(col("building_since").is_not_null())
+                .update(Values::new().set("building_since", now))
+                .await?;
+            updated
         };
         if updated > 0 {
             hold.last(tenant, Work::Projector(projector.name), false)
@@ -493,9 +504,9 @@ async fn first_round(
     projector: &'static Projector,
     tenant: &str,
     events: u64,
-    waits: Waits,
+    lane: Lane,
 ) -> laravel::Result<Option<Round>> {
-    let first = round(projector, tenant, events, waits).await?;
+    let first = round(projector, tenant, events, lane).await?;
     let none = matches!(
         first,
         Round::Ended {
@@ -509,7 +520,7 @@ async fn first_round(
     if !none || exists(tenant, projector.name).await? {
         return Ok(Some(first));
     }
-    match unless_busy(create(tenant, projector.name).await, Created::Busy)? {
+    match unless_busy(create(tenant, projector.name, lane).await, Created::Busy)? {
         Created::Busy => Ok(None),
         Created::NoHead => Ok(Some(Round::Ended {
             events: 0,
@@ -518,7 +529,14 @@ async fn first_round(
             failure: None,
             cause: None,
         })),
-        Created::Yes => Ok(Some(round(projector, tenant, events, waits).await?)),
+        Created::Building => Ok(Some(Round::Ended {
+            events: 0,
+            end: Ended::Building,
+            wait: 0,
+            failure: None,
+            cause: None,
+        })),
+        Created::Yes => Ok(Some(round(projector, tenant, events, lane).await?)),
     }
 }
 
@@ -526,7 +544,7 @@ async fn round(
     projector: &'static Projector,
     tenant: &str,
     events: u64,
-    waits: Waits,
+    lane: Lane,
 ) -> laravel::Result<Round> {
     let mut limit = events;
     let mut expected = None;
@@ -540,7 +558,7 @@ async fn round(
         let mut seen = Seen::default();
         let opened = Instant::now();
         let done = db::transaction(async |_| {
-            round_of(projector, tenant, limit, expected, waits, &mut seen).await
+            round_of(projector, tenant, limit, expected, lane, &mut seen).await
         })
         .await;
         let ended = |end, wait| Round::Ended {
@@ -669,7 +687,7 @@ async fn round_of(
     tenant: &str,
     events: u64,
     expected: Option<i64>,
-    waits: Waits,
+    lane: Lane,
     seen: &mut Seen,
 ) -> laravel::Result<Batch> {
     order::first_of_round().await?;
@@ -680,6 +698,13 @@ async fn round_of(
         return Ok(Batch::Ended(Ended::Stopped));
     }
     let start = checkpoint.position;
+    if checkpoint.building {
+        if lane == Lane::Live && too_far_behind(head(tenant).await?, start) {
+            return Ok(Batch::Ended(Ended::Building));
+        }
+    } else if lane == Lane::Builder {
+        return Ok(Batch::Ended(Ended::Done));
+    }
     if start > 0 && order::event_at(tenant, start).await? != checkpoint.event {
         let report = Error::CheckpointNotInOrder {
             projector: projector.name,
@@ -698,7 +723,7 @@ async fn round_of(
             .await?;
         return Ok(Batch::NotInOrder(report));
     }
-    if waits == Waits::Kept && wait_left(checkpoint.next_attempt_at, checkpoint.clock) > 0 {
+    if lane != Lane::Test && wait_left(checkpoint.next_attempt_at, checkpoint.clock) > 0 {
         return Ok(Batch::Waits(wait_left(
             checkpoint.next_attempt_at,
             checkpoint.clock,
@@ -710,7 +735,17 @@ async fn round_of(
     seen.start = Some(start);
     stop::at_checkpoint(start, checkpoint.attempts);
     let batch = order::read_in(tenant, start, events).await?;
+    let short = u64::try_from(batch.len())? < events;
     let Some(mut last) = batch.first().map(|ordered| (ordered.position, ordered.id)) else {
+        if checkpoint.building {
+            db::table(CHECKPOINTS)
+                .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name))
+                .update(values! { building_since: None::<i64> })
+                .await?;
+            seen.hold
+                .last(tenant, Work::Projector(projector.name), false)
+                .await?;
+        }
         return Ok(Batch::Handled {
             events: 0,
             position: start,
@@ -733,7 +768,8 @@ async fn round_of(
         stop::unless_stopped()?;
         handled += 1;
     }
-    move_to(tenant, projector.name, last.0, last.1).await?;
+    let goes_live = checkpoint.building && (lane == Lane::Live || (short && !cut));
+    move_to(tenant, projector.name, last, goes_live).await?;
     seen.hold
         .last(tenant, Work::Projector(projector.name), false)
         .await?;
@@ -744,16 +780,25 @@ async fn round_of(
     })
 }
 
-async fn move_to(tenant: &str, projector: &str, position: i64, event: Uuid) -> laravel::Result<()> {
+async fn move_to(
+    tenant: &str,
+    projector: &str,
+    (position, event): (i64, Uuid),
+    goes_live: bool,
+) -> laravel::Result<()> {
+    let mut checkpoint = values! {
+        position: position,
+        event_id: event,
+        attempts: 0_i32,
+        last_error: None::<String>,
+        next_attempt_at: None::<i64>,
+    };
+    if goes_live {
+        checkpoint = checkpoint.set("building_since", None::<i64>);
+    }
     db::table(CHECKPOINTS)
         .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector))
-        .update(values! {
-            position: position,
-            event_id: event,
-            attempts: 0_i32,
-            last_error: None::<String>,
-            next_attempt_at: None::<i64>,
-        })
+        .update(checkpoint)
         .await?;
     Ok(())
 }
@@ -1051,6 +1096,7 @@ async fn lock(tenant: &str, projector: &str, waits: bool) -> laravel::Result<Opt
             "attempts",
             "next_attempt_at",
             "stopped",
+            "building_since",
             clock.alias("clock"),
         ))
         .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector));
@@ -1060,7 +1106,8 @@ async fn lock(tenant: &str, projector: &str, waits: bool) -> laravel::Result<Opt
         checkpoint.skip_locked()
     };
     let row: Option<CheckpointRow> = checkpoint.first().await?;
-    let Some((position, event, attempts, next_attempt_at, stopped, clock)) = row else {
+    let Some((position, event, attempts, next_attempt_at, stopped, building_since, clock)) = row
+    else {
         return Ok(None);
     };
     Ok(Some(Checkpoint {
@@ -1069,6 +1116,7 @@ async fn lock(tenant: &str, projector: &str, waits: bool) -> laravel::Result<Opt
         attempts: u32::try_from(attempts)?,
         next_attempt_at,
         stopped,
+        building: building_since.is_some(),
         clock,
     }))
 }
@@ -1093,22 +1141,33 @@ async fn exists(tenant: &str, projector: &str) -> laravel::Result<bool> {
         .await
 }
 
+fn too_far_behind(head: Option<i64>, position: i64) -> bool {
+    head.is_some_and(|head| {
+        u64::try_from(head.saturating_sub(position)).is_ok_and(|behind| behind > LIMITS.events())
+    })
+}
+
+async fn head(tenant: &str) -> laravel::Result<Option<i64>> {
+    db::table(HEADS)
+        .select(["position"])
+        .filter(col(COLUMN).eq(tenant))
+        .use_write_connection()
+        .first()
+        .await
+}
+
 enum Created {
     Yes,
+    Building,
     NoHead,
     Busy,
 }
 
-async fn create(tenant: &str, projector: &'static str) -> laravel::Result<Created> {
+async fn create(tenant: &str, projector: &'static str, lane: Lane) -> laravel::Result<Created> {
     stop::unless_stopped()?;
     let mut hold = Hold::default();
     let done = db::transaction(async |_| {
-        let head: Option<i64> = db::table(HEADS)
-            .select(["position"])
-            .filter(col(COLUMN).eq(tenant))
-            .use_write_connection()
-            .first()
-            .await?;
+        let head = head(tenant).await?;
         if head.is_none() {
             return Ok(Created::NoHead);
         }
@@ -1119,9 +1178,20 @@ async fn create(tenant: &str, projector: &'static str) -> laravel::Result<Create
             attempts: 0_i32,
             stopped: false,
         };
+        let waits_for_the_builder = lane == Lane::Live && too_far_behind(head, 0);
+        let checkpoint = if waits_for_the_builder || lane == Lane::Builder {
+            let clock = clock(db::default_connection()?.driver());
+            checkpoint.set("building_since", clock)
+        } else {
+            checkpoint
+        };
         db::table(CHECKPOINTS).insert(checkpoint).await?;
         hold.last(tenant, Work::Projector(projector), false).await?;
-        Ok(Created::Yes)
+        Ok(if waits_for_the_builder {
+            Created::Building
+        } else {
+            Created::Yes
+        })
     })
     .await;
     match hold.after(done) {
@@ -1236,6 +1306,16 @@ mod tests {
             "the same reset is an outage in any other statement; through the hold it is \
              {through_the_hold:?}"
         );
+    }
+
+    #[test]
+    fn more_events_than_a_round_reads_are_too_many_for_a_visit() {
+        assert!(!too_far_behind(Some(200), 0));
+        assert!(too_far_behind(Some(201), 0));
+        assert!(!too_far_behind(Some(1_200), 1_000));
+        assert!(too_far_behind(Some(1_201), 1_000));
+        assert!(!too_far_behind(Some(0), 1_000));
+        assert!(!too_far_behind(None, 0));
     }
 
     #[test]

@@ -525,6 +525,24 @@ pub enum Error {
         /// position before the round.
         examples: Vec<(String, i64)>,
     },
+    /// The builder drained no event in the last hour: the building checkpoints are as far behind as
+    /// an hour ago, or further. So the build doesn't end.
+    ///
+    /// Sourcery reports it through `laravel::report`, once an hour while it lasts. It compares the
+    /// checkpoints that were building an hour ago, without those that stopped or began again since.
+    #[error(
+        "the build of {checkpoints} checkpoints of projectors doesn't end: they are {behind} events \
+         behind, and the last hour drained {drained}; raise `SOURCERY_VISITS` (a build uses a \
+         quarter of it), or make the handler faster"
+    )]
+    Lagging {
+        /// How many checkpoints are building.
+        checkpoints: i64,
+        /// How many events all of them are behind their tenants' orders.
+        behind: i64,
+        /// How many events the last hour took off, below 0 when the appends added more.
+        drained: i64,
+    },
     /// A stored payload doesn't deserialize into the struct of its event.
     #[error(
         "a stream of `{aggregate}` holds an event `{event}` whose payload doesn't deserialize into \

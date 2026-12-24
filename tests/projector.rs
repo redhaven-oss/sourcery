@@ -1239,17 +1239,17 @@ async fn the_first_statement_of_each_transaction_of_a_run_is_the_lock_of_its_che
         let sent = attempts.lock().unwrap().clone();
         let lock = match driver() {
             Driver::Sqlite => {
-                "select position, event_id, attempts, next_attempt_at, stopped, cast((julianday('now') \
-                 - 2440587.5) * 86400000 as integer) as clock from sourcery_checkpoints where \
+                "select position, event_id, attempts, next_attempt_at, stopped, building_since, \
+                 cast((julianday('now') - 2440587.5) * 86400000 as integer) as clock from sourcery_checkpoints where \
                  tenant_id = ? and projector = ? limit 1"
             }
             Driver::Postgres => {
-                "select position, event_id, attempts, next_attempt_at, stopped, cast(extract(epoch \
-                 from clock_timestamp()) * 1000 as bigint) as clock from sourcery_checkpoints \
+                "select position, event_id, attempts, next_attempt_at, stopped, building_since, \
+                 cast(extract(epoch from clock_timestamp()) * 1000 as bigint) as clock from sourcery_checkpoints \
                  where tenant_id = $1 and projector = $2 limit 1 for update skip locked"
             }
             _ => {
-                "select position, event_id, attempts, next_attempt_at, stopped, \
+                "select position, event_id, attempts, next_attempt_at, stopped, building_since, \
                  cast(timestampdiff(microsecond, '1970-01-01 00:00:00', utc_timestamp(6)) div \
                  1000 as signed) as clock from sourcery_checkpoints where tenant_id = ? and \
                  projector = ? limit 1 for update skip locked"
