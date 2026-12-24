@@ -74,6 +74,64 @@ async fn event_of_no_aggregate(_: Customers, _: &Recorded) -> laravel::Result<()
     Ok(())
 }
 
+#[cfg(feature = "no_conversion")]
+#[derive(Event, Serialize, Deserialize)]
+#[event(name = "order.placed", from = OrderPlaced)]
+struct OrderPlacedV2;
+
+#[cfg(feature = "another_name")]
+#[derive(Event, Serialize, Deserialize)]
+#[event(name = "order.made", from = OrderPlaced)]
+struct OrderMade;
+
+#[cfg(feature = "another_name")]
+impl From<OrderPlaced> for OrderMade {
+    fn from(_: OrderPlaced) -> Self {
+        Self
+    }
+}
+
+#[cfg(feature = "from_no_event")]
+#[derive(Event, Serialize, Deserialize)]
+#[event(name = "order.placed", from = Order)]
+struct OrderPlacedV2;
+
+#[cfg(feature = "from_no_event")]
+impl From<Order> for OrderPlacedV2 {
+    fn from(_: Order) -> Self {
+        Self
+    }
+}
+
+#[cfg(feature = "from_itself")]
+#[derive(Event, Serialize, Deserialize)]
+#[event(name = "order.placed", from = OrderPlacedV2)]
+struct OrderPlacedV2;
+
+#[cfg(feature = "from_each_other")]
+#[derive(Event, Serialize, Deserialize)]
+#[event(name = "order.placed", from = OrderPlacedV3)]
+struct OrderPlacedV2;
+
+#[cfg(feature = "from_each_other")]
+#[derive(Event, Serialize, Deserialize)]
+#[event(name = "order.placed", from = OrderPlacedV2)]
+struct OrderPlacedV3;
+
+#[cfg(feature = "from_each_other")]
+impl From<OrderPlacedV3> for OrderPlacedV2 {
+    fn from(_: OrderPlacedV3) -> Self {
+        Self
+    }
+}
+
+#[cfg(feature = "from_each_other")]
+impl From<OrderPlacedV2> for OrderPlacedV3 {
+    fn from(_: OrderPlacedV2) -> Self {
+        Self
+    }
+}
+
 #[derive(Default)]
 struct Order;
 

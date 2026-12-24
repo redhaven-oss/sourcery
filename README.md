@@ -4,6 +4,7 @@ Event sourcing for [Laravel for Rust](https://github.com/laravel/rust).
 
 - **Aggregates.** A command reads the state of one stream, and returns new events. Two writers of one stream never overwrite each other.
 - **Projectors.** An `async fn` keeps your tables up to date with the events, in order. Its writes commit once for each event. It runs in the background, in the processes that you already have.
+- **Events that change.** Give an event a new struct, and write a `From` of the old one. The stored events stay as they are, and your code sees today's struct alone.
 - **A new projector builds its history** in the background, while the others go on.
 - **Tenants.** With [Tenantry](https://crates.io/crates/redhaven-tenantry), each tenant has its own streams, order, and projections.
 

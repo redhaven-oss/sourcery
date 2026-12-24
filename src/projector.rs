@@ -60,12 +60,21 @@ pub struct Recorded {
 pub type Handling<'a> = Pin<Box<dyn Future<Output = laravel::Result<()>> + Send + 'a>>;
 
 /// What the handler of a projector does with an event: `None` for an event that the projector
-/// doesn't name, and `Some` of an error for a payload that doesn't deserialize.
-pub type Handled<'a> = Option<Result<Handling<'a>, serde_json::Error>>;
+/// doesn't name, and `Some` of an error for an event that it can't read.
+pub type Handled<'a> = Option<Result<Handling<'a>, Unread>>;
 
-/// The handler of a projector, as `#[projector]` writes it: the stored name of an event, its
-/// payload, and where it was recorded.
-pub type Handle = for<'a> fn(&str, serde_json::Value, &'a Recorded) -> Handled<'a>;
+/// Why a projector can't read an event that it names.
+#[derive(Debug)]
+pub enum Unread {
+    /// The event's struct doesn't know the shape. The payload wasn't read.
+    Shape,
+    /// The payload doesn't deserialize.
+    Payload(serde_json::Error),
+}
+
+/// The handler of a projector, as `#[projector]` writes it: the stored name of an event, the
+/// number of its shape, its payload, and where it was recorded.
+pub type Handle = for<'a> fn(&str, i32, serde_json::Value, &'a Recorded) -> Handled<'a>;
 
 /// The `clear` of a projector, as `#[projector]` writes it: it deletes the rows of a tenant from the
 /// projector's tables.
@@ -171,9 +180,14 @@ pub fn recorded<'a, T: Takes<'a>>(recorded: &'a Recorded) -> T {
     T::from_recorded(recorded)
 }
 
-/// Reads the event of the stored name `name` and the payload `payload` into the event set `E`,
-/// and starts the handler `handler` on it, as `#[projector]` writes it.
-pub fn handled<'a, E, H, F, R>(name: &str, payload: serde_json::Value, handler: H) -> Handled<'a>
+/// Reads the event of the stored name `name`, the shape `shape`, and the payload `payload` into
+/// the event set `E`, and starts the handler `handler` on it, as `#[projector]` writes it.
+pub fn handled<'a, E, H, F, R>(
+    name: &str,
+    shape: i32,
+    payload: serde_json::Value,
+    handler: H,
+) -> Handled<'a>
 where
     E: EventSet,
     H: FnOnce(E) -> F,
@@ -188,7 +202,10 @@ where
              each event in the projector's event set the stored name of an aggregate's event"
         );
     }
-    Some(E::from_stored(name, payload)?.map(|event| -> Handling<'a> {
+    let Some(read) = E::from_stored(name, shape, payload) else {
+        return E::NAMES.contains(&name).then_some(Err(Unread::Shape));
+    };
+    Some(read.map_err(Unread::Payload).map(|event| -> Handling<'a> {
         let handling = handler(event);
         Box::pin(async move { handling.await.result() })
     }))
@@ -958,32 +975,30 @@ async fn handled_by(projector: &Projector, tenant: &str, ordered: Ordered) -> la
         position: ordered.position,
         appended_at: ordered.appended_at,
     };
-    let handled = (projector.handle)(&ordered.event, ordered.payload, &recorded);
-    if handled.is_some()
-        && let Some(shape) = event::unknown_shape(ordered.shape)
-    {
-        return Err(Error::NewerShape {
+    let shape = event::stored_shape(ordered.shape);
+    let handled = (projector.handle)(&ordered.event, shape, ordered.payload, &recorded);
+    match handled {
+        None => Ok(()),
+        Some(Err(Unread::Shape)) => Err(Error::NewerShape {
             aggregate: recorded.aggregate.clone(),
             event: ordered.event,
             shape,
         }
-        .into());
-    }
-    if handled.is_some() && !event::of_the_aggregate(&recorded.aggregate, &ordered.event) {
-        return Err(Error::EventOfNoAggregate {
-            projector: projector.name,
-            aggregate: recorded.aggregate.clone(),
-            event: ordered.event,
-            position: ordered.position,
+        .into()),
+        Some(_) if !event::of_the_aggregate(&recorded.aggregate, &ordered.event) => {
+            Err(Error::EventOfNoAggregate {
+                projector: projector.name,
+                aggregate: recorded.aggregate.clone(),
+                event: ordered.event,
+                position: ordered.position,
+            }
+            .into())
         }
-        .into());
-    }
-    match handled {
-        None => Ok(()),
         Some(Ok(handling)) => handling.await,
-        Some(Err(source)) => Err(Error::ProjectorPayload {
+        Some(Err(Unread::Payload(source))) => Err(Error::ProjectorPayload {
             projector: projector.name,
             event: ordered.event,
+            shape,
             position: ordered.position,
             source,
         }

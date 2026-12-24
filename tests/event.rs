@@ -137,7 +137,7 @@ fn an_event_set_builds_each_event_from_its_stored_name_and_payload() {
     ];
 
     for event in events {
-        let read = OrderEvent::from_stored(event.name(), event.payload().unwrap());
+        let read = OrderEvent::from_stored(event.name(), event.shape(), event.payload().unwrap());
         assert_eq!(read.map(Result::unwrap), Some(event));
     }
 }
@@ -148,16 +148,16 @@ fn an_event_set_knows_only_the_stored_names_of_its_events() {
 
     for unknown in ["order.cancelled", "Order.placed", "order.placed ", ""] {
         assert!(
-            OrderEvent::from_stored(unknown, payload.clone()).is_none(),
+            OrderEvent::from_stored(unknown, 1, payload.clone()).is_none(),
             "{unknown:?}"
         );
     }
-    assert!(NoEvent::from_stored("order.placed", payload).is_none());
+    assert!(NoEvent::from_stored("order.placed", 1, payload).is_none());
 }
 
 #[test]
 fn a_payload_that_does_not_fit_the_struct_of_its_event_is_an_error() {
-    let read = OrderEvent::from_stored("order.placed", serde_json::json!({ "total": "many" }));
+    let read = OrderEvent::from_stored("order.placed", 1, serde_json::json!({ "total": "many" }));
 
     let error = read
         .expect("a known name")
