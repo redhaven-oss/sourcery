@@ -214,15 +214,28 @@ pub enum Error {
     /// tables of [`add_reactions_and_snapshots!`](crate::add_reactions_and_snapshots). It counts no
     /// attempt of a projector or of a reactor.
     #[error(
-        "Sourcery's tables lack the columns that this version of Sourcery needs, or one of its \
-         tables isn't there; add a migration that holds \
-         `redhaven_sourcery::add_event_details!();`, such as \
-         `database/migrations/2026_12_24_000000_add_sourcery_event_details.rs`, and one that holds \
+        "the database lacks columns or tables that this version of Sourcery needs; add the one of \
+         these migrations that the application lacks, each in a file of its own, then run `laravel \
+         migrate`: `redhaven_sourcery::add_event_details!();`, such as \
+         `database/migrations/2026_12_24_000000_add_sourcery_event_details.rs`, and \
          `redhaven_sourcery::add_reactions_and_snapshots!();`, such as \
-         `database/migrations/2026_12_25_000000_add_sourcery_reactions_and_snapshots.rs`, then run \
-         `laravel migrate`"
+         `database/migrations/2026_12_25_000000_add_sourcery_reactions_and_snapshots.rs`"
     )]
     NotMigrated,
+    /// The state of an aggregate isn't the same after it is written as JSON and read back, so
+    /// Sourcery saves no snapshot of it. Sourcery reports it through `laravel::report`, once for
+    /// each aggregate in a process.
+    #[error(
+        "the state of `{aggregate}` isn't the same after it is written as JSON and read back, so \
+         Sourcery saves no snapshot of it, and each load reads the whole stream; derive \
+         `Serialize`, `Deserialize` and `PartialEq` for it, take `#[serde(skip)]` from each field \
+         that `apply` changes, and keep NaN and maps without text keys out of it, or remove \
+         `const SNAPSHOTS`"
+    )]
+    UnsavedSnapshot {
+        /// The stored name of the aggregate.
+        aggregate: &'static str,
+    },
     /// An event's struct doesn't serialize to JSON, so the event has no payload to append.
     #[error(
         "the event `{event}` of `{aggregate}` doesn't serialize to JSON: {source}; give its struct \

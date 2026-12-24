@@ -525,6 +525,69 @@
 //!
 //! In a test, [`testing::react`] runs the reactors, with no queue and no worker.
 //!
+//! # Snapshots
+//!
+//! A load reads each event of its stream. 1,000 small events take a few milliseconds, so most
+//! aggregates need nothing more. For streams of thousands of events, turn snapshots on, with
+//! [`Aggregate::SNAPSHOTS`] and three derives:
+//!
+//! ```
+//! # use redhaven_sourcery::{Event, EventSet};
+//! use redhaven_sourcery::{Aggregate, Snapshots};
+//! use serde::{Deserialize, Serialize};
+//!
+//! # #[derive(Event, Serialize, Deserialize)]
+//! # #[event(name = "account.credited")]
+//! # struct Credited { cents: i64 }
+//! # #[derive(EventSet)]
+//! # enum AccountEvent { Credited(Credited) }
+//! #[derive(Default, PartialEq, Serialize, Deserialize)]
+//! struct Account {
+//!     cents: i64,
+//! }
+//!
+//! impl Aggregate for Account {
+//!     const NAME: &'static str = "account";
+//!     const SNAPSHOTS: Option<Snapshots<Self>> = Snapshots::ON;
+//! #   type Event = AccountEvent;
+//!     // ...
+//! #   fn apply(&mut self, AccountEvent::Credited(credited): &AccountEvent) {
+//! #       self.cents += credited.cents;
+//! #   }
+//! }
+//! ```
+//!
+//! A snapshot is the saved state of one stream, a row of `sourcery_snapshots`. Each
+//! [`state`](Stream::state) and each [`execute`](Stream::execute) of the aggregate then reads the
+//! snapshot, and only the events after it. When it read 1,000 events or more, it saves the state
+//! that it loaded.
+//!
+//! - `apply` reads the event and the state, and nothing else: no clock, no config, no file. A
+//!   snapshot keeps what `apply` did when the state was saved.
+//! - A snapshot serves only the build of the program that saved it, and only the type that it is a
+//!   state of. So a change of `apply` never meets an old state, and there is no version to raise.
+//!   After each deploy, the first load of each long stream reads the whole stream once.
+//! - While two builds run at once, each replaces the snapshots of the other. The loads are slower,
+//!   and never wrong.
+//! - The build is a hash of the program's own file, which Sourcery reads once in each process, on
+//!   Linux. It doesn't see a change outside that file, as in a library that the program loads while
+//!   it runs, or a patch of the running program. On another system, each process is a build of its
+//!   own. So is a process on Linux that can't read the file, and Sourcery reports that once.
+//! - A deletion of each row of `sourcery_snapshots` is always safe, at any time.
+//! - Whoever changes stored events by hand deletes the snapshot of their stream too. Sourcery
+//!   itself never changes an event.
+//! - Sourcery saves a snapshot after the append has committed, or after the read. Inside a
+//!   transaction of the caller, it saves after that transaction has committed. A rollback saves
+//!   nothing.
+//! - A save that fails changes nothing for the caller. Sourcery reports it through
+//!   `laravel::report`. The save takes 2 seconds at most, as when it waits for the lock of another
+//!   transaction. When another writer saves at the same moment, one of the two saves, with no
+//!   report.
+//! - Before a save, Sourcery reads the state back from its JSON, and compares the two. When they
+//!   differ, as with a `#[serde(skip)]` field or a NaN, it saves nothing, and reports
+//!   [`Error::UnsavedSnapshot`], once for each aggregate in a process.
+//! - A load on another connection than the application's default reads and saves no snapshot.
+//!
 //! # Tenants
 //!
 //! A tenancy package runs each piece of work in a tenant, or in central, which is work for the
@@ -563,7 +626,7 @@
 //! The column `tenant_id` holds the tenant's ID, and is empty for a stream of no tenant. Each read
 //! filters on it, and each append writes it. Each tenant has an order of its own. Sourcery names
 //! each of its tables with the column to the tenancy package, so the delete of a tenant deletes the
-//! tenant's events and its order.
+//! tenant's events, its order, and its snapshots.
 //!
 //! The migrations of [`create_tables!`], [`add_event_details!`], and
 //! [`add_reactions_and_snapshots!`] go where the tenants' tables go:
@@ -582,6 +645,8 @@
 //!   `UPDATE sourcery_events SET tenant_id = 'acme' WHERE tenant_id = '' AND aggregate = 'order' AND stream_id IN ('7', '8')`.
 //!   Then move the rows of their events in `sourcery_unpositioned`, as in
 //!   `UPDATE sourcery_unpositioned SET tenant_id = 'acme' WHERE tenant_id = '' AND event_id IN (SELECT id FROM sourcery_events WHERE tenant_id = 'acme')`.
+//!   Then delete the snapshots of the streams, as in
+//!   `DELETE FROM sourcery_snapshots WHERE tenant_id = '' AND aggregate = 'order' AND stream_id IN ('7', '8')`.
 //!   With a database for each tenant, copy the rows into the tenant's database, with its ID in
 //!   `tenant_id`.
 //! - An event that a step gave a position keeps it in the order of no tenant. The move above
@@ -642,12 +707,13 @@ mod poller;
 mod projector;
 mod queue;
 mod reactor;
+mod snapshot;
 mod stop;
 mod store;
 mod tenant;
 pub mod testing;
 
-pub use self::aggregate::{Aggregate, fold};
+pub use self::aggregate::{Aggregate, Snapshots, fold};
 pub use self::error::{Cause, Error, Reach, Work};
 pub use self::event::{Event, EventSet, projector, reactor};
 pub use self::poller::SourceryServiceProvider;
@@ -656,6 +722,7 @@ pub use self::store::{Executed, Stream, stream};
 
 #[doc(hidden)]
 pub mod __private {
+    pub use crate::aggregate::snapshots_after;
     pub use crate::event::{Converts, same_name};
     pub use crate::lease::watch_at;
     pub use crate::order::{

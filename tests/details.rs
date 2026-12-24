@@ -151,13 +151,12 @@ async fn before_the_migration_each_error_names_it_and_no_projector_counts_an_att
         }
         assert_eq!(
             state.to_string(),
-            "Sourcery's tables lack the columns that this version of Sourcery needs, or \
-             one of its tables isn't there; add a migration that holds \
-             `redhaven_sourcery::add_event_details!();`, such as \
-             `database/migrations/2026_12_24_000000_add_sourcery_event_details.rs`, and one that \
-             holds `redhaven_sourcery::add_reactions_and_snapshots!();`, such as \
-             `database/migrations/2026_12_25_000000_add_sourcery_reactions_and_snapshots.rs`, \
-             then run `laravel migrate`"
+            "the database lacks columns or tables that this version of Sourcery needs; add the \
+             one of these migrations that the application lacks, each in a file of its own, then \
+             run `laravel migrate`: `redhaven_sourcery::add_event_details!();`, such as \
+             `database/migrations/2026_12_24_000000_add_sourcery_event_details.rs`, and \
+             `redhaven_sourcery::add_reactions_and_snapshots!();`, such as \
+             `database/migrations/2026_12_25_000000_add_sourcery_reactions_and_snapshots.rs`"
         );
         assert_eq!(stored("7").await?, [(1, "order.placed".to_owned())]);
 

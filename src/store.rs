@@ -4,12 +4,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use laravel::db::{self, DatabaseError, ErrorKind, col, values};
+use laravel::str::Uuid;
 
-use crate::aggregate::{Aggregate, Named, fold};
+use crate::aggregate::{Aggregate, Named};
 use crate::error::{Error, Work};
 use crate::event::{self, EventSet};
 use crate::metadata;
 use crate::order::{self, Hold, still_open};
+use crate::snapshot::{self, Found, Unsaved};
 use crate::tenant::{COLUMN, EVENTS, Tenant};
 use crate::{lease, queue};
 
@@ -298,7 +300,8 @@ macro_rules! add_event_details {
 /// | `build` | The build of the program that saved the state, of 64 characters at most |
 /// | `state` | The state, as the text of the JSON that the program wrote. No database changes it |
 ///
-/// Its primary key is `tenant_id`, `aggregate`, and `stream_id`.
+/// Its primary key is `tenant_id`, `aggregate`, and `stream_id`. The [crate docs](crate#snapshots)
+/// say when Sourcery saves a state.
 ///
 /// Each `tenant_id` has 63 characters at most, and is empty for no tenant. Each text column
 /// compares each character exactly. Sourcery names `sourcery_reactions` and `sourcery_snapshots`
@@ -420,13 +423,37 @@ pub struct Executed {}
 struct Loaded<A> {
     state: A,
     version: i64,
+    unsaved: Option<Unsaved>,
+}
+
+struct Row {
+    version: i64,
+    event: String,
+    payload: serde_json::Value,
+    shape: Option<i32>,
+    id: Option<Uuid>,
+}
+
+impl db::FromRow for Row {
+    fn from_row(row: &db::Row) -> laravel::Result<Self> {
+        Ok(Self {
+            version: row.try_get(0)?,
+            event: row.try_get(1)?,
+            payload: row.try_get(2)?,
+            shape: row.try_get(3)?,
+            id: (row.len() > 4).then(|| row.try_get(4)).transpose()?,
+        })
+    }
 }
 
 impl<A: Aggregate> Stream<A> {
-    /// The state of the aggregate: its stream's events, folded with [`fold`]. A stream without
-    /// events gives the default state.
+    /// The state of the aggregate: its stream's events, folded with [`fold`](crate::fold). A stream
+    /// without events gives the default state.
     ///
     /// It reads from the connection's writer, never from a read replica.
+    ///
+    /// With [`Aggregate::SNAPSHOTS`], it starts from the snapshot of the stream, and can save one, as
+    /// the [crate docs](crate#snapshots) say.
     ///
     /// # Errors
     ///
@@ -436,7 +463,12 @@ impl<A: Aggregate> Stream<A> {
     /// error.
     pub async fn state(&self) -> laravel::Result<A> {
         let tenant = self.check()?;
-        Ok(self.load(&tenant).await?.state)
+        let build = snapshot::build::<A>().await?;
+        let loaded = self.load(&tenant, build.as_deref()).await?;
+        if let Some(unsaved) = loaded.unsaved {
+            unsaved.save().await;
+        }
+        Ok(loaded.state)
     }
 
     /// Runs `command` on the state of the aggregate, and appends the events that it returns, at the
@@ -468,6 +500,10 @@ impl<A: Aggregate> Stream<A> {
     /// instead. A deadlock or a serialization failure comes back as the database's own error.
     /// Events appended in a transaction that rolls back are gone, and no other connection sees
     /// them before the commit.
+    ///
+    /// With [`Aggregate::SNAPSHOTS`], the read starts from the snapshot of the stream. After the
+    /// commit, `execute` can save the state that the command got, as the
+    /// [crate docs](crate#snapshots) say.
     ///
     /// Each event carries the values of [`metadata::add`](crate::metadata::add), as they are when it
     /// is appended.
@@ -508,13 +544,18 @@ impl<A: Aggregate> Stream<A> {
             .into());
         }
         lease::watch().await;
+        let build = snapshot::build::<A>().await?;
         let owned = !db::in_transaction()?;
         let mut attempt = 1;
         loop {
             let added = AtomicBool::new(false);
             let mut hold = Hold::default();
+            let mut unsaved = None;
             let done = db::transaction(async |_| {
-                if self.decide(&command, &tenant, &added).await? {
+                if self
+                    .decide(&command, &tenant, build.as_deref(), &added, &mut unsaved)
+                    .await?
+                {
                     hold.last(tenant.as_str(), Work::Stream(A::NAME), !owned)
                         .await?;
                 }
@@ -539,7 +580,13 @@ impl<A: Aggregate> Stream<A> {
                     }
                     .into());
                 }
-                result => return result,
+                Ok(executed) => {
+                    if let Some(unsaved) = unsaved {
+                        unsaved.save().await;
+                    }
+                    return Ok(executed);
+                }
+                failed => return failed,
             }
         }
     }
@@ -562,22 +609,38 @@ impl<A: Aggregate> Stream<A> {
         Tenant::of::<A>()
     }
 
-    async fn load(&self, tenant: &Tenant) -> laravel::Result<Loaded<A>> {
+    async fn load(&self, tenant: &Tenant, build: Option<&str>) -> laravel::Result<Loaded<A>> {
+        let found = match build {
+            Some(build) => snapshot::find::<A>(tenant.as_str(), &self.id, build).await?,
+            None => Found::default(),
+        };
         let rows = db::table(EVENTS)
             .select(["version", "event", "payload", "shape"])
+            .when(build.is_some(), |query| query.add_select(["id"]))
             .filter(
                 col(COLUMN).eq(tenant.as_str())
                     & col("aggregate").eq(A::NAME)
                     & col("stream_id").eq(self.id.as_str()),
             )
+            .when(found.version > 0, |query| {
+                query.filter(col("version").gt(found.version))
+            })
             .order_by("version")
             .use_write_connection()
             .get()
             .await;
-        let rows: Vec<(i64, String, serde_json::Value, Option<i32>)> = order::migrated(rows)?;
-        let version = rows.last().map_or(0, |(version, ..)| *version);
+        let rows: Vec<Row> = order::migrated(rows)?;
+        let version = rows.last().map_or(found.version, |row| row.version);
+        let last = rows.last().and_then(|row| row.id);
         let mut events = Vec::with_capacity(rows.len());
-        for (expected, (version, event, payload, shape)) in (1..).zip(rows) {
+        for (expected, row) in (found.version + 1..).zip(rows) {
+            let Row {
+                version,
+                event,
+                payload,
+                shape,
+                ..
+            } = row;
             if version != expected {
                 return Err(Error::BrokenStream {
                     aggregate: A::NAME,
@@ -611,9 +674,27 @@ impl<A: Aggregate> Stream<A> {
             })?);
         }
 
+        let mut state = found.state;
+        for event in &events {
+            state.apply(event);
+        }
+        let unsaved = build.zip(last).and_then(|(build, event)| {
+            Some(Unsaved {
+                tenant: tenant.as_str().to_owned(),
+                aggregate: A::NAME,
+                stream_id: self.id.clone(),
+                version,
+                event,
+                build: build.to_owned(),
+                state: snapshot::json(&state, events.len())?,
+                replaces: found.saved,
+            })
+        });
+
         Ok(Loaded {
-            state: fold(&events),
+            state,
             version,
+            unsaved,
         })
     }
 
@@ -621,12 +702,15 @@ impl<A: Aggregate> Stream<A> {
         &self,
         command: &impl Fn(&A) -> Result<Vec<A::Event>, E>,
         tenant: &Tenant,
+        build: Option<&str>,
         added: &AtomicBool,
+        unsaved: &mut Option<Unsaved>,
     ) -> laravel::Result<bool>
     where
         E: Into<laravel::Error>,
     {
-        let loaded = self.load(tenant).await?;
+        let loaded = self.load(tenant, build).await?;
+        *unsaved = loaded.unsaved;
         let events = command(&loaded.state).map_err(Into::into)?;
         if events.is_empty() {
             return Ok(false);

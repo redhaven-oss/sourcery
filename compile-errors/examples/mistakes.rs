@@ -213,6 +213,30 @@ impl Aggregate for Customer {
     fn apply(&mut self, _: &Sales) {}
 }
 
+#[cfg(any(
+    feature = "snapshots_without_serialize",
+    feature = "snapshots_without_deserialize",
+    feature = "snapshots_without_partial_eq"
+))]
+#[derive(Default)]
+#[cfg_attr(not(feature = "snapshots_without_serialize"), derive(Serialize))]
+#[cfg_attr(not(feature = "snapshots_without_deserialize"), derive(Deserialize))]
+#[cfg_attr(not(feature = "snapshots_without_partial_eq"), derive(PartialEq))]
+struct Account;
+
+#[cfg(any(
+    feature = "snapshots_without_serialize",
+    feature = "snapshots_without_deserialize",
+    feature = "snapshots_without_partial_eq"
+))]
+impl Aggregate for Account {
+    const NAME: &'static str = "order";
+    const SNAPSHOTS: Option<redhaven_sourcery::Snapshots<Self>> = redhaven_sourcery::Snapshots::ON;
+    type Event = Sales;
+
+    fn apply(&mut self, _: &Sales) {}
+}
+
 #[cfg(feature = "a_lifetime")]
 #[projector(name = "a_lifetime")]
 async fn a_lifetime<'a>(_: Sales, recorded: &'a Recorded) -> laravel::Result<()> {
