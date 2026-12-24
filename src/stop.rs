@@ -15,7 +15,7 @@ pub(crate) const STOPPED: &str = "the round ran 20 s, and Sourcery stopped it: t
 const EXAMPLES: usize = 3;
 const NO_SUCH_THREAD: u16 = 1094;
 
-/// The times of the hard stop of a part, of its reports, and of the builder.
+/// The times of the hard stop of a part, of the reports, and of the builder.
 #[derive(Clone, Copy, Debug)]
 pub struct Times {
     /// When the visit cancels the part, from its start.
@@ -30,10 +30,11 @@ pub struct Times {
     pub hung: Duration,
     /// When a round of the part takes no more events, from the part's start.
     pub batch: Duration,
-    /// The least time between two reports of one projector and cause.
+    /// The least time between two reports of one projector and cause, and the least time that a
+    /// signal waits before the visits lag.
     pub minute: Duration,
-    /// The time between two reports of a hung part, and between two sums of the building
-    /// checkpoints.
+    /// The time between two reports of a hung part or of visits that lag, and between two sums of
+    /// the building checkpoints.
     pub hour: Duration,
     /// How long the builder waits after a cycle that changed nothing, after a failed read, and
     /// before it scans again.

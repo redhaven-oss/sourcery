@@ -68,6 +68,10 @@ pub(crate) async fn due_now(after: i64, skip: &[String]) -> laravel::Result<Vec<
         .collect())
 }
 
+pub(crate) async fn greatest() -> laravel::Result<Option<i64>> {
+    db::table(SIGNALS).use_write_connection().max("id").await
+}
+
 pub(crate) async fn due_later(
     after: i64,
     reset: bool,
