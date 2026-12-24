@@ -4,6 +4,7 @@ Event sourcing for [Laravel for Rust](https://github.com/laravel/rust).
 
 - **Aggregates.** A command reads the state of one stream, and returns new events. Two writers of one stream never overwrite each other.
 - **Projectors.** An `async fn` keeps your tables up to date with the events, in order. Its writes commit once for each event. It runs in the background, in the processes that you already have.
+- **Reactors.** An `async fn` does the work outside the database that an event asks for, such as a mail. It runs in a job on your queue, and no event is lost.
 - **Events that change.** Give an event a new struct, and write a `From` of the old one. The stored events stay as they are, and your code sees today's struct alone.
 - **A new projector builds its history** in the background, while the others go on.
 - **Metadata.** Say once who acts, and each event carries it, with an ID that links the events of a request and its jobs.
@@ -118,6 +119,23 @@ redhaven_sourcery::stream::<Order>(id).execute(|order| order.place(2500)).await?
 
 A handler writes through `laravel::db`, and does nothing outside the database: no mail, no queued job, no request to another service. A round that fails rolls back, and runs the handler again.
 
+## A reactor
+
+A reactor does what a projector can't. Its handler runs in a job on your queue:
+
+```rust,ignore
+#[reactor(name = "order-mail")]
+async fn order_mail(event: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
+    let OrderEvent::Placed(placed) = event;
+    send_receipt(&recorded.stream_id, placed.total).await
+}
+```
+
+- No event is lost. An event whose handler fails runs again, 10 times in all. Then it is in the queue's failed jobs, and `laravel queue:retry` runs it again.
+- An effect repeats only when a process stops, runs out of time, or loses the database between the effect and the record of it, or when the handler fails after the effect. No library can close that gap, so give a payment service `recorded.id` as the idempotency key.
+- The order of the events isn't kept, and a handler has 60 seconds.
+- A new reactor handles new events only, and a reactor never replays.
+
 ## Who did it
 
 Say it once, as in a middleware. Each event that the request and its jobs append after that carries it:
@@ -126,7 +144,7 @@ Say it once, as in a middleware. Each event that the request and its jobs append
 redhaven_sourcery::metadata::add("user_id", user.id);
 ```
 
-A projector reads it:
+A projector or a reactor reads it:
 
 ```rust,ignore
 let user: Option<i64> = recorded.metadata("user_id");
@@ -136,7 +154,7 @@ Sourcery adds a `correlation_id`, which the events of one request and its jobs s
 
 ## Tests
 
-No projector runs in the background of a test. Call `project` after the commands:
+No projector and no reactor runs in the background of a test. Call `project` after the commands:
 
 ```rust,ignore
 stream::<Order>("7").execute(|order| order.place(2500)).await?;
@@ -144,20 +162,20 @@ redhaven_sourcery::testing::project().await?;
 assert_eq!(db::table("orders").count().await?, 1);
 ```
 
-`redhaven_sourcery::testing::given` tests a command without a database.
+`redhaven_sourcery::testing::react` runs the reactors, with no queue. `redhaven_sourcery::testing::given` tests a command without a database.
 
 ## In production
 
 - The web server and the queue workers run the projectors. One process at a time leads, and another takes over when it stops. An application with neither runs `laravel sourcery:work`.
+- The reactors run on the queue workers, so run `laravel queue:work`. Restart the workers when you deploy a new reactor.
 - `SOURCERY_VISITS` sets how many tenants run at once: 4 by default. On SQLite, one runs at a time.
-- Sourcery reports what needs you through `laravel::report`, and each report names its fix: a projector that failed 10 times and stopped, a handler that runs too long, projections that fall behind, and no process that runs the projectors.
+- Sourcery reports what needs you through `laravel::report`, and each report names its fix: a projector that failed 10 times and stopped, a handler that runs too long, projections that fall behind, no process that runs the projectors, and no queue worker that runs the reactors.
 - `laravel sourcery:restart` starts a stopped projector again.
 - After a fix of a projector, raise its revision, as in `#[projector(name = "orders", revision = 2, clear = clear_orders)]`. Sourcery then writes its tables again for each tenant, in the background. `clear_orders` deletes the tenant's rows. `laravel sourcery:replay` does the same without a change of the code. Each process must run Sourcery 0.2 before you raise the first revision.
 
 ## Not there yet
 
 - A database for each tenant. Sourcery keeps the events of every tenant in the application's database.
-- Reactors, for mail and other effects outside the database.
 
 [The documentation](https://docs.rs/redhaven-sourcery) says how each part works.
 

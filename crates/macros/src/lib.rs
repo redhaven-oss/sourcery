@@ -2,7 +2,8 @@
 //! and it brings this crate with it.
 //!
 //! The macros of `redhaven-sourcery`: the derives `Event` for an event and `EventSet` for the
-//! events of an aggregate, and the attribute `projector` for the handler of a projector.
+//! events of an aggregate, and the attributes `projector` and `reactor` for the handler of a
+//! projector and of a reactor.
 //!
 //! The crate reads and writes Rust syntax, and knows nothing of events or of the framework. So the
 //! compiler keeps the rest of `redhaven-sourcery` out of it. The code that the macros write names
@@ -82,6 +83,18 @@ pub fn derive_event_set(input: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn projector(attribute: TokenStream, item: TokenStream) -> TokenStream {
     expand(projector_of(attribute.into(), item.into()))
+}
+
+/// Makes an `async fn` the handler of a reactor, and adds the reactor to the program.
+///
+/// The reactor takes its stored name in `#[reactor(name = "order-mail")]`. The name is required,
+/// and it has 1 to 128 characters. The attribute takes nothing else: a reactor has no `revision`
+/// and no `clear`. The function has the shape of a projector's handler. It takes an event set of
+/// the events that the reactor handles, then a `&redhaven_sourcery::Recorded`, and returns
+/// `laravel::Result<()>`.
+#[proc_macro_attribute]
+pub fn reactor(attribute: TokenStream, item: TokenStream) -> TokenStream {
+    expand(reactor_of(attribute.into(), item.into()))
 }
 
 fn expand(expanded: syn::Result<Tokens>) -> TokenStream {
@@ -372,29 +385,49 @@ fn shown(ty: &impl ToTokens) -> String {
 const SHAPE: &str = "async fn sales(event: Sales, recorded: &Recorded) -> laravel::Result<()>";
 
 fn projector_of(attribute: Tokens, item: Tokens) -> syn::Result<Tokens> {
-    let handler: ItemFn = syn::parse2(item).map_err(|error| {
-        let message = format!(
-            "a projector is an `async fn`, as in `{SHAPE}`. Put `#[projector]` on its handler"
-        );
+    let handler = handler_of("projector", item)?;
+    let Attribute { name, replays } = projector_attribute(attribute, &handler.sig.ident)?;
+    submitted("projector", &handler, &name, |_| replays)
+}
+
+fn reactor_of(attribute: Tokens, item: Tokens) -> syn::Result<Tokens> {
+    let handler = handler_of("reactor", item)?;
+    let name = reactor_attribute(attribute, &handler.sig.ident)?;
+    submitted("reactor", &handler, &name, |set| {
+        Some(quote!(.reacts(<#set as ::redhaven_sourcery::EventSet>::NAMES)))
+    })
+}
+
+fn handler_of(kind: &str, item: Tokens) -> syn::Result<ItemFn> {
+    syn::parse2(item).map_err(|error| {
+        let message =
+            format!("a {kind} is an `async fn`, as in `{SHAPE}`. Put `#[{kind}]` on its handler");
         syn::Error::new(error.span(), message)
-    })?;
+    })
+}
+
+fn submitted(
+    kind: &str,
+    handler: &ItemFn,
+    name: &LitStr,
+    as_what: impl FnOnce(&Type) -> Option<Tokens>,
+) -> syn::Result<Tokens> {
     let ident = &handler.sig.ident;
-    let Attribute { name, replays } = projector_attribute(attribute, ident)?;
     if handler.sig.asyncness.is_none() {
-        let message = format!("the projector `{ident}` isn't async. Write it as `{SHAPE}`");
+        let message = format!("the {kind} `{ident}` isn't async. Write it as `{SHAPE}`");
         return Err(syn::Error::new(handler.sig.fn_token.span(), message));
     }
     let generics = &handler.sig.generics;
     if generics.type_params().next().is_some() || generics.const_params().next().is_some() {
         let message = format!(
-            "the projector `{ident}` has generic parameters, and a projector has none. Name its \
+            "the {kind} `{ident}` has generic parameters, and a {kind} has none. Name its \
              event set, as in `{SHAPE}`"
         );
         return Err(syn::Error::new(generics.span(), message));
     }
     if let Some(FnArg::Receiver(receiver)) = handler.sig.inputs.first() {
         let message = format!(
-            "the projector `{ident}` takes `self`, and a projector is an `async fn` outside each \
+            "the {kind} `{ident}` takes `self`, and a {kind} is an `async fn` outside each \
              `impl`. Write it as `{SHAPE}`"
         );
         return Err(syn::Error::new(receiver.span(), message));
@@ -402,12 +435,13 @@ fn projector_of(attribute: Tokens, item: Tokens) -> syn::Result<Tokens> {
     let (Some(FnArg::Typed(event)), 2) = (handler.sig.inputs.first(), handler.sig.inputs.len())
     else {
         let message = format!(
-            "the projector `{ident}` takes the event set of the events that it handles, then \
+            "the {kind} `{ident}` takes the event set of the events that it handles, then \
              where each was recorded, as in `{SHAPE}`"
         );
         return Err(syn::Error::new(handler.sig.inputs.span(), message));
     };
     let set = &event.ty;
+    let as_what = as_what(set);
     let json = quote!(::redhaven_sourcery::__private::serde_json);
     let private = quote!(::redhaven_sourcery::__private);
     let call = quote_spanned! {handler.sig.span()=>
@@ -437,7 +471,7 @@ fn projector_of(attribute: Tokens, item: Tokens) -> syn::Result<Tokens> {
                     __redhaven_sourcery_handle,
                     ::core::concat!(::core::file!(), ":", ::core::line!()),
                 )
-                #replays
+                #as_what
             }
         };
     })
@@ -474,7 +508,7 @@ fn projector_attribute(attribute: Tokens, ident: &Ident) -> syn::Result<Attribut
     let Ok((Some(name), revision, clear)) = parsed else {
         return Err(syn::Error::new(span, takes));
     };
-    let name = checked_name(name, ident)?;
+    let name = checked_name("projector", name, ident)?;
     let number = match &revision {
         Some(revision) => revision
             .base10_parse::<i32>()
@@ -517,6 +551,30 @@ fn projector_attribute(attribute: Tokens, ident: &Ident) -> syn::Result<Attribut
     Ok(Attribute { name, replays })
 }
 
+fn reactor_attribute(attribute: Tokens, ident: &Ident) -> syn::Result<LitStr> {
+    let span = attribute.span();
+    let parsed = (|input: ParseStream| {
+        if input.parse::<Ident>()? != "name" {
+            return Err(input.error("no such argument"));
+        }
+        input.parse::<Token![=]>()?;
+        let name = input.parse::<LitStr>()?;
+        input.parse::<Option<Token![,]>>()?;
+        Ok(name)
+    })
+    .parse2(attribute);
+    let name = parsed.map_err(|_| {
+        let message = format!(
+            "`#[reactor]` takes the stored name of the reactor and nothing else, as in \
+             `#[reactor(name = \"order-mail\")]`. Sourcery stores the checkpoint of `{ident}` under \
+             that name. A reactor has no `revision` and no `clear`: it never handles an old event \
+             again, because its effect would repeat"
+        );
+        syn::Error::new(span, message)
+    })?;
+    checked_name("reactor", name, ident)
+}
+
 enum Argument {
     Name(LitStr),
     Revision(LitInt),
@@ -536,20 +594,20 @@ impl Parse for Argument {
     }
 }
 
-fn checked_name(name: LitStr, ident: &Ident) -> syn::Result<LitStr> {
+fn checked_name(kind: &str, name: LitStr, ident: &Ident) -> syn::Result<LitStr> {
     let length = name.value().chars().count();
     if length == 0 {
         let message = format!(
-            "the stored name of the projector `{ident}` is empty. Name it, as in \
-             `#[projector(name = \"sales\")]`"
+            "the stored name of the {kind} `{ident}` is empty. Name it, as in \
+             `#[{kind}(name = \"sales\")]`"
         );
         return Err(syn::Error::new(name.span(), message));
     }
     if length > LONGEST_NAME {
         let message = format!(
-            "the stored name of the projector `{ident}` has {length} characters, and a stored name \
-             has {LONGEST_NAME} at most, so that a database column holds it. Give the projector a \
-             shorter name, as in `#[projector(name = \"sales\")]`"
+            "the stored name of the {kind} `{ident}` has {length} characters, and a stored name \
+             has {LONGEST_NAME} at most, so that a database column holds it. Give the {kind} a \
+             shorter name, as in `#[{kind}(name = \"sales\")]`"
         );
         return Err(syn::Error::new(name.span(), message));
     }
@@ -561,7 +619,7 @@ fn checked_name(name: LitStr, ident: &Ident) -> syn::Result<LitStr> {
 mod tests {
     use quote::quote;
 
-    use super::{event_of, event_set_of, projector_of};
+    use super::{event_of, event_set_of, projector_of, reactor_of};
 
     fn error(expanded: syn::Result<proc_macro2::TokenStream>) -> String {
         expanded.unwrap_err().to_string()
@@ -1236,6 +1294,70 @@ mod tests {
             format!(
                 "a projector is an `async fn`, as in `{shape}`. Put `#[projector]` on its handler"
             )
+        );
+    }
+
+    #[test]
+    fn a_reactor_submits_a_projector_that_reacts_to_the_names_of_its_event_set() {
+        let handler = quote!(
+            async fn mail(event: Orders, recorded: &Recorded) -> laravel::Result<()> {
+                Ok(())
+            }
+        );
+        let reactor = text(reactor_of(quote!(name = "mail",), handler.clone()));
+        let projector = text(projector_of(quote!(name = "mail"), handler));
+        let reacts = quote!(.reacts(<Orders as ::redhaven_sourcery::EventSet>::NAMES)).to_string();
+        assert!(!projector.contains(&reacts));
+        assert_eq!(reactor.replace(&format!(" {reacts}"), ""), projector);
+        assert_ne!(reactor, projector);
+    }
+
+    #[test]
+    fn a_reactor_takes_its_stored_name_and_nothing_else() {
+        let handler = quote!(
+            async fn mail(event: Orders, recorded: &Recorded) -> laravel::Result<()> {}
+        );
+        for wrong in [
+            quote!(),
+            quote!("mail"),
+            quote!(title = "mail"),
+            quote!(name = mail),
+            quote!(name = "mail", name = "x"),
+            quote!(name = "mail", revision = 2),
+            quote!(name = "mail", clear = clear),
+            quote!(name = "mail", tries = 3),
+        ] {
+            assert_eq!(
+                error(reactor_of(wrong.clone(), handler.clone())),
+                "`#[reactor]` takes the stored name of the reactor and nothing else, as in \
+                 `#[reactor(name = \"order-mail\")]`. Sourcery stores the checkpoint of `mail` \
+                 under that name. A reactor has no `revision` and no `clear`: it never handles an \
+                 old event again, because its effect would repeat",
+                "{wrong}"
+            );
+        }
+        assert_eq!(
+            error(reactor_of(quote!(name = ""), handler.clone())),
+            "the stored name of the reactor `mail` is empty. Name it, as in \
+             `#[reactor(name = \"sales\")]`"
+        );
+        let not_async = quote!(
+            fn mail(event: Orders, recorded: &Recorded) -> laravel::Result<()> {}
+        );
+        assert_eq!(
+            error(reactor_of(quote!(name = "mail"), not_async)),
+            "the reactor `mail` isn't async. Write it as `async fn sales(event: Sales, recorded: \
+             &Recorded) -> laravel::Result<()>`"
+        );
+        assert_eq!(
+            error(reactor_of(
+                quote!(name = "mail"),
+                quote!(
+                    struct Mail;
+                )
+            )),
+            "a reactor is an `async fn`, as in `async fn sales(event: Sales, recorded: &Recorded) \
+             -> laravel::Result<()>`. Put `#[reactor]` on its handler"
         );
     }
 }

@@ -1098,7 +1098,7 @@ async fn sourcery_replay_names_what_it_cant_replay_and_passes_over_a_tenant_that
             ("plain", "the projector `plain` has no `clear`"),
             (
                 "unknown",
-                "no projector of the program has the stored name `unknown`",
+                "no projector and no reactor of the program has the stored name `unknown`",
             ),
         ] {
             app.command(&format!("sourcery:replay {command}"))

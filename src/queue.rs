@@ -106,7 +106,7 @@ pub(crate) async fn due_later(
         .collect())
 }
 
-fn bound(driver: Driver, milliseconds: i64) -> Raw {
+pub(crate) fn bound(driver: Driver, milliseconds: i64) -> Raw {
     match driver {
         Driver::Postgres => db::raw!(
             "(SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) + {milliseconds})"
@@ -115,7 +115,7 @@ fn bound(driver: Driver, milliseconds: i64) -> Raw {
     }
 }
 
-fn clock_plus(driver: Driver, milliseconds: i64) -> Raw {
+pub(crate) fn clock_plus(driver: Driver, milliseconds: i64) -> Raw {
     match driver {
         Driver::Postgres => db::raw!(
             "CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) + {milliseconds}"

@@ -1,5 +1,6 @@
 //! Tests of the commands of an aggregate: given events, when a command runs, then expect events or
-//! an error. And [`project`], which projects a test's appends.
+//! an error. And [`project`], which projects a test's appends, and [`react`], which runs the
+//! reactors on them.
 //!
 //! The [crate docs](crate) show a test of a whole aggregate.
 //!
@@ -9,10 +10,14 @@
 use std::fmt::Debug;
 
 use crate::aggregate::{Aggregate, Named, fold};
+use crate::error::Work;
 use crate::order::{self, End, LIMITS};
 use crate::projector::{self, Ended, Lane};
+use crate::reactor;
+use crate::tenant::Tenant;
 
 const BUSY: u32 = 3;
+const PASSES: u32 = 100;
 
 /// Runs the step and then each projector to the end, for the tenant of the scope, on the test's
 /// connection, through the rounds a visit runs.
@@ -32,6 +37,43 @@ const BUSY: u32 = 3;
 /// The first failure of a handler, or [`Error::ProjectorStopped`](crate::Error::ProjectorStopped)
 /// for a stopped projector. Else an error of the scope, or the database's error.
 pub async fn project() -> laravel::Result<()> {
+    run_each(false).await
+}
+
+/// Runs the step and then each reactor on each event that it didn't handle yet, for the tenant of
+/// the scope, on the test's connection. It needs no queue and no worker.
+///
+/// A test calls it after its appends, and then checks the effects of the reactors:
+/// `redhaven_sourcery::testing::react().await?`. It runs no projector.
+///
+/// It runs the reactors on the events that they append too, until none is left. After 100 times
+/// it returns an error that says so.
+///
+/// Each event counts as new, unless the test wrote a row of `sourcery_reactors`. A reactor that
+/// fails handles the event again at the next call.
+///
+/// # Errors
+///
+/// The first failure of a handler. Else an error of the scope, or the database's error.
+pub async fn react() -> laravel::Result<()> {
+    let tenant = Tenant::current(Work::Order)?;
+    for _ in 0..PASSES {
+        run_each(true).await?;
+        let reactions = reactor::left(tenant.as_str()).await?;
+        if reactions.is_empty() {
+            return Ok(());
+        }
+        for reaction in reactions {
+            reaction.at_once().await?;
+        }
+    }
+    Err(laravel::Error::msg(format!(
+        "the reactors still have events to handle after {PASSES} passes; a reactor appends an \
+         event that a reactor handles each time, so let its command return no events at the end"
+    )))
+}
+
+async fn run_each(reactors: bool) -> laravel::Result<()> {
     let mut busy = 0;
     loop {
         match order::position(LIMITS).await?.end {
@@ -40,7 +82,11 @@ pub async fn project() -> laravel::Result<()> {
             End::Held | End::Busy => busy = retried(busy, "the step")?,
         }
     }
-    for projector in projector::projectors()? {
+    let all = projector::projectors()?;
+    for projector in all
+        .into_iter()
+        .filter(|found| found.is_a_reactor() == reactors)
+    {
         let name = projector.name();
         let mut busy = 0;
         loop {

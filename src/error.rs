@@ -210,13 +210,17 @@ pub enum Error {
         /// The shape of the event's payload.
         shape: i32,
     },
-    /// Sourcery's tables lack the columns of [`add_event_details!`](crate::add_event_details). It
-    /// counts no attempt of a projector.
+    /// The database lacks the columns of [`add_event_details!`](crate::add_event_details), or the
+    /// tables of [`add_reactions_and_snapshots!`](crate::add_reactions_and_snapshots). It counts no
+    /// attempt of a projector or of a reactor.
     #[error(
-        "Sourcery's tables lack the columns that this version of Sourcery needs; add a migration \
-         that holds `redhaven_sourcery::add_event_details!();`, such as \
-         `database/migrations/2026_12_24_000000_add_sourcery_event_details.rs`, then run `laravel \
-         migrate`"
+        "Sourcery's tables lack the columns that this version of Sourcery needs, or one of its \
+         tables isn't there; add a migration that holds \
+         `redhaven_sourcery::add_event_details!();`, such as \
+         `database/migrations/2026_12_24_000000_add_sourcery_event_details.rs`, and one that holds \
+         `redhaven_sourcery::add_reactions_and_snapshots!();`, such as \
+         `database/migrations/2026_12_25_000000_add_sourcery_reactions_and_snapshots.rs`, then run \
+         `laravel migrate`"
     )]
     NotMigrated,
     /// An event's struct doesn't serialize to JSON, so the event has no payload to append.
@@ -289,25 +293,26 @@ pub enum Error {
         /// The position without an event.
         position: i64,
     },
-    /// Two projectors of the program have one stored name, so they would share one checkpoint for
-    /// each tenant.
+    /// Two projectors or reactors of the program have one stored name, so they would share one
+    /// checkpoint for each tenant.
     #[error(
-        "two projectors have the stored name `{name}`, at {first} and at {second}; give each its \
-         own name in `#[projector(name = \"...\")]`"
+        "two projectors or reactors have the stored name `{name}`, at {first} and at {second}; \
+         give each its own name in `#[projector(name = \"...\")]` or `#[reactor(name = \"...\")]`"
     )]
     SameProjectorName {
         /// The stored name.
         name: &'static str,
-        /// Where the first projector is, as `src/sales.rs:12`.
+        /// Where the first of them is, as `src/sales.rs:12`.
         first: &'static str,
-        /// Where the second projector is.
+        /// Where the second of them is.
         second: &'static str,
     },
-    /// No projector of the program has the stored name. The crate of a projector is in the program
-    /// only when the program uses it.
+    /// No projector and no reactor of the program has the stored name. The crate of a projector is
+    /// in the program only when the program uses it.
     #[error(
-        "no projector of the program has the stored name `{name}`; add `#[projector(name = \
-         \"{name}\")]` to an `async fn` of a crate that the program uses"
+        "no projector and no reactor of the program has the stored name `{name}`; add \
+         `#[projector(name = \"{name}\")]` or `#[reactor(name = \"{name}\")]` to an `async fn` of \
+         a crate that the program uses"
     )]
     UnknownProjector {
         /// The stored name.
@@ -324,6 +329,29 @@ pub enum Error {
     NoClear {
         /// The stored name of the projector.
         projector: &'static str,
+    },
+    /// A replay was asked for of a reactor. A reactor has effects outside the database, and a replay
+    /// would repeat each of them.
+    #[error(
+        "`{reactor}` is a reactor, and a reactor never replays: each effect of its old events, such \
+         as a mail, would happen again; to handle old events once, write a command of the \
+         application that reads them"
+    )]
+    ReactorReplay {
+        /// The stored name of the reactor.
+        reactor: &'static str,
+    },
+    /// Reactions were put on the queue an hour ago, and no job has taken them since. Most likely no
+    /// queue worker runs. Each of them is on the queue again, and none is lost.
+    ///
+    /// Sourcery reports it through `laravel::report`, once an hour while it lasts.
+    #[error(
+        "{reactions} reactions were put on the queue an hour ago, and no job took them; run \
+         `laravel queue:work`, or add workers when they are an hour behind"
+    )]
+    ReactionsWaiting {
+        /// How many reactions wait.
+        reactions: u64,
     },
     /// A run of a projector, its restart, or its replay, ran inside a transaction.
     ///
@@ -391,7 +419,9 @@ pub enum Error {
          {position}, but the tenant's order holds another event there, or none: a run raced the \
          delete of a tenant with this ID, or a writer other than Sourcery changed \
          `sourcery_positions`; give the projector a `clear`, then run \
-         `sourcery:replay {projector} --tenant={tenant}`"
+         `sourcery:replay {projector} --tenant={tenant}`; a reactor never replays, so give its \
+         checkpoint the `position` and the `event_id` of the last event that it handled, then run \
+         `sourcery:restart {projector} {tenant}`"
     )]
     CheckpointNotInOrder {
         /// The stored name of the projector.

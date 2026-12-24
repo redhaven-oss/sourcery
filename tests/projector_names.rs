@@ -31,9 +31,9 @@ async fn two_projectors_of_one_stored_name_stop_each_run_before_any_sql_and_name
     let ran = run("shipments", "acme", LIMITS).await.unwrap_err();
     let restarted = restart("shipments", "acme").await.unwrap_err();
 
-    let message = "two projectors have the stored name `sales`, at tests/projector_names.rs:11 \
+    let message = "two projectors or reactors have the stored name `sales`, at tests/projector_names.rs:11 \
                    and at tests/projector_names.rs:16; give each its own name in \
-                   `#[projector(name = \"...\")]`";
+                   `#[projector(name = \"...\")]` or `#[reactor(name = \"...\")]`";
     assert_eq!(error.to_string(), message);
     assert!(matches!(
         error,
