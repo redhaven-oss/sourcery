@@ -218,8 +218,8 @@ async fn a_payload_that_does_not_fit_its_struct_is_an_error() -> laravel::Result
     );
     assert!(
         error.to_string().starts_with(
-            "a stream of `order` holds an event `order.placed` whose payload doesn't deserialize \
-             into its struct: invalid type: string \"many\", expected u64"
+            "a stream of `order` holds an event `order.placed` whose payload of shape 1 doesn't \
+             deserialize into the struct of that shape: invalid type: string \"many\", expected u64"
         ),
         "{error}",
     );
@@ -248,7 +248,8 @@ async fn an_event_of_a_shape_that_the_program_does_not_know_is_an_error() -> lar
                 format!(
                     "an event `order.placed` of `order` has the shape {shape}, which this program \
                      doesn't know: a newer version of the program appended it; finish the deploy, \
-                     so that each process runs the newer version"
+                     so that each process runs the newer version, and name today's struct of the \
+                     event in each event set"
                 ),
             );
             assert!(matches!(sourcery(error), Error::NewerShape { .. }));

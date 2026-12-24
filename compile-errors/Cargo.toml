@@ -28,6 +28,11 @@ event_of_another_aggregate = ["mistakes"]
 fold_of_another_aggregate = ["mistakes"]
 given_of_another_aggregate = ["mistakes"]
 a_lifetime = ["mistakes"]
+no_conversion = ["mistakes"]
+another_name = ["mistakes"]
+from_no_event = ["mistakes"]
+from_itself = ["mistakes"]
+from_each_other = ["mistakes"]
 
 [[example]]
 name = "mistakes"
