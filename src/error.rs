@@ -525,11 +525,26 @@ pub enum Error {
         /// position before the round.
         examples: Vec<(String, i64)>,
     },
+    /// A signal waited a minute or more for a visit of its tenant: appends signal faster than the
+    /// visits run. The projections of each tenant are behind by that wait.
+    ///
+    /// Sourcery reports it through `laravel::report`, once while it lasts, and again each hour. It
+    /// is about the visits. [`Error::Lagging`] is about the build of a projector's history.
+    #[error(
+        "the visits lag: a tenant's signal has waited {seconds} s for its visit, and maybe longer; \
+         raise `SOURCERY_VISITS`, or make the handlers faster (on SQLite, which runs one visit at \
+         a time, only faster handlers help)"
+    )]
+    VisitsLagging {
+        /// How many seconds the oldest signal has waited, at least.
+        seconds: u64,
+    },
     /// The builder drained no event in the last hour: the building checkpoints are as far behind as
     /// an hour ago, or further. So the build doesn't end.
     ///
     /// Sourcery reports it through `laravel::report`, once an hour while it lasts. It compares the
     /// checkpoints that were building an hour ago, without those that stopped or began again since.
+    /// It is about the build of a projector's history. [`Error::VisitsLagging`] is about the visits.
     #[error(
         "the build of {checkpoints} checkpoints of projectors doesn't end: they are {behind} events \
          behind, and the last hour drained {drained}; raise `SOURCERY_VISITS` (a build uses a \

@@ -32,6 +32,9 @@ static RAN: Mutex<Vec<(&str, String, i64, u64)>> = Mutex::new(Vec::new());
 /// How long `slow` takes for each event of the tenant `in_flight`.
 const IN_FLIGHT: Duration = Duration::from_secs(3);
 
+/// How long `slow` takes for each event of a tenant `lags_...`.
+const LAGS: Duration = Duration::from_millis(300);
+
 /// How long `slow` takes for each event of the tenant `budget`.
 static SLOW: Mutex<Duration> = Mutex::new(Duration::ZERO);
 
@@ -101,6 +104,9 @@ async fn slow(_: Placed, recorded: &Recorded) -> laravel::Result<()> {
     if recorded.tenant == "budget" {
         let pause = *SLOW.lock().unwrap();
         laravel::task::sleep(pause).await;
+    }
+    if recorded.tenant.starts_with("lags") {
+        laravel::task::sleep(LAGS).await;
     }
     if recorded.tenant == "in_flight" {
         laravel::task::sleep(IN_FLIGHT).await;
@@ -1779,4 +1785,101 @@ async fn on_postgresql_a_poll_reads_the_scheduled_signals_up_to_the_clock_as_an_
             Ok(())
         })
         .await;
+}
+
+/// Runs `test` with a poller whose visits lag after 100 milliseconds, and the seconds of each
+/// report that they do. Only the slot 0 runs: it polls between two visits, so each visit that
+/// takes `LAGS` makes the other tenants wait longer than that.
+async fn lags(
+    name: &'static str,
+    test: impl AsyncFnOnce(&Application, &Mutex<Vec<u64>>) -> laravel::Result<()>,
+) {
+    let reported = Arc::new(Mutex::new(Vec::new()));
+    let deployment = Deployment::new(name);
+    let app = deployment
+        .configure()
+        .with_errors({
+            let reported = Arc::clone(&reported);
+            move |errors, _| {
+                errors.report::<redhaven_sourcery::Error>(move |error| {
+                    if let redhaven_sourcery::Error::VisitsLagging { seconds } = error {
+                        reported.lock().unwrap().push(*seconds);
+                    }
+                });
+            }
+        })
+        .create();
+    deployment
+        .run(app.clone(), async || {
+            poller(&app)
+                .await
+                .use_times(|times| times.minute = LAGS / 3);
+            test(&app, &reported).await
+        })
+        .await;
+}
+
+async fn append_in(tenant: &str) -> laravel::Result<()> {
+    redhaven_tenant_contract::enter(scope(tenant), async {
+        stream::<Order>("7").execute(|order| order.place(1)).await
+    })
+    .await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn signals_that_wait_behind_slow_visits_are_reported_once_and_a_new_holder_starts_afresh() {
+    lags("poller_lags", async |app, reported| {
+        for tenant in ["lags_1", "lags_2", "lags_3"] {
+            append_in(tenant).await?;
+        }
+        take(app).await;
+        slot(app, 0).await;
+        assert_eq!(*reported.lock().unwrap(), [0; 0], "the first poll marks");
+        slot(app, 0).await;
+        assert_eq!(*reported.lock().unwrap(), [0], "`lags_2` waited");
+        slot(app, 0).await;
+        assert_eq!(ran_for("lags_3").len(), 3);
+        assert_eq!(*reported.lock().unwrap(), [0], "`lags_3` still waited");
+
+        for tenant in ["lags_1", "lags_2"] {
+            append_in(tenant).await?;
+        }
+        poller(app).await.release().await?;
+        take(app).await;
+        slot(app, 0).await;
+        assert_eq!(*reported.lock().unwrap(), [0]);
+        slot(app, 0).await;
+        assert_eq!(*reported.lock().unwrap(), [0, 0], "another incident");
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn a_full_page_marks_the_greatest_signal_of_the_table_so_one_behind_the_page_lags() {
+    lags("poller_lags_page", async |app, reported| {
+        append_in("lags_page").await?;
+        add_signals("lags_page", 499, 0).await?;
+        add_signals("behind", 500, 0).await?;
+        let statements = common::statements();
+        take(app).await;
+        slot(app, 0).await;
+        assert_eq!(signals("lags_page").await?, [], "the visit took the page");
+        assert_eq!(*reported.lock().unwrap(), [0; 0]);
+        slot(app, 0).await;
+        assert_eq!(*reported.lock().unwrap(), [0]);
+        let statements = statements.lock().unwrap();
+        let greatest = |sql: &&String| {
+            let sql = sql.to_ascii_lowercase();
+            sql.contains("max(") && sql.contains("sourcery_signals")
+        };
+        assert_eq!(
+            statements.iter().filter(greatest).count(),
+            1,
+            "the second page is full too, and the marker is there already"
+        );
+        Ok(())
+    })
+    .await;
 }

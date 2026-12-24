@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::pin;
@@ -82,7 +82,9 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// The holder visits each tenant whose signal is due, one visit at a time for each tenant. A visit
 /// runs the step that gives the tenant's new events their positions, then each projector, in the
 /// order of their stored names, for 2 seconds at most. Each part gets its share of the 2 seconds,
-/// and 100 milliseconds at least. A visit that leaves work signals the tenant again.
+/// and 100 milliseconds at least. A visit that leaves work signals the tenant again. When a signal
+/// that is due waits a minute for its visit, the holder reports [`Error::VisitsLagging`], again
+/// each hour while it lasts.
 ///
 /// `SOURCERY_VISITS` sets how many visits run at once, in slots: 4 by default. On SQLite, one runs
 /// at a time, on the application's connection. Elsewhere, each slot has a connection of its own,
@@ -357,7 +359,7 @@ struct Owed {
 #[derive(Debug, Default)]
 struct Queue {
     tenants: VecDeque<String>,
-    queued: HashSet<String>,
+    queued: HashMap<String, i64>,
     in_flight: HashSet<String>,
     polling: bool,
     polled: Option<Instant>,
@@ -365,6 +367,7 @@ struct Queue {
     built: bool,
     stamp: Option<Instant>,
     marks: Marks,
+    lag: Lag,
 }
 
 #[derive(Debug, Default)]
@@ -372,6 +375,12 @@ struct Marks {
     due: Trail,
     later: Trail,
     reset: Option<Instant>,
+}
+
+#[derive(Debug, Default)]
+struct Lag {
+    marker: Option<(Instant, i64)>,
+    reported: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -444,8 +453,8 @@ impl Poller {
         *self.0.times.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Changes the times of the hard stop and of the builder, for a test that can't wait 20 seconds.
-    /// A visit uses the times of its start.
+    /// Changes the times of the hard stop, of the reports, and of the builder, for a test that can't
+    /// wait for them. A visit uses the times of its start.
     pub fn use_times(&self, change: impl FnOnce(&mut Times)) {
         change(&mut self.0.times.lock().unwrap_or_else(PoisonError::into_inner));
     }
@@ -663,26 +672,40 @@ impl Poller {
     }
 
     async fn poll(&self, now: Instant) -> laravel::Result<()> {
-        let (due_after, later_after, reset, skip) = {
+        let (due_after, later_after, reset, skip, marked) = {
             let mut queue = self.queue();
             let (due_after, later_after, reset) = queue.marks.bounds(now);
             let skip: Vec<String> = queue.in_flight.iter().cloned().collect();
-            (due_after, later_after, reset, skip)
+            let marked = queue.lag.marker.is_some();
+            (due_after, later_after, reset, skip, marked)
         };
         let read = async {
             let due = queue::due_now(due_after, &skip).await?;
             let later = queue::due_later(later_after, reset, &skip).await?;
-            Ok::<_, laravel::Error>((due, later))
+            let newest = if due.len() == PAGE && !marked {
+                queue::greatest().await?
+            } else {
+                due.last().map(|row| row.key)
+            };
+            Ok::<_, laravel::Error>((due, later, newest))
         }
         .await;
         let mut queue = self.queue();
         queue.polling = false;
         queue.polled = Some(now);
-        let filled = read
-            .map(|(due, later)| queue.filled(now, &due, &later, (due_after, later_after, reset)));
+        let lags = read.map(|(due, later, newest)| {
+            queue.filled(now, &due, &later, (due_after, later_after, reset));
+            let Times { minute, hour, .. } = self.times();
+            queue.lags(now, &due, newest, minute, hour)
+        });
         drop(queue);
         self.0.filled.notify_waiters();
-        filled
+        if let Some(waited) = lags? {
+            laravel::report(Error::VisitsLagging {
+                seconds: waited.as_secs(),
+            });
+        }
+        Ok(())
     }
 
     async fn read(&self, now: Instant, request: Request) -> laravel::Result<()> {
@@ -836,6 +859,7 @@ impl Queue {
     fn take_over(&mut self, now: Instant) {
         self.clear();
         self.marks = Marks::default();
+        self.lag = Lag::default();
         self.polled = None;
         self.stamp = Some(now);
     }
@@ -874,17 +898,46 @@ impl Queue {
                 if self.in_flight.contains(&row.tenant) {
                     return false;
                 }
-                if self.queued.contains(&row.tenant) {
+                let key = if row.not_before == 0 {
+                    row.key
+                } else {
+                    i64::MAX
+                };
+                if let Some(least) = self.queued.get_mut(&row.tenant) {
+                    *least = key.min(*least);
                     return true;
                 }
                 if self.tenants.len() >= QUEUE {
                     return false;
                 }
-                self.queued.insert(row.tenant.clone());
+                self.queued.insert(row.tenant.clone(), key);
                 self.tenants.push_back(row.tenant.clone());
                 true
             })
             .collect()
+    }
+
+    fn queued_due(&self) -> impl Iterator<Item = i64> {
+        let keys = self.queued.values().copied();
+        keys.filter(|key| *key < i64::MAX)
+    }
+
+    fn oldest(&self, due: &[Due]) -> Option<i64> {
+        let first = due.first().map(|row| row.key);
+        self.queued_due().chain(first).min()
+    }
+
+    fn lags(
+        &mut self,
+        now: Instant,
+        due: &[Due],
+        newest: Option<i64>,
+        minute: Duration,
+        hour: Duration,
+    ) -> Option<Duration> {
+        let oldest = self.oldest(due);
+        let newest = self.queued_due().chain(newest).max();
+        self.lag.at(now, oldest, newest, minute, hour)
     }
 
     fn filled(
@@ -943,6 +996,40 @@ impl Marks {
             return (0, 0, true);
         }
         (self.due.bound(now), self.later.bound(now), false)
+    }
+}
+
+impl Lag {
+    fn at(
+        &mut self,
+        now: Instant,
+        oldest: Option<i64>,
+        newest: Option<i64>,
+        minute: Duration,
+        hour: Duration,
+    ) -> Option<Duration> {
+        let Some(oldest) = oldest else {
+            *self = Self::default();
+            return None;
+        };
+        let Some((since, key)) = self.marker else {
+            self.marker = newest.map(|key| (now, key));
+            return None;
+        };
+        let waited = now.saturating_duration_since(since);
+        if oldest > key {
+            self.marker = None;
+            if waited < minute {
+                self.reported = None;
+            }
+            return None;
+        }
+        let said = |at| now.saturating_duration_since(at) < hour;
+        if waited < minute || self.reported.is_some_and(said) {
+            return None;
+        }
+        self.reported = Some(now);
+        Some(waited)
     }
 }
 
@@ -1512,6 +1599,142 @@ mod tests {
         assert_eq!(queue.tenants.len(), 500);
         assert_eq!(claimed.iter().filter(|claimed| **claimed).count(), 498);
         assert!(!claimed.last().copied().unwrap_or(true));
+    }
+
+    const MINUTE: Duration = Duration::from_mins(1);
+    const HOUR: Duration = Duration::from_hours(1);
+
+    fn lag_at(
+        lag: &mut Lag,
+        now: Instant,
+        oldest: impl Into<Option<i64>>,
+        newest: impl Into<Option<i64>>,
+    ) -> Option<u64> {
+        lag.at(now, oldest.into(), newest.into(), MINUTE, HOUR)
+            .map(|waited| waited.as_secs())
+    }
+
+    #[test]
+    fn a_signal_that_waits_a_minute_is_reported_once_and_again_each_hour() {
+        let start = Instant::now();
+        let mut lag = Lag::default();
+        assert_eq!(lag_at(&mut lag, start, 5, 9), None);
+        let nearly = start + MINUTE.saturating_sub(MS(1));
+        assert_eq!(lag_at(&mut lag, nearly, 9, 20), None);
+        assert_eq!(lag_at(&mut lag, start + MINUTE, 9, 20), Some(60));
+        let nearly = start + MINUTE + HOUR.saturating_sub(MS(1));
+        assert_eq!(lag_at(&mut lag, nearly, 9, 20), None);
+        assert_eq!(lag_at(&mut lag, start + MINUTE + HOUR, 9, 20), Some(3_660));
+    }
+
+    #[test]
+    fn a_steady_wait_over_a_minute_is_one_incident_with_a_report_each_hour() {
+        let start = Instant::now();
+        let second = |n: u32| start + Duration::from_secs(1) * n;
+        let mut lag = Lag::default();
+        let reports: Vec<u32> = (0..7_200)
+            .filter(|n| {
+                let newest = i64::from(*n);
+                lag_at(&mut lag, second(*n), (newest - 70).max(0), newest).is_some()
+            })
+            .collect();
+        assert_eq!(reports.len(), 2, "{reports:?}");
+        assert_eq!(reports[0], 60);
+        assert!((3_660..3_732).contains(&reports[1]), "{reports:?}");
+    }
+
+    #[test]
+    fn a_backlog_that_moves_all_the_time_is_reported_and_a_healthy_poller_never() {
+        let start = Instant::now();
+        let mut backlog = Lag::default();
+        let mut healthy = Lag::default();
+        for n in 0..400_i64 {
+            let now = start + MS(200) * u32::try_from(n).expect("a small number");
+            let moved = lag_at(&mut backlog, now, n * 10, 100_000);
+            assert_eq!(moved, (n == 300).then_some(60), "poll {n}");
+            assert_eq!(lag_at(&mut healthy, now, n * 10, n * 10 + 19), None);
+        }
+    }
+
+    #[test]
+    fn a_marker_passed_within_a_minute_or_an_empty_queue_ends_the_incident() {
+        let start = Instant::now();
+        let lagged = || {
+            let mut lag = Lag::default();
+            lag_at(&mut lag, start, 1, 1);
+            assert_eq!(lag_at(&mut lag, start + MINUTE, 1, 1), Some(60));
+            assert_eq!(lag_at(&mut lag, start + MINUTE, 2, 2), None);
+            lag
+        };
+        let after = |seconds| start + MINUTE + Duration::from_secs(seconds);
+
+        let mut goes_on = lagged();
+        lag_at(&mut goes_on, after(0), 2, 2);
+        assert_eq!(lag_at(&mut goes_on, after(60), 2, 2), None);
+        assert_eq!(lag_at(&mut goes_on, after(60), 3, 3), None);
+        lag_at(&mut goes_on, after(60), 3, 3);
+        assert_eq!(lag_at(&mut goes_on, after(120), 3, 3), None);
+
+        let mut passed = lagged();
+        lag_at(&mut passed, after(0), 2, 2);
+        lag_at(&mut passed, after(59), 3, 3);
+        lag_at(&mut passed, after(59), 3, 3);
+        assert_eq!(lag_at(&mut passed, after(119), 3, 3), Some(60));
+
+        let mut empty = lagged();
+        lag_at(&mut empty, after(0), 2, 2);
+        lag_at(&mut empty, after(60), None, None);
+        assert_eq!(lag_at(&mut empty, after(60), 3, 3), None);
+        assert_eq!(lag_at(&mut empty, after(120), 3, 3), Some(60));
+    }
+
+    #[test]
+    fn a_row_that_commits_late_under_a_marker_that_passed_waits_from_its_own_poll() {
+        let start = Instant::now();
+        let mut lag = Lag::default();
+        lag_at(&mut lag, start, 9, 9);
+        lag_at(&mut lag, start + MS(200), 12, 12);
+        let late = start + MINUTE;
+        assert_eq!(lag_at(&mut lag, late, 5, 20), None);
+        assert_eq!(lag_at(&mut lag, late + MS(200), 21, 21), None);
+        assert_eq!(lag.marker, None);
+    }
+
+    #[test]
+    fn the_oldest_signal_is_the_least_due_key_of_the_queue_and_of_the_page() {
+        let start = Instant::now();
+        let later = |key, tenant: &str| Due {
+            not_before: 7,
+            ..due(key, tenant)
+        };
+        let mut queue = Queue::default();
+        assert_eq!(queue.oldest(&[]), None);
+        queue.enqueue(&[later(1, "a")]);
+        assert_eq!(queue.oldest(&[]), None, "a scheduled signal never counts");
+        assert_eq!(queue.oldest(&[due(8, "in_no_queue")]), Some(8));
+        queue.enqueue(&[due(6, "a"), due(9, "a"), later(2, "a"), due(7, "b")]);
+        assert_eq!(queue.oldest(&[]), Some(6), "the page no longer has it");
+        assert_eq!(queue.oldest(&[due(3, "c")]), Some(3));
+
+        queue.polled = Some(start);
+        assert_eq!(queue.turn(start), Turn::Take("a".into()));
+        assert_eq!(queue.oldest(&[]), Some(7), "the visit of `a` took it");
+
+        queue.lag.at(start, Some(7), Some(7), MINUTE, HOUR);
+        queue.take_over(start + MINUTE);
+        assert_eq!(queue.oldest(&[]), None);
+        assert_eq!(queue.lag.marker, None);
+    }
+
+    #[test]
+    fn signals_that_wait_in_the_queue_alone_get_a_marker_and_lag_after_a_minute() {
+        let start = Instant::now();
+        let mut queue = Queue::default();
+        queue.enqueue(&[due(6, "a"), due(7, "b")]);
+        let mut lags = |now| queue.lags(now, &[], None, MINUTE, HOUR);
+        assert_eq!(lags(start), None);
+        assert_eq!(lags(start + MINUTE), Some(MINUTE));
+        assert_eq!(queue.lag.marker, Some((start, 7)));
     }
 
     #[test]
