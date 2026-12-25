@@ -96,8 +96,8 @@ async fn run_each(reactors: bool) -> laravel::Result<()> {
             }
             match part.ran.end {
                 Ended::Done | Ended::NoHead | Ended::Building => break,
-                Ended::Limits | Ended::Waits => {}
-                Ended::Held | Ended::Busy => busy = retried(busy, name)?,
+                Ended::Limits => {}
+                Ended::Held | Ended::Busy | Ended::Waits => busy = retried(busy, name)?,
                 Ended::Stopped => return Err(projector::stopped_at(name).await?.into()),
                 Ended::NewerRevision => {
                     return Err(laravel::Error::msg(format!(
