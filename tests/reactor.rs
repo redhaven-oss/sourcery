@@ -966,6 +966,32 @@ async fn a_reactor_gets_no_checkpoint_before_its_row_and_each_process_starts_it_
 }
 
 #[laravel::test]
+async fn a_start_that_the_database_refuses_is_an_error_and_the_next_tick_starts_the_reactor() {
+    deployed("reactor_refused", async |app| {
+        let poller = poller(&app).await;
+        let full = Arc::new(AtomicBool::new(true));
+        let disk = Arc::clone(&full);
+        db::manager().before_executing(move |query| {
+            let sql = query.sql.to_ascii_lowercase();
+            let starts = sql.starts_with("insert") && sql.contains("sourcery_reactors");
+            if starts && disk.load(Ordering::SeqCst) {
+                return Err(laravel::Error::msg("the disk is full"));
+            }
+            Ok(())
+        });
+        let error = poller.queue_reactions_at(Instant::now()).await;
+        let error = error.expect_err("the insert failed");
+        assert!(format!("{error:#}").contains("the disk is full"), "{error}");
+
+        full.store(false, Ordering::SeqCst);
+        poller.queue_reactions_at(Instant::now()).await?;
+        assert_eq!(db::table("sourcery_reactors").count().await?, 2);
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
 async fn only_the_holder_of_the_lease_queues_reactions() {
     deployed("reactor_lease", async |app| {
         let poller = poller(&app).await;
