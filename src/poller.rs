@@ -17,6 +17,7 @@ use laravel::foundation::{Host, ServiceProvider};
 use laravel::time::{Timestamp, ToSpan};
 
 use crate::build::{self, Builder, Job, Request};
+use crate::erase::erase;
 use crate::error::{Error, Reach};
 use crate::lease::{self, Lease, Plan, Step, Watch};
 use crate::order::{self, End, LIMITS, Limits, Positioned, SLOT};
@@ -138,12 +139,14 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// Each minute at most, the holder reports [`Error::RoundStopped`] for the rounds of a projector
 /// that ended in a lock wait, sat idle, or ran 20 seconds.
 ///
-/// It adds three commands. `sourcery:work` polls until it is stopped. `sourcery:restart <projector>
+/// It adds four commands. `sourcery:work` polls until it is stopped. `sourcery:restart <projector>
 /// [tenant]` enters the tenant through the tenancy package, clears the failure and the stop of the
 /// projector's checkpoint there, and signals the tenant, so that the next visit runs the projector.
 /// Without a tenant, it restarts the projector for no tenant. `sourcery:replay <projector>
 /// [--tenant=<id>]` asks for a replay of the projector for the tenant, or for each tenant that has a
-/// checkpoint, and the builder runs it, as the [crate docs](crate#replay) say.
+/// checkpoint, and the builder runs it, as the [crate docs](crate#replay) say. `sourcery:erase
+/// <person> --tenant=<id>` erases a person of the tenant, as
+/// [`personal::erase`](crate::personal::erase) does. With a tenancy package, it needs `--tenant`.
 pub struct SourceryServiceProvider;
 
 impl ServiceProvider for SourceryServiceProvider {
@@ -181,6 +184,7 @@ impl ServiceProvider for SourceryServiceProvider {
         app.commands().add::<Polling>();
         app.commands().add::<Restart>();
         app.commands().add::<Replay>();
+        app.commands().add::<Erase>();
     }
 
     async fn boot(&self, _: &Container) -> laravel::Result<()> {
@@ -289,6 +293,57 @@ impl Replay {
             "Asked for a replay of `{projector}` for {tenants} tenants; the background runs it, \
              and a tenant's tables keep their rows until its replay begins."
         ));
+        Ok(())
+    }
+}
+
+#[derive(clap::Parser)]
+#[command(
+    name = "sourcery:erase",
+    about = "Erases the personal data of a person, and closes the person for ever"
+)]
+struct Erase {
+    #[arg(help = "The ID of the person, as `Personal::new` got it")]
+    person: String,
+    #[arg(
+        long,
+        help = "The tenant's ID; `--tenant=` is no tenant, as is an application without a \
+                tenancy package"
+    )]
+    tenant: Option<String>,
+}
+
+#[laravel::console::command]
+impl Erase {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        let person = self.person;
+        if self.tenant.is_none() && tenant::has_a_tenancy_package() {
+            return Err(laravel::Error::msg(format!(
+                "each tenant has people of its own, so name the tenant, as in \
+                 `sourcery:erase {person} --tenant=acme`; `--tenant=` is no tenant"
+            )));
+        }
+        let tenant = self.tenant.unwrap_or_default();
+        let (reached, erased) = in_tenant(&tenant, erase(person.clone())).await;
+        match (reached?, erased) {
+            (Reached::Yes, Some(erased)) => erased?,
+            (Reached::Gone, _) => {
+                return Err(laravel::Error::msg(format!(
+                    "the tenancy package has no tenant `{tenant}`"
+                )));
+            }
+            _ => {
+                return Err(laravel::Error::msg(format!(
+                    "the tenancy package couldn't run work in the tenant `{tenant}` now; run \
+                     `sourcery:erase {person} --tenant={tenant}` again"
+                )));
+            }
+        }
+        console.line(if tenant.is_empty() {
+            format!("Erased the person `{person}` of no tenant.")
+        } else {
+            format!("Erased the person `{person}` of the tenant `{tenant}`.")
+        });
         Ok(())
     }
 }

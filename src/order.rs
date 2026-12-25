@@ -5,6 +5,7 @@ use laravel::str::Uuid;
 use laravel::time::Timestamp;
 
 use crate::error::{Error, Reach, Work};
+use crate::marker;
 use crate::stop;
 use crate::tenant::{self, COLUMN, EVENTS, HEADS, POSITIONS, Reached, Tenant, UNPOSITIONED};
 
@@ -557,6 +558,17 @@ pub(crate) async fn read_in(tenant: &str, after: i64, limit: u64) -> laravel::Re
             appended_at,
         });
     }
+    let last = ordered.last().map_or(after, |event| event.position);
+    let json = ordered.iter_mut().flat_map(|event| {
+        let position = event.position;
+        let both = [Some(&mut event.payload), event.metadata.as_mut()];
+        both.into_iter().flatten().map(move |json| (position, json))
+    });
+    let events = db::table(POSITIONS).filter(
+        col(at(COLUMN)).eq(tenant) & col(at("position")).gt(after) & col(at("position")).le(last),
+    );
+    let columns = [POSITIONS, "position", "event_id"];
+    migrated(marker::put_back(json.collect(), events, columns).await)?;
     Ok(ordered)
 }
 

@@ -5,12 +5,14 @@ use std::future::Future;
 use std::sync::Arc;
 
 use laravel::config::database::ConnectionConfig;
-use laravel::db::{self, Driver};
+use laravel::db::{self, DatabaseError, Driver, ErrorKind};
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
 use tokio::sync::{Barrier, Notify};
 
-use super::migrations;
+use redhaven_sourcery::Error;
+
+use super::{bounded, migrations};
 /// The database of one test: a database of its own on the server of `SOURCERY_TEST_DATABASE`, or
 /// a SQLite file.
 pub struct Deployment {
@@ -334,4 +336,110 @@ async fn mariadb_tables_locked_by(connection: i64) -> laravel::Result<Vec<(Strin
         return Ok(locked);
     }
     panic!("for 10 s, MariaDB's status left out the transaction of connection {connection}")
+}
+
+/// Each isolation level of the server of the tests, with the name of a database for `test`.
+pub fn levels() -> Vec<(&'static str, &'static str)> {
+    const MYSQL: [(&str, &str); 3] = [
+        (
+            "rc",
+            "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        ),
+        (
+            "rr",
+            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        ),
+        ("sr", "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE"),
+    ];
+    const MARIADB: [(&str, &str); 4] = [
+        (
+            "rc",
+            "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        ),
+        (
+            "rr",
+            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;SET SESSION innodb_snapshot_isolation = OFF",
+        ),
+        (
+            "si",
+            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;SET SESSION innodb_snapshot_isolation = ON",
+        ),
+        ("sr", "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE"),
+    ];
+    const POSTGRES: [(&str, &str); 3] = [
+        (
+            "rc",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        ),
+        (
+            "rr",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        ),
+        (
+            "sr",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        ),
+    ];
+    match std::env::var("SOURCERY_TEST_DATABASE") {
+        Ok(url) if url.starts_with("mariadb:") => MARIADB.to_vec(),
+        Ok(url) if url.starts_with("mysql:") => MYSQL.to_vec(),
+        Ok(_) => POSTGRES.to_vec(),
+        // SQLite has one writer, so no close runs beside an append.
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Whether `error` says that the work must run again from the start of its transaction.
+pub fn runs_again(error: &laravel::Error) -> bool {
+    let conflict = matches!(error.downcast_ref(), Some(Error::Conflict { .. }));
+    let server = error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error);
+    conflict
+        || server.is_some_and(|server| {
+            let kinds = [ErrorKind::SerializationFailure, ErrorKind::Deadlock];
+            kinds.contains(&server.kind) || server.to_string().contains("1020")
+        })
+}
+
+/// Waits until a transaction waits for a lock, or until `ended`: MariaDB's snapshot isolation ends
+/// a transaction with an error where the other levels wait. The report that `waiting_transactions`
+/// reads leaves out, on MySQL, a transaction that wrote nothing yet, such as an append at the lock
+/// of its person.
+pub async fn until_a_lock_waits_or(ended: impl Fn() -> bool) -> laravel::Result<()> {
+    let of_mysql = "SELECT COUNT(*) FROM performance_schema.data_locks \
+                    WHERE object_schema = DATABASE() AND lock_status = 'WAITING'";
+    for _ in 0..100_000 {
+        let waiting = if driver() == Driver::MySql {
+            let waiting = db::default_connection()?.query(of_mysql);
+            waiting.scalar::<i64>().await? > Some(0)
+        } else {
+            waiting_transactions().await? > 0
+        };
+        if waiting || ended() {
+            return Ok(());
+        }
+    }
+    panic!("no transaction waited for a lock, and none ended");
+}
+
+/// Runs `work` in `app`, on a thread of its own with a runtime of its own, and waits for it. A
+/// command calls it, which can't wait for a task. The wait blocks the caller's runtime, so the
+/// thread has the bound.
+pub fn on_another_thread(
+    app: &Application,
+    work: impl AsyncFnOnce() -> laravel::Result<()> + Send + 'static,
+) -> laravel::Result<()> {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(app.scope(async || {
+                let cause = "it waits for a lock of the work that waits for this thread";
+                bounded("the work of the thread", cause, work()).await
+            }))
+    })
+    .join()
+    .expect("the thread ends")
 }

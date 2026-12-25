@@ -1,5 +1,6 @@
 pub use inventory;
 
+use std::fmt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
@@ -12,13 +13,15 @@ use laravel::time::Timestamp;
 use serde::de::DeserializeOwned;
 
 use crate::error::{Cause, Error, Work};
-use crate::event::{self, EventSet};
+use crate::event::{self, Event, EventSet};
+use crate::marker;
 use crate::order::{self, Hold, LIMITS, Limits, Ordered};
 use crate::stop;
 use crate::tenant::{CHECKPOINTS, COLUMN, EVENTS, HEADS, POSITIONS, REACTIONS, Tenant};
 
 pub(crate) const REACTORS: &str = "sourcery_reactors";
 const FIRST_REVISION: i32 = 1;
+const NO_SHAPE: i32 = 0;
 const ASKED_TO_REPLAY: i32 = 0;
 const FIRST_PAGE: i64 = 200;
 const MOST_ATTEMPTS: u32 = 10;
@@ -38,7 +41,9 @@ const SQLITE_PRIMARY_CODE: i32 = 0xff;
 
 /// Where and when an event was recorded: what a read table needs beside the event itself. The
 /// handler of a projector or of a reactor gets it with each event.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Its `Debug` shows the metadata, and of a [`Personal`](crate::Personal) in it only the person.
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Recorded {
     /// The event's ID: a UUID of version 7.
@@ -78,6 +83,23 @@ impl Recorded {
     }
 }
 
+impl fmt::Debug for Recorded {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let metadata = self.metadata.as_ref().map(marker::without_values);
+        formatter
+            .debug_struct("Recorded")
+            .field("id", &self.id)
+            .field("tenant", &self.tenant)
+            .field("aggregate", &self.aggregate)
+            .field("stream_id", &self.stream_id)
+            .field("version", &self.version)
+            .field("position", &self.position)
+            .field("appended_at", &self.appended_at)
+            .field("metadata", &metadata)
+            .finish()
+    }
+}
+
 /// The handler of a projector at work on one event.
 pub type Handling<'a> = Pin<Box<dyn Future<Output = laravel::Result<()>> + Send + 'a>>;
 
@@ -102,6 +124,10 @@ pub type Handle = for<'a> fn(&str, i32, serde_json::Value, &'a Recorded) -> Hand
 /// projector's tables.
 pub type Clear = for<'a> fn(&'a str) -> Handling<'a>;
 
+/// The `erase` of a projector, as `#[projector]` writes it: it deletes the data of a person of a
+/// tenant from the projector's tables. It takes the tenant, then the person.
+pub type Erase = for<'a> fn(&'a str, &'a str) -> Handling<'a>;
+
 /// A projector of the program, as `#[projector]` submits it at link time.
 #[derive(Debug)]
 pub struct Projector {
@@ -110,6 +136,7 @@ pub struct Projector {
     at: &'static str,
     revision: i32,
     clear: Option<Clear>,
+    erase: Option<Erase>,
     reacts: Option<&'static [&'static str]>,
 }
 
@@ -124,6 +151,7 @@ impl Projector {
             at,
             revision: FIRST_REVISION,
             clear: None,
+            erase: None,
             reacts: None,
         }
     }
@@ -145,8 +173,33 @@ impl Projector {
         self
     }
 
+    /// The projector whose tables `erase` cleans when a person is erased.
+    #[must_use]
+    pub const fn erases(mut self, erase: Erase) -> Self {
+        self.erase = Some(erase);
+        self
+    }
+
     pub(crate) const fn name(&self) -> &'static str {
         self.name
+    }
+
+    pub(crate) fn names(&self, event: &str) -> bool {
+        let recorded = Recorded {
+            id: Uuid::nil(),
+            tenant: String::new(),
+            aggregate: String::new(),
+            stream_id: String::new(),
+            version: 0,
+            position: 0,
+            appended_at: laravel::now().timestamp(),
+            metadata: None,
+        };
+        (self.handle)(event, NO_SHAPE, serde_json::Value::Null, &recorded).is_some()
+    }
+
+    pub(crate) const fn can_be_cleaned(&self) -> bool {
+        self.erase.is_some() || self.clear.is_some() || self.is_a_reactor()
     }
 
     pub(crate) const fn revision(&self) -> i32 {
@@ -159,6 +212,66 @@ impl Projector {
 }
 
 inventory::collect!(Projector);
+
+/// The `redact` of an event: it blanks the values of a person in a stored payload.
+pub type Redact = fn(&str, &mut serde_json::Value);
+
+/// The `redact` of an event's struct, as `#[derive(Event)]` submits it at link time.
+#[derive(Debug)]
+pub struct Redaction {
+    event: &'static str,
+    shape: i32,
+    redact: Redact,
+    reads: fn(serde_json::Value) -> bool,
+}
+
+impl Redaction {
+    /// The `redact` of the struct `E`, for the stored events of its shape.
+    #[must_use]
+    pub const fn of<E: Event>(redact: Redact) -> Self {
+        Self {
+            event: E::NAME,
+            shape: E::SHAPE,
+            redact,
+            reads: |payload| serde_json::from_value::<E>(payload).is_ok(),
+        }
+    }
+
+    pub(crate) const fn event(&self) -> &'static str {
+        self.event
+    }
+
+    pub(crate) const fn shape(&self) -> i32 {
+        self.shape
+    }
+
+    pub(crate) fn changed(
+        &self,
+        person: &str,
+        id: Uuid,
+        stored: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>, Error> {
+        let mut payload = stored.clone();
+        (self.redact)(person, &mut payload);
+        if payload == *stored {
+            return Ok(None);
+        }
+        if (self.reads)(payload.clone()) {
+            return Ok(Some(payload));
+        }
+        Err(Error::InvalidRedaction {
+            event: self.event,
+            shape: self.shape,
+            id,
+        })
+    }
+}
+
+inventory::collect!(Redaction);
+
+pub(crate) fn redactions() -> impl Iterator<Item = &'static Redaction> {
+    inventory::iter::<Redaction>.into_iter()
+}
 
 /// What the handler of a projector or of a reactor returns: `laravel::Result<()>`.
 ///
@@ -366,9 +479,11 @@ pub(crate) struct Part {
     pub(crate) cause: Option<(Cause, i64)>,
 }
 
+type At = (i64, Option<i64>);
+
 #[derive(Default)]
 struct Seen {
-    start: Option<i64>,
+    start: Option<At>,
     failed: Option<u64>,
     replays: bool,
     hold: Hold,
@@ -703,10 +818,11 @@ async fn round(
                 let cut = cut || (unknown.is_some() && stop::takes_no_more_events());
                 if !cut {
                     if let Some(failure) = failure {
-                        return failure.record(projector, tenant, position, moved).await;
+                        let at = (position, None);
+                        return failure.record(projector, tenant, at, moved).await;
                     }
                     if unknown.is_some() && handled == 1 && moved < events {
-                        expected = Some(position);
+                        expected = Some((position, None));
                         continue;
                     }
                 }
@@ -748,7 +864,7 @@ async fn round(
                 limit = 1;
                 expected = Some(start);
                 failure = None;
-                unknown = Some((start, bounded(&failed.error.to_string())));
+                unknown = Some((start.0, bounded(&failed.error.to_string())));
             }
             _ => {
                 let text = bounded(&failed.error.to_string());
@@ -761,7 +877,7 @@ async fn round(
                     }
                 );
                 if held && seen.failed.is_none() && !stop {
-                    unknown_commit(projector, tenant, start, text);
+                    unknown_commit(projector, tenant, start.0, text);
                 }
                 return Ok(round);
             }
@@ -797,17 +913,17 @@ impl Failed {
         self,
         projector: &Projector,
         tenant: &str,
-        position: i64,
+        at: At,
         events: u64,
     ) -> laravel::Result<Round> {
         let failure = self.error.to_string();
-        let (end, wait) = record(projector, tenant, position, failure, self.stops).await?;
+        let (end, wait) = record(projector, tenant, at, failure, self.stops).await?;
         Ok(Round::Ended {
             events,
             end,
             wait,
             failure: Some(self.error),
-            cause: counted_at(self.cause, end, position),
+            cause: counted_at(self.cause, end, at.0),
         })
     }
 }
@@ -816,7 +932,7 @@ async fn round_of(
     projector: &Projector,
     tenant: &str,
     events: u64,
-    expected: Option<i64>,
+    expected: Option<At>,
     lane: Lane,
     seen: &mut Seen,
 ) -> laravel::Result<Batch> {
@@ -865,10 +981,11 @@ async fn round_of(
             checkpoint.clock,
         )));
     }
-    if expected.is_some_and(|expected| expected != start || replays) {
+    let at = (start, checkpoint.next_attempt_at);
+    if expected.is_some_and(|expected| expected != at || replays) {
         return Ok(Batch::Ended(Ended::Held));
     }
-    seen.start = Some(start);
+    seen.start = Some(at);
     seen.replays = replays;
     stop::at_checkpoint(start, checkpoint.attempts);
     let batch = order::read_in(tenant, start, events).await?;
@@ -1052,12 +1169,65 @@ async fn handle(projector: &Projector, tenant: &str, ordered: Ordered) -> larave
     .await
 }
 
+pub(crate) async fn clean(
+    projector: &'static Projector,
+    tenant: &str,
+    person: &str,
+) -> laravel::Result<()> {
+    let checkpoint = lock(tenant, projector, true).await?;
+    if checkpoint
+        .as_ref()
+        .is_some_and(|checkpoint| checkpoint.newer)
+    {
+        return Err(Error::NewerProjector {
+            projector: projector.name,
+        }
+        .into());
+    }
+    let clear = projector.clear.filter(|_| projector.erase.is_none());
+    if let Some(erase) = projector.erase {
+        unwound(erase(tenant, person), |message| {
+            panicked("erase", projector, &message)
+        })
+        .await?;
+    } else if let Some(clear) = clear {
+        cleared_by(clear, projector, tenant).await?;
+    }
+    let Some(checkpoint) = checkpoint else {
+        return Ok(());
+    };
+    let unlike_a_round_before = checkpoint.next_attempt_at.unwrap_or(0) + 1;
+    let mut cleaned = values! {
+        attempts: i32::try_from(checkpoint.attempts)?,
+        last_error: None::<String>,
+        stopped: checkpoint.stopped,
+        failed_revision: projector.revision,
+    };
+    if clear.is_some() {
+        cleaned = without_a_failure()
+            .set("position", 0_i64)
+            .set("event_id", None::<Uuid>)
+            .set("revision", projector.revision)
+            .set("failed_revision", projector.revision)
+            .set("building_since", checkpoint.clock);
+    }
+    db::table(CHECKPOINTS)
+        .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name))
+        .update(cleaned.set("next_attempt_at", unlike_a_round_before))
+        .await?;
+    Ok(())
+}
+
+fn panicked(what: &str, projector: &Projector, message: &str) -> laravel::Error {
+    laravel::Error::msg(format!(
+        "the `{what}` of the projector `{}` panicked: {message}",
+        projector.name
+    ))
+}
+
 async fn cleared_by(clear: Clear, projector: &Projector, tenant: &str) -> laravel::Result<()> {
     unwound(clear(tenant), |message| {
-        laravel::Error::msg(format!(
-            "the `clear` of the projector `{}` panicked: {message}",
-            projector.name
-        ))
+        panicked("clear", projector, &message)
     })
     .await
 }
@@ -1189,13 +1359,13 @@ async fn record_here(
 ) -> laravel::Result<(Ended, i64)> {
     let projector = find(projector)?;
     let tenant = Tenant::current(Work::Projector(projector.name))?;
-    record(projector, tenant.as_str(), position, failure, stops).await
+    record(projector, tenant.as_str(), (position, None), failure, stops).await
 }
 
 async fn record(
     projector: &Projector,
     tenant: &str,
-    after: i64,
+    (after, next_attempt_at): At,
     failure: String,
     stops: Stops,
 ) -> laravel::Result<(Ended, i64)> {
@@ -1210,7 +1380,8 @@ async fn record(
         if checkpoint.stopped {
             return Ok(((Ended::Stopped, 0), None));
         }
-        if checkpoint.newer || checkpoint.position != after {
+        let changed = !waits && checkpoint.next_attempt_at != next_attempt_at;
+        if checkpoint.newer || checkpoint.position != after || changed {
             return Ok(((Ended::Held, 0), None));
         }
         let attempts = checkpoint.attempts + 1;

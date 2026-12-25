@@ -10,6 +10,8 @@ pub enum Work {
     Projector(&'static str),
     /// A step of the order of a tenant's events.
     Order,
+    /// The [erasure of a person](crate::personal::erase).
+    Erasure,
 }
 
 impl std::fmt::Display for Work {
@@ -20,6 +22,7 @@ impl std::fmt::Display for Work {
                 write!(formatter, "the run of the projector `{projector}`")
             }
             Self::Order => formatter.write_str("the step of the order"),
+            Self::Erasure => formatter.write_str("the erasure of a person"),
         }
     }
 }
@@ -210,16 +213,20 @@ pub enum Error {
         /// The shape of the event's payload.
         shape: i32,
     },
-    /// The database lacks the columns of [`add_event_details!`](crate::add_event_details), or the
-    /// tables of [`add_reactions_and_snapshots!`](crate::add_reactions_and_snapshots). It counts no
-    /// attempt of a projector or of a reactor.
+    /// The database lacks the columns of [`add_event_details!`](crate::add_event_details), the
+    /// tables of [`add_reactions_and_snapshots!`](crate::add_reactions_and_snapshots), or, for an
+    /// event with a [`Personal`](crate::Personal), the tables of
+    /// [`add_personal_values!`](crate::add_personal_values). It counts no attempt of a projector or
+    /// of a reactor.
     #[error(
         "the database lacks columns or tables that this version of Sourcery needs; add the one of \
          these migrations that the application lacks, each in a file of its own, then run `laravel \
          migrate`: `redhaven_sourcery::add_event_details!();`, such as \
          `database/migrations/2026_12_24_000000_add_sourcery_event_details.rs`, and \
          `redhaven_sourcery::add_reactions_and_snapshots!();`, such as \
-         `database/migrations/2026_12_25_000000_add_sourcery_reactions_and_snapshots.rs`"
+         `database/migrations/2026_12_25_000000_add_sourcery_reactions_and_snapshots.rs`, and, for \
+         events with a `Personal`, `redhaven_sourcery::add_personal_values!();`, such as \
+         `database/migrations/2026_12_26_000000_add_sourcery_personal_values.rs`"
     )]
     NotMigrated,
     /// The state of an aggregate isn't the same after it is written as JSON and read back, so
@@ -236,7 +243,9 @@ pub enum Error {
         /// The stored name of the aggregate.
         aggregate: &'static str,
     },
-    /// An event's struct doesn't serialize to JSON, so the event has no payload to append.
+    /// An event's struct doesn't serialize to JSON, so the event has no payload to append. Or it
+    /// holds a [`Personal`](crate::Personal) whose person has an invalid ID, or whose value would
+    /// stay in the event.
     #[error(
         "the event `{event}` of `{aggregate}` doesn't serialize to JSON: {source}; give its struct \
          a `Serialize` that writes JSON, with text as the keys of each map"
@@ -249,8 +258,84 @@ pub enum Error {
         /// The error of the serialization.
         source: serde_json::Error,
     },
-    /// A value of [`metadata::add`](crate::metadata::add) doesn't serialize to JSON, so no event
-    /// carries it. Sourcery reports it through `laravel::report`.
+    /// An append holds a value of a person who is erased, so nothing was appended. A value of the
+    /// person in the metadata alone never gives this error: the append drops it.
+    #[error(
+        "the person `{person}` is erased, and an event holds a new value of the person, so nothing \
+         was appended; let the command return no `Personal` with a value of the person, or give a \
+         person who comes back a new ID"
+    )]
+    #[status(409)]
+    PersonErased {
+        /// The person's ID.
+        person: String,
+    },
+    /// The ID of a person to erase is empty, has more than 128 characters, or has an `@`. No
+    /// [`Personal`](crate::Personal) has such an ID. The message leaves the ID out.
+    #[error(
+        "the ID of the person to erase has {length} characters, or an `@`, and it has 1 to 128 \
+         characters and no `@`; erase the person by the ID that `Personal::new` got, such as the \
+         key of the person's row"
+    )]
+    #[status(422)]
+    InvalidPerson {
+        /// The number of characters of the ID.
+        length: usize,
+    },
+    /// The [erasure of a person](crate::personal::erase) ran inside a transaction.
+    ///
+    /// The erasure is many transactions, and each commits before the next one starts.
+    #[error(
+        "the erasure of a person ran inside a transaction; run it outside each transaction, so \
+         that each of its steps commits before the next"
+    )]
+    ErasureInTransaction,
+    /// A projector handles an event type that holds data of a person to erase, and it has neither
+    /// `erase` nor `clear`. So Sourcery can't clean its tables, and the erasure stopped.
+    #[error(
+        "the projector `{projector}` handles the event `{event}`, which holds data of the person, \
+         and it has no `erase` and no `clear`, so the person's data would stay in its tables; \
+         write an `async fn forget(tenant: &str, person: &str) -> laravel::Result<()>` that \
+         deletes the person's data from its tables, name it, as in `#[projector(name = \
+         \"{projector}\", erase = forget)]`, then erase the person again"
+    )]
+    NoErase {
+        /// The stored name of the projector.
+        projector: &'static str,
+        /// The stored name of the event.
+        event: String,
+    },
+    /// The checkpoint of a projector is of a newer version of the program than the one that erases a
+    /// person. So this version doesn't know the projector's tables, and the erasure stopped.
+    #[error(
+        "the checkpoint of the projector `{projector}` is of a newer version of the program, so \
+         this version can't erase a person from its tables; finish the deploy, then erase the \
+         person again with the newer version"
+    )]
+    NewerProjector {
+        /// The stored name of the projector.
+        projector: &'static str,
+    },
+    /// The `redact` of an event gave a payload that doesn't deserialize into the event's struct. The
+    /// event stays as it is, and the erasure stopped. The message leaves the error of the
+    /// deserialization out, because it can quote the payload.
+    #[error(
+        "the `redact` of the event `{event}` of shape {shape} gave a payload that doesn't \
+         deserialize into its struct, for the event with the ID {id}; the event stays \
+         as it is; let the `redact` write a value of the type of the field, such as an empty \
+         text, then erase the person again"
+    )]
+    InvalidRedaction {
+        /// The stored name of the event.
+        event: &'static str,
+        /// The shape of the event's payload.
+        shape: i32,
+        /// The event's ID.
+        id: laravel::str::Uuid,
+    },
+    /// A value of [`metadata::add`](crate::metadata::add) doesn't serialize to JSON, or holds a
+    /// [`Personal`](crate::Personal) that an event can't hold, so no event carries it. Sourcery
+    /// reports it through `laravel::report`.
     #[error(
         "the metadata `{key}` doesn't serialize to JSON: {source}, so no event carries it; add a \
          value that serializes to JSON, with text as the keys of each map"
@@ -733,6 +818,7 @@ fn unreachable(tenant: &str, reach: Reach, work: Work) -> String {
     };
     let nothing = match work {
         Work::Stream(_) => "nothing was appended".to_owned(),
+        Work::Erasure => "the erasure of the person stopped before its end".to_owned(),
         work => format!("{work} changed nothing"),
     };
     format!("the tenant `{tenant}` {held}; {nothing}")

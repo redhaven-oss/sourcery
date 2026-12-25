@@ -68,6 +68,25 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
         "It reads one row of `sourcery_snapshots`, without a lock, and only for an aggregate with \
          snapshots. No statement of the step reads or locks that table.",
     ),
+    (
+        "marker::put_back",
+        "It reads rows of `sourcery_personal_values`, and which of their people are erased, without a \
+         lock, and only for events that refer to them. The values commit with their event, and no \
+         statement of the step reads or locks those tables.",
+    ),
+    (
+        "marker::admit",
+        "It sends no statement for an append without a personal value. Else it locks the rows of the \
+         append's people in `sourcery_people`, or inserts them, before the append locks another row. \
+         The delete of a tenant deletes that table before the tables that an append writes, so it \
+         waits for the append there and holds nothing that the append needs. No statement of the \
+         step reads or locks that table.",
+    ),
+    (
+        "marker::add",
+        "It inserts new rows of `sourcery_personal_values`, with the new events' IDs in the key, so \
+         it waits on no other append. No statement of the step reads or locks that table.",
+    ),
 ];
 
 /// What the model takes of each statement: what it locks, what it waits for, and what it sees,
@@ -294,7 +313,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "round_of",
         ],
     ),
-    ("order::read_in", &["get"]),
+    ("order::read_in", &["get", "put_back"]),
     ("order::remove", &["statement", "delete"]),
     ("order::round", &["transaction(round_of)", "round_of"]),
     (
@@ -313,7 +332,7 @@ const AWAITS: &[(&str, &[&str])] = &[
     ),
     (
         "store::Stream::decide",
-        &["load", "insert", "add", "signal"],
+        &["load", "admit", "insert", "add", "add", "signal"],
     ),
     (
         "store::Stream::execute",
@@ -327,7 +346,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "save",
         ],
     ),
-    ("store::Stream::load", &["find", "get"]),
+    ("store::Stream::load", &["find", "get", "put_back"]),
 ];
 
 /// The SQL of each statement of a step, as the database gets it: in lower case, without quotes

@@ -17,6 +17,8 @@ pub(crate) const HEADS: &str = "sourcery_heads";
 pub(crate) const CHECKPOINTS: &str = "sourcery_checkpoints";
 pub(crate) const REACTIONS: &str = "sourcery_reactions";
 pub(crate) const SNAPSHOTS: &str = "sourcery_snapshots";
+pub(crate) const PEOPLE: &str = "sourcery_people";
+pub(crate) const PERSONAL_VALUES: &str = "sourcery_personal_values";
 pub(crate) const COLUMN: &str = "tenant_id";
 const LONGEST_ID: usize = 63;
 
@@ -37,6 +39,8 @@ redhaven_tenant_contract::tenant_table!(TenantTable::new(HEADS, COLUMN).locked_f
 redhaven_tenant_contract::tenant_table!(TenantTable::new(CHECKPOINTS, COLUMN).locked_first());
 redhaven_tenant_contract::tenant_table!(TenantTable::new(REACTIONS, COLUMN));
 redhaven_tenant_contract::tenant_table!(TenantTable::new(SNAPSHOTS, COLUMN));
+redhaven_tenant_contract::tenant_table!(TenantTable::new(PEOPLE, COLUMN).locked_first());
+redhaven_tenant_contract::tenant_table!(TenantTable::new(PERSONAL_VALUES, COLUMN));
 
 pub(crate) struct Tenant(Option<Id>);
 
@@ -75,6 +79,10 @@ pub(crate) fn one_database(tenant: &str, found: Option<String>) -> Result<(), Er
         }),
         None => Ok(()),
     }
+}
+
+pub(crate) fn has_a_tenancy_package() -> bool {
+    redhaven_tenant_contract::tenancy().is_some()
 }
 
 pub(crate) fn own_database() -> Option<String> {

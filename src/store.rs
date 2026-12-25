@@ -9,6 +9,7 @@ use laravel::str::Uuid;
 use crate::aggregate::{Aggregate, Named};
 use crate::error::{Error, Work};
 use crate::event::{self, EventSet};
+use crate::marker::{self, Values};
 use crate::metadata;
 use crate::order::{self, Hold, still_open};
 use crate::snapshot::{self, Found, Unsaved};
@@ -30,7 +31,9 @@ const PAUSE_MICROSECONDS: u64 = 4_000;
 /// redhaven_sourcery::create_tables!();
 /// ```
 ///
-/// `sourcery_events` holds one row for each event, and Sourcery never changes or deletes a row:
+/// `sourcery_events` holds one row for each event. Sourcery never deletes a row. It changes only the
+/// `payload`, and only with a [`redact`](crate::Event#older-events-with-personal-data) of the
+/// application:
 ///
 /// | Column | Holds |
 /// | --- | --- |
@@ -98,7 +101,8 @@ const PAUSE_MICROSECONDS: u64 = 4_000;
 /// of its own, for a new migration file, and leaves this one as it is. So a migration that ran
 /// never changes what it means. [`add_event_details!`](crate::add_event_details) and
 /// [`add_reactions_and_snapshots!`](crate::add_reactions_and_snapshots) are such macros, and each
-/// application runs them too.
+/// application runs them too. [`add_personal_values!`](crate::add_personal_values) is one for an
+/// application with [personal data](crate#personal-data).
 #[macro_export]
 macro_rules! create_tables {
     () => {
@@ -298,7 +302,7 @@ macro_rules! add_event_details {
 /// | `stream_id` | The stream's ID, of 255 characters at most |
 /// | `version` | The version of the last event in the state |
 /// | `build` | The build of the program that saved the state, of 64 characters at most |
-/// | `state` | The state, as the text of the JSON that the program wrote. No database changes it |
+/// | `state` | The state, as the text of the JSON that the program wrote. No database changes it. Empty after an erasure of a person of the stream |
 ///
 /// Its primary key is `tenant_id`, `aggregate`, and `stream_id`. The [crate docs](crate#snapshots)
 /// say when Sourcery saves a state.
@@ -356,6 +360,89 @@ macro_rules! add_reactions_and_snapshots {
                     exactly(table.long_text("state"));
 
                     table.primary(["tenant_id", "aggregate", "stream_id"]);
+                })
+                .await
+        }
+    };
+}
+
+/// Defines a migration's `migrate` function that creates the tables of the personal values.
+///
+/// An application needs it before its first [`Personal`](crate::Personal). Put the macro alone in a
+/// migration file of the application, beside the ones of [`create_tables!`](crate::create_tables),
+/// [`add_event_details!`](crate::add_event_details) and
+/// [`add_reactions_and_snapshots!`](crate::add_reactions_and_snapshots), with a later date in its
+/// name:
+///
+/// ```no_run
+/// // database/migrations/2026_12_26_000000_add_sourcery_personal_values.rs
+/// redhaven_sourcery::add_personal_values!();
+/// ```
+///
+/// An application without a `Personal` works without the tables. With one,
+/// an append and a read of its event return [`Error::NotMigrated`](crate::Error::NotMigrated)
+/// until the migration ran. The migration changes no table that is there.
+///
+/// `sourcery_people` holds one row for each person who had a personal value, or was erased:
+///
+/// | Column | Holds |
+/// | --- | --- |
+/// | `tenant_id` | The ID of the tenant |
+/// | `person` | The person's ID, of 128 characters at most |
+/// | `erased_at` | When the person was erased, or none. Sourcery stores no value of a person with a time |
+///
+/// Its primary key is `tenant_id` and `person`. `sourcery_personal_values` holds one row for each
+/// person in each event:
+///
+/// | Column | Holds |
+/// | --- | --- |
+/// | `tenant_id` | The ID of the event's tenant |
+/// | `person` | The person's ID |
+/// | `event_id` | The event's ID |
+/// | `data` | The person's values of the event, as the text of a JSON array. No database changes it |
+///
+/// Its primary key is `tenant_id`, `person`, and `event_id`. The index
+/// `sourcery_personal_values_event` on `tenant_id` and `event_id` finds the values of an event.
+///
+/// Each `tenant_id` has 63 characters at most, and is empty for no tenant. Each text column
+/// compares each character exactly. Sourcery names both tables to the tenancy package, which
+/// deletes the rows of a tenant that it deletes.
+#[macro_export]
+macro_rules! add_personal_values {
+    () => {
+        pub async fn migrate(tx: &mut ::laravel::db::Transaction<'_>) -> ::laravel::Result<()> {
+            let exact = match tx.driver() {
+                ::laravel::db::Driver::MySql => ::core::option::Option::Some("utf8mb4_0900_bin"),
+                ::laravel::db::Driver::MariaDb => ::core::option::Option::Some("utf8mb4_nopad_bin"),
+                _ => ::core::option::Option::None,
+            };
+            let exactly = |column: &mut ::laravel::db::schema::ColumnDefinition| {
+                if let ::core::option::Option::Some(collation) = exact {
+                    column.collation(collation);
+                }
+            };
+            tx.schema()
+                .create("sourcery_people", |table| {
+                    table.charset("utf8mb4");
+                    exactly(table.string("tenant_id").length(63));
+                    exactly(table.string("person").length(128));
+                    table.timestamp("erased_at").nullable();
+
+                    table.primary(["tenant_id", "person"]);
+                })
+                .await?;
+            tx.schema()
+                .create("sourcery_personal_values", |table| {
+                    table.charset("utf8mb4");
+                    exactly(table.string("tenant_id").length(63));
+                    exactly(table.string("person").length(128));
+                    table.uuid("event_id");
+                    exactly(table.long_text("data"));
+
+                    table.primary(["tenant_id", "person", "event_id"]);
+                    table
+                        .index(["tenant_id", "event_id"])
+                        .name("sourcery_personal_values_event");
                 })
                 .await
         }
@@ -508,6 +595,11 @@ impl<A: Aggregate> Stream<A> {
     /// Each event carries the values of [`metadata::add`](crate::metadata::add), as they are when it
     /// is appended.
     ///
+    /// An append of a [`Personal`](crate::Personal) of an erased person appends nothing. The command
+    /// can have copied the value from the state, so `execute` runs it again, as after a conflict,
+    /// and then returns [`Error::PersonErased`]. Inside a transaction of the caller, it returns the
+    /// error at once.
+    ///
     /// The last statement of an append is the tenancy package's hold, through
     /// `redhaven-tenant-contract`. It lets the append commit while the tenant is there and no
     /// delete or create holds it. Then a delete of the tenant removes what commits. Else `execute`
@@ -525,7 +617,8 @@ impl<A: Aggregate> Stream<A> {
     /// [`Error::InvalidName`], [`Error::InvalidId`],
     /// an error of the tenant, such as [`Error::Outside`] or [`Error::OtherConnection`],
     /// [`Error::UnknownEvent`], [`Error::NewerShape`], [`Error::InvalidEvent`],
-    /// [`Error::InvalidPayload`], [`Error::NotMigrated`], or the database's error.
+    /// [`Error::InvalidPayload`], [`Error::PersonErased`], [`Error::NotMigrated`], or the database's
+    /// error.
     pub async fn execute<E>(
         &self,
         command: impl Fn(&A) -> Result<Vec<A::Event>, E>,
@@ -567,7 +660,11 @@ impl<A: Aggregate> Stream<A> {
                     return Err(error);
                 }
                 Err(error) if !owned && hold.conflict() => return Err(error),
-                Err(error) if owned && attempt < ATTEMPTS && another_writer_won(&error) => {
+                Err(error)
+                    if owned
+                        && attempt < ATTEMPTS
+                        && (another_writer_won(&error) || refused_a_value(&error)) =>
+                {
                     if still_open(&error) {
                         laravel::task::sleep(pause(attempt, random())).await;
                     }
@@ -629,7 +726,17 @@ impl<A: Aggregate> Stream<A> {
             .use_write_connection()
             .get()
             .await;
-        let rows: Vec<Row> = order::migrated(rows)?;
+        let mut rows: Vec<Row> = order::migrated(rows)?;
+        let json = rows.iter_mut().map(|row| (row.version, &mut row.payload));
+        let of = |column: &str| format!("{EVENTS}.{column}");
+        let same_events = db::table(EVENTS).filter(
+            col(of(COLUMN)).eq(tenant.as_str())
+                & col(of("aggregate")).eq(A::NAME)
+                & col(of("stream_id")).eq(self.id.as_str())
+                & col(of("version")).gt(found.version),
+        );
+        let columns = [EVENTS, "version", "id"];
+        order::migrated(marker::put_back(json.collect(), same_events, columns).await)?;
         let version = rows.last().map_or(found.version, |row| row.version);
         let last = rows.last().and_then(|row| row.id);
         let mut events = Vec::with_capacity(rows.len());
@@ -716,15 +823,28 @@ impl<A: Aggregate> Stream<A> {
             return Ok(false);
         }
         let appended_at = laravel::now().timestamp();
-        let metadata = metadata::of_an_append();
-        let mut rows = Vec::with_capacity(events.len());
-        let mut ids = Vec::with_capacity(events.len());
-        for (version, event) in (loaded.version + 1..).zip(&events) {
-            let payload = event.payload().map_err(|source| Error::InvalidEvent {
+        let mut metadata = metadata::of_an_append();
+        let mut of_metadata = Values::new();
+        marker::take_out(&mut metadata, &mut of_metadata);
+        let mut of_events = vec![of_metadata.clone(); events.len()];
+        let mut payloads = Vec::with_capacity(events.len());
+        for (event, values) in events.iter().zip(&mut of_events) {
+            let payload = marker::json(|| event.payload());
+            let mut payload = payload.map_err(|source| Error::InvalidEvent {
                 aggregate: A::NAME,
                 event: event.name(),
                 source,
             })?;
+            marker::take_out(&mut payload, values);
+            payloads.push(payload);
+        }
+        let admitted =
+            marker::admit(tenant.as_str(), &mut metadata, &of_metadata, &mut of_events).await;
+        order::migrated(admitted)?;
+        let mut rows = Vec::with_capacity(events.len());
+        let mut ids = Vec::with_capacity(events.len());
+        let versions = loaded.version + 1..;
+        for ((version, event), payload) in versions.zip(&events).zip(payloads) {
             let id = laravel::str::uuid7();
             ids.push(id);
             rows.push(values! {
@@ -741,6 +861,8 @@ impl<A: Aggregate> Stream<A> {
             });
         }
         db::table(EVENTS).insert(rows).await?;
+        let values = ids.iter().copied().zip(of_events);
+        order::migrated(marker::add(tenant.as_str(), values).await)?;
         added.store(true, Ordering::Relaxed);
         order::add(tenant, &ids).await?;
         added.store(false, Ordering::Relaxed);
@@ -758,6 +880,10 @@ fn another_writer_won(error: &laravel::Error) -> bool {
                 ErrorKind::Deadlock | ErrorKind::SerializationFailure
             )
         })
+}
+
+fn refused_a_value(error: &laravel::Error) -> bool {
+    matches!(error.downcast_ref(), Some(Error::PersonErased { .. }))
 }
 
 fn appended_first(error: &laravel::Error) -> bool {

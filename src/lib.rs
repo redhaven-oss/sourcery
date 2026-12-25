@@ -10,12 +10,14 @@
 //! commands.
 //!
 //! Stored events never change, and the struct of an event can. Sourcery converts an old event to
-//! today's struct each time it reads it. [`Event`] says how a struct changes.
+//! today's struct each time it reads it. [`Event`] says how a struct changes. One thing changes a
+//! stored event: the `redact` that you write for the [erasure of a person](#erase-a-person).
 //!
 //! The database keeps each stream, in the table `sourcery_events`. A migration of the application
 //! creates Sourcery's tables with [`create_tables!`], on the database that the migration runs on. A
 //! second migration adds columns to them with [`add_event_details!`]. A third one creates the tables
-//! of the reactions and the snapshots with [`add_reactions_and_snapshots!`].
+//! of the reactions and the snapshots with [`add_reactions_and_snapshots!`]. An application with
+//! [personal data](#personal-data) adds [`add_personal_values!`].
 //! Add [`SourceryServiceProvider`] to the application's providers. Its own migration creates the
 //! tables of the poller, and it runs the step, the projectors, and the reactors in the background.
 //! [`stream`] names a stream. Its [`state`](Stream::state) reads the events, and
@@ -577,7 +579,8 @@
 //!   own. So is a process on Linux that can't read the file, and Sourcery reports that once.
 //! - A deletion of each row of `sourcery_snapshots` is always safe, at any time.
 //! - Whoever changes stored events by hand deletes the snapshot of their stream too. Sourcery
-//!   itself never changes an event.
+//!   itself changes an event only with your `redact`, when you [erase a person](#erase-a-person),
+//!   and it deletes the saved state then.
 //! - Sourcery saves a snapshot after the append has committed, or after the read. Inside a
 //!   transaction of the caller, it saves after that transaction has committed. A rollback saves
 //!   nothing.
@@ -589,6 +592,156 @@
 //!   differ, as with a `#[serde(skip)]` field or a NaN, it saves nothing, and reports
 //!   [`Error::UnsavedSnapshot`], once for each aggregate in a process.
 //! - A load on another connection than the application's default reads and saves no snapshot.
+//!
+//! # Personal data
+//!
+//! An event stays for ever. So a name, an email address, or another value that belongs to a person
+//! never goes in an event as it is. Give it the type [`Personal`], and say whose it is:
+//!
+//! ```no_run
+//! # use redhaven_sourcery::{Aggregate, EventSet, stream};
+//! use redhaven_sourcery::{Event, Personal};
+//! use serde::{Deserialize, Serialize};
+//!
+//! #[derive(Event, Serialize, Deserialize)]
+//! #[event(name = "order.placed")]
+//! struct OrderPlaced {
+//!     total: u64,
+//!     email: Personal<String>,
+//! }
+//! # #[derive(EventSet)]
+//! # enum OrderEvent { Placed(OrderPlaced) }
+//! # #[derive(Default)]
+//! # struct Order;
+//! # impl Aggregate for Order {
+//! #     const NAME: &'static str = "order";
+//! #     type Event = OrderEvent;
+//! #     fn apply(&mut self, _: &OrderEvent) {}
+//! # }
+//! # async fn place(id: i64, customer_id: i64, email: String) -> laravel::Result<()> {
+//! stream::<Order>(id)
+//!     .execute(|_| {
+//!         let email = Personal::new(customer_id, email.clone());
+//!         Ok::<_, laravel::Error>(vec![OrderPlaced { total: 2500, email }.into()])
+//!     })
+//!     .await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! It needs the tables of [`add_personal_values!`].
+//!
+//! - The append writes the value to `sourcery_personal_values`, in its own transaction. The event in
+//!   `sourcery_events` holds the person's ID, and never the value.
+//! - Aggregates, projectors, and reactors get the value back with the event. [`Personal::get`] gives
+//!   an `Option`: `None` when the table has no value any more. So write each of them for an event
+//!   without its value.
+//! - The person's ID stays in the events for ever. Use the key of the person's row, and never an
+//!   email address or a name. An ID with an `@`, an empty one, and one of more than 128 characters
+//!   are refused with [`Error::InvalidEvent`].
+//! - [`metadata::add`] takes a `Personal` too.
+//! - An append holds a shared lock of the rows of its people until its transaction ends. Two appends
+//!   of one person wait for each other only while the first one creates the person's row.
+//! - A load of a stream sends one more query when its events refer to personal values, and none
+//!   otherwise. So does each read of a projector or a reactor.
+//!
+//! ## Erase a person
+//!
+//! [`personal::erase`] erases a person of the tenant of the scope. So does the command
+//! `laravel sourcery:erase 42 --tenant=acme`:
+//!
+//! ```no_run
+//! # async fn example() -> laravel::Result<()> {
+//! redhaven_sourcery::personal::erase(42).await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! It deletes the person's values, and the state in the snapshots of their streams. The events stay,
+//! and [`Personal::get`] gives `None` for each value of the person. [`Personal::erased`] makes such a
+//! `Personal`, for a test of an aggregate or for the `From` of an older event.
+//!
+//! - It cleans the tables of each projector that handles an event type with data of the person. Give
+//!   such a projector an `erase`, which deletes the person's data from its tables:
+//!
+//!   ```no_run
+//!   # use redhaven_sourcery::{Event, EventSet, Recorded, projector};
+//!   # use serde::{Deserialize, Serialize};
+//!   # #[derive(Event, Serialize, Deserialize)]
+//!   # #[event(name = "order.placed")]
+//!   # struct OrderPlaced { total: u64 }
+//!   # #[derive(EventSet)]
+//!   # enum OrderEvent { Placed(OrderPlaced) }
+//!   use laravel::db::{self, col, values};
+//!
+//!   #[projector(name = "orders", erase = forget)]
+//!   async fn orders(event: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
+//!       // ...
+//!   #   let _ = (event, recorded);
+//!       Ok(())
+//!   }
+//!
+//!   async fn forget(tenant: &str, person: &str) -> laravel::Result<()> {
+//!       db::table("orders")
+//!           .filter(col("tenant_id").eq(tenant) & col("customer_id").eq(person))
+//!           .update(values! { email: None::<String> })
+//!           .await?;
+//!       Ok(())
+//!   }
+//!   ```
+//!
+//! - A projector without `erase` runs its `clear`, and [replays](#replay) from the first event. Its
+//!   tables are incomplete until then. A projector with neither stops the erasure with
+//!   [`Error::NoErase`] before anything changed.
+//! - The rules of `clear` hold for `erase` too: it writes through `laravel::db`, does nothing outside
+//!   the database, and can run more than once.
+//! - It deletes the stored error of each of those projectors, and of each reactor of those event
+//!   types, because an error can quote a value.
+//! - An older event can hold a plain value, from before its field was a `Personal`. The erasure
+//!   changes it only when you write a [`redact`](Event#older-events-with-personal-data) for it.
+//! - The person stays closed for ever. An event with a new value of theirs is refused with
+//!   [`Error::PersonErased`]. The metadata of an event loses such a value instead, so a job that was
+//!   queued before still runs.
+//! - The erasure is many transactions, so it is refused inside one. When it returns an error, or its
+//!   process stops, run it again: a new erasure finishes it.
+//! - A handler or a request that read a value before the erasure can still use it. A reactor can
+//!   still send its mail.
+//! - Erase a person only when no process of an older version of the program runs. An older version
+//!   knows neither a new `erase` nor a new `redact`, and Sourcery 0.3 can save a snapshot with a
+//!   value that it read before. The checkpoint of a newer version stops the erasure with
+//!   [`Error::NewerProjector`].
+//! - After a `redact`, a replay reads the changed event. So a handler that finds a row by an email
+//!   address doesn't find it any more. Link rows by an ID that says nothing about the person.
+//!
+//! ## What an erasure can't reach
+//!
+//! Some data lies where Sourcery doesn't look. These stay yours:
+//!
+//! - The plain value in an older event of a type without a `redact`, and a plain value in the
+//!   metadata of an event.
+//! - The person's ID. It stays in the events, and in `sourcery_people`, which keeps the person
+//!   closed.
+//! - The tables and the checkpoint of a projector that isn't in the program any more, or that names
+//!   the event type no more. Drop its tables, and delete its rows of `sourcery_checkpoints`.
+//! - An event with a plain value that is appended while the erasure runs. Erase the person again.
+//! - A value that a reactor, a request, or a job writes to a table. A projector's own tables are
+//!   cleaned by its `erase` or its `clear`, and only as far as that deletes the data.
+//! - A `Personal` that you serialize yourself, as in a response, a log line, or a job: its JSON holds
+//!   the value.
+//! - A queued job holds a copy of the metadata of the code that dispatched it, with the values. It
+//!   lies in the queue, and in the table of the failed jobs.
+//! - The error of a reactor. The framework reports it, and stores it in the column `error` of
+//!   `failed_jobs` when the reaction failed for good. So write no value of a person into an error.
+//! - A mail, a log line, and what you sent to another service. The `Debug` of a `Personal` and of a
+//!   [`Recorded`] never shows the value.
+//! - The backups of the database. After you restore one, run each erasure since that backup again. So
+//!   keep a list of the erased IDs outside the database.
+//!
+//! An event that has a plain field today changes to a `Personal` as any event does: with a new
+//! struct, and a `From` of the old one, as [`Event`] says. The old events keep the plain value, until
+//! a [`redact`](Event#older-events-with-personal-data) blanks it.
+//! Before the first `Personal`, each process must run a version of Sourcery that has it. Sourcery 0.3
+//! writes the value into the event, when a job that carries it in its metadata runs there.
 //!
 //! # Tenants
 //!
@@ -628,10 +781,10 @@
 //! The column `tenant_id` holds the tenant's ID, and is empty for a stream of no tenant. Each read
 //! filters on it, and each append writes it. Each tenant has an order of its own. Sourcery names
 //! each of its tables with the column to the tenancy package, so the delete of a tenant deletes the
-//! tenant's events, its order, and its snapshots.
+//! tenant's events, its order, its snapshots, and its personal values.
 //!
-//! The migrations of [`create_tables!`], [`add_event_details!`], and
-//! [`add_reactions_and_snapshots!`] go where the tenants' tables go:
+//! The migrations of [`create_tables!`], [`add_event_details!`],
+//! [`add_reactions_and_snapshots!`], and [`add_personal_values!`] go where the tenants' tables go:
 //!
 //! - With one database for all tenants, in the application's migrations.
 //! - With a database for each tenant, in the tenant migrations, such as the folder
@@ -649,6 +802,9 @@
 //!   `UPDATE sourcery_unpositioned SET tenant_id = 'acme' WHERE tenant_id = '' AND event_id IN (SELECT id FROM sourcery_events WHERE tenant_id = 'acme')`.
 //!   Then delete the snapshots of the streams, as in
 //!   `DELETE FROM sourcery_snapshots WHERE tenant_id = '' AND aggregate = 'order' AND stream_id IN ('7', '8')`.
+//!   Then move the rows of their events in `sourcery_personal_values`, as in
+//!   `UPDATE sourcery_personal_values SET tenant_id = 'acme' WHERE tenant_id = '' AND event_id IN (SELECT id FROM sourcery_events WHERE tenant_id = 'acme')`,
+//!   and copy the rows of their people in `sourcery_people`, with the `erased_at`.
 //!   With a database for each tenant, copy the rows into the tenant's database, with its ID in
 //!   `tenant_id`.
 //! - An event that a step gave a position keeps it in the order of no tenant. The move above
@@ -675,12 +831,12 @@
 //! - Run a projector in its tenant, as with Tenantry's `run`. Then its handler writes on the
 //!   tenant's connection, and the tenancy package checks each query of a tenant table.
 //! - The delete of a tenant can run beside a round of a projector in the tenant. Tenantry locks
-//!   the tenant's gate first. Then it deletes the tenant's rows of `sourcery_checkpoints` and
-//!   `sourcery_heads`, which Sourcery marks to be deleted first, and then those of the other
-//!   tables. A round that held before the lock commits, and the delete waits for it, then deletes
-//!   what it wrote. A round that holds after finds the gate locked: it rolls back with what its
-//!   handler wrote. So no row of the deleted tenant remains, from Sourcery or from a handler that
-//!   writes in its round.
+//!   the tenant's gate first. Then it deletes the tenant's rows of `sourcery_checkpoints`,
+//!   `sourcery_heads`, and `sourcery_people`, which Sourcery marks to be deleted first, and then
+//!   those of the other tables. A round that held before the lock commits, and the delete waits for
+//!   it, then deletes what it wrote. A round that holds after finds the gate locked: it rolls back
+//!   with what its handler wrote. So no row of the deleted tenant remains, from Sourcery or from a
+//!   handler that writes in its round.
 
 #![warn(
     missing_docs,
@@ -700,9 +856,11 @@
 
 mod aggregate;
 mod build;
+mod erase;
 mod error;
 mod event;
 mod lease;
+mod marker;
 pub mod metadata;
 mod order;
 mod poller;
@@ -718,9 +876,44 @@ pub mod testing;
 pub use self::aggregate::{Aggregate, Snapshots, fold};
 pub use self::error::{Cause, Error, Reach, Work};
 pub use self::event::{Event, EventSet, projector, reactor};
+pub use self::marker::Personal;
 pub use self::poller::SourceryServiceProvider;
 pub use self::projector::Recorded;
 pub use self::store::{Executed, Stream, stream};
+
+pub mod personal {
+    //! Values that belong to a person, such as a name or an email address, which an event refers to and
+    //! never holds.
+    //!
+    //! An event stays for ever, and a person can ask that you erase their data. So give each personal
+    //! value of an event the type [`Personal`], and say whose it is. [`erase`] erases a person:
+    //!
+    //! ```
+    //! use redhaven_sourcery::{Event, Personal};
+    //! use serde::{Deserialize, Serialize};
+    //!
+    //! #[derive(Event, Serialize, Deserialize)]
+    //! #[event(name = "order.placed")]
+    //! struct OrderPlaced {
+    //!     total: u64,
+    //!     email: Personal<String>,
+    //! }
+    //!
+    //! let customer_id = 42;
+    //! let event = OrderPlaced {
+    //!     total: 2500,
+    //!     email: Personal::new(customer_id, "ann@example.com".to_owned()),
+    //! };
+    //! assert_eq!(event.email.get().map(String::as_str), Some("ann@example.com"));
+    //! assert_eq!(event.email.person(), "42");
+    //! ```
+    //!
+    //! The [crate docs](crate#personal-data) say where the value lies, and what stays yours to look
+    //! after.
+
+    pub use crate::erase::erase;
+    pub use crate::marker::Personal;
+}
 
 #[doc(hidden)]
 pub mod __private {
@@ -732,8 +925,8 @@ pub mod __private {
     };
     pub use crate::poller::Poller;
     pub use crate::projector::{
-        Clear, Ended, Handle, Handled, Handling, Projector, Ran, Returned, Takes, Unread, handled,
-        inventory, projectors, recorded, replay, restart, run,
+        Clear, Ended, Erase, Handle, Handled, Handling, Projector, Ran, Redact, Redaction,
+        Returned, Takes, Unread, handled, inventory, projectors, recorded, replay, restart, run,
     };
     pub use crate::queue::{Claimed, Next, Read, claim, finish, read as read_signals};
     pub use crate::reactor::React;

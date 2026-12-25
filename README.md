@@ -8,6 +8,7 @@ Event sourcing for [Laravel for Rust](https://github.com/laravel/rust).
 - **Events that change.** Give an event a new struct, and write a `From` of the old one. The stored events stay as they are, and your code sees today's struct alone.
 - **A new projector builds its history** in the background, while the others go on.
 - **Metadata.** Say once who acts, and each event carries it, with an ID that links the events of a request and its jobs.
+- **Personal data.** Mark a value of an event as personal, and say whose it is. It lies in a table of its own, never in the event, and one command erases a person.
 - **Snapshots.** One line lets a stream of thousands of events load from its saved state. A deploy never meets an old state.
 - **Tenants.** With [Tenantry](https://crates.io/crates/redhaven-tenantry), each tenant has its own streams, order, and projections.
 
@@ -18,7 +19,7 @@ It needs `laravel-rust` 0.5 and Rust 1.99. Its tests run on SQLite, PostgreSQL, 
 ```toml
 [dependencies]
 laravel-rust = { version = "0.5", features = ["database-postgres"] }
-redhaven-sourcery = "0.3"
+redhaven-sourcery = "0.4"
 serde = { version = "1", features = ["derive"] }
 ```
 
@@ -151,7 +152,57 @@ A projector or a reactor reads it:
 let user: Option<i64> = recorded.metadata("user_id");
 ```
 
-Sourcery adds a `correlation_id`, which the events of one request and its jobs share. An event is never deleted, so add the ID of a user, and never a name, an email address, or an IP address.
+Sourcery adds a `correlation_id`, which the events of one request and its jobs share. An event is never deleted, and its metadata never changes, so add the ID of a user, and add a name, an email address, or an IP address only as a `Personal`.
+
+## Personal data
+
+An event stays for ever, so a value that belongs to a person never goes in it as it is. Give the value the type `Personal`, and say whose it is:
+
+```rust,ignore
+#[derive(Event, Serialize, Deserialize)]
+#[event(name = "order.placed")]
+struct OrderPlaced {
+    total: i64,
+    email: Personal<String>,
+}
+
+OrderPlaced { total, email: Personal::new(customer.id, email) }
+```
+
+The event keeps the person's ID, so use a key of your own, and never an email address. The value lies in the table `sourcery_personal_values`, and `event.email.get()` gives it back as an `Option`: `None` when the table has it no more. In a test, `Personal::erased(customer.id)` is such a value. It needs one more migration, such as `database/migrations/2026_01_01_000003_add_sourcery_personal_values.rs`:
+
+```rust,ignore
+redhaven_sourcery::add_personal_values!();
+```
+
+When a person asks for it, erase their data:
+
+```rust,ignore
+redhaven_sourcery::personal::erase(customer.id).await?;
+```
+
+Or run `laravel sourcery:erase 42 --tenant=acme`. It deletes the values and the saved states that held them, and closes the person for ever. It also cleans your projections, so tell each projector how:
+
+```rust,ignore
+#[projector(name = "orders", erase = forget)]
+async fn orders(event: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
+    // ...
+}
+
+async fn forget(tenant: &str, person: &str) -> laravel::Result<()> {
+    db::table("orders")
+        .filter(col("tenant_id").eq(tenant) & col("customer_id").eq(person))
+        .delete()
+        .await?;
+    Ok(())
+}
+```
+
+- A projector without `erase` runs its `clear`, and writes its tables again from the first event. One with neither stops the erasure before anything changed.
+- When an erasure stops in the middle, run it again.
+- An older event that holds a plain value changes only when you write a function for it, with `#[event(name = "order.placed", redact = redact_placed)]`. It is the one thing that changes a stored event. A replay then reads the blank value, so link your rows by an ID, and never by an email address.
+- Erase only when no process of an older version of your program runs.
+- No library reaches your backups, mails, logs, queued jobs, or the copies that you made elsewhere. After you restore a backup, run the erasures since then again.
 
 ## Snapshots
 

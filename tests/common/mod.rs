@@ -192,10 +192,12 @@ pub fn placed<A: Places>(total: u64) -> impl Fn(&A) -> Result<Vec<A::Event>, Ord
 }
 
 /// Each table of Sourcery that holds rows of tenants, by name.
-pub const TABLES: [&str; 7] = [
+pub const TABLES: [&str; 9] = [
     "sourcery_checkpoints",
     "sourcery_events",
     "sourcery_heads",
+    "sourcery_people",
+    "sourcery_personal_values",
     "sourcery_positions",
     "sourcery_reactions",
     "sourcery_snapshots",

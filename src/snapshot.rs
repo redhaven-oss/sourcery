@@ -36,7 +36,7 @@ pub(crate) async fn build<A: Aggregate>() -> laravel::Result<Option<String>> {
     let program = PROGRAM
         .get_or_init(async || {
             if !cfg!(target_os = "linux") {
-                return of_this_process();
+                return a_new_build();
             }
             let read = tokio::task::spawn_blocking(|| {
                 File::open(RUNNING_PROGRAM).and_then(|file| fingerprint(BufReader::new(file)))
@@ -75,11 +75,11 @@ fn fingerprint_or_process(read: io::Result<String>) -> String {
              process loads each long stream in full once; start the program's own file, and let \
              the process read `/proc`"
         )));
-        of_this_process()
+        a_new_build()
     })
 }
 
-fn of_this_process() -> String {
+fn a_new_build() -> String {
     laravel::str::uuid().to_string()
 }
 
@@ -87,7 +87,7 @@ fn of_this_process() -> String {
 pub(crate) struct Found<A> {
     pub(crate) state: A,
     pub(crate) version: i64,
-    pub(crate) saved: bool,
+    pub(crate) saved: Option<(i64, String)>,
 }
 
 pub(crate) async fn find<A: Aggregate>(
@@ -105,7 +105,7 @@ pub(crate) async fn find<A: Aggregate>(
         Err(error) if lacks_the_table(&error) => return Err(Error::NotMigrated.into()),
         row => row?,
     };
-    let saved = row.is_some();
+    let saved = row.as_ref().map(|(version, of, _)| (*version, of.clone()));
     let read = row
         .filter(|(_, of, _)| of == build)
         .and_then(|(version, _, state)| Some((version, (A::SNAPSHOTS?.read)(&state)?)));
@@ -141,7 +141,7 @@ pub(crate) struct Unsaved {
     pub(crate) event: Uuid,
     pub(crate) build: String,
     pub(crate) state: String,
-    pub(crate) replaces: bool,
+    pub(crate) replaces: Option<(i64, String)>,
 }
 
 impl Unsaved {
@@ -168,10 +168,13 @@ impl Unsaved {
             if !has_its_event {
                 return Ok(());
             }
-            if self.replaces {
+            if let Some((version, build)) = &self.replaces {
+                let as_found = col("version").eq(*version) & col("build").eq(build.as_str());
                 let older = col("version").lt(self.version) | col("build").ne(self.build.as_str());
                 db::table(SNAPSHOTS)
-                    .filter(of_stream(&self.tenant, self.aggregate, &self.stream_id) & older)
+                    .filter(
+                        of_stream(&self.tenant, self.aggregate, &self.stream_id) & as_found & older,
+                    )
                     .update(values! {
                         version: self.version,
                         build: self.build.as_str(),
@@ -201,7 +204,36 @@ impl Unsaved {
     }
 }
 
-fn of_stream(tenant: &str, aggregate: &'static str, stream_id: &str) -> db::Condition {
+pub(crate) async fn write_without_a_state(
+    tenant: &str,
+    aggregate: &str,
+    stream_id: &str,
+    is_there: bool,
+) -> laravel::Result<()> {
+    let build = a_new_build();
+    if is_there {
+        let updated = db::table(SNAPSHOTS)
+            .filter(of_stream(tenant, aggregate, stream_id))
+            .update(values! { version: 0_i64, build: build.as_str(), state: "" })
+            .await?;
+        if updated > 0 {
+            return Ok(());
+        }
+    }
+    db::table(SNAPSHOTS)
+        .insert(values! {
+            tenant_id: tenant,
+            aggregate: aggregate,
+            stream_id: stream_id,
+            version: 0_i64,
+            build: build,
+            state: "",
+        })
+        .await?;
+    Ok(())
+}
+
+fn of_stream(tenant: &str, aggregate: &str, stream_id: &str) -> db::Condition {
     col(COLUMN).eq(tenant) & col("aggregate").eq(aggregate) & col("stream_id").eq(stream_id)
 }
 

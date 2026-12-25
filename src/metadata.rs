@@ -43,6 +43,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::error::Error;
+use crate::marker;
 
 const VALUES: &str = "sourcery.metadata";
 pub(crate) const CORRELATION_ID: &str = "correlation_id";
@@ -72,13 +73,27 @@ static CHANGES: Mutex<()> = Mutex::new(());
 ///
 /// # Personal data
 ///
-/// Sourcery never deletes or changes an event, so what you add stays for as long as the events
-/// do. Add the ID of a user, and never a name, an email address, or an IP address. Keep those in a
-/// table of the application, where you can delete them.
+/// Sourcery never deletes an event or changes its metadata, so what you add stays for as long as
+/// the events do. Add the ID of a user. Add a name, an email address, or an IP address as a
+/// [`Personal`](crate::Personal) alone, which says whose it is:
+///
+/// ```no_run
+/// # fn example(user_id: i64, ip: String) {
+/// use redhaven_sourcery::{Personal, metadata};
+///
+/// metadata::add("user_id", user_id);
+/// metadata::add("ip", Personal::new(user_id, ip));
+/// # }
+/// ```
+///
+/// The value then lies outside the event, as the [crate docs](crate#personal-data) say. When the
+/// person is erased, an append drops the value, and keeps the person's ID. A queued job holds a copy
+/// of the metadata, with the value, until the queue deletes the job.
 ///
 /// # A value that doesn't serialize
 ///
-/// If the value can't be serialized as JSON, `add` reports
+/// If the value can't be serialized as JSON, or a [`Personal`](crate::Personal) in it is one that
+/// an event can't hold, `add` reports
 /// [`Error::InvalidMetadata`] through `laravel::report`, and leaves
 /// the metadata unchanged.
 ///
@@ -87,7 +102,7 @@ static CHANGES: Mutex<()> = Mutex::new(());
 /// Panics outside the application.
 #[track_caller]
 pub fn add(key: &str, value: impl Serialize) {
-    match serde_json::to_value(value) {
+    match marker::json(|| serde_json::to_value(value)) {
         Ok(value) => {
             changed(|values| {
                 values.insert(key.to_owned(), value);
