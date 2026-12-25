@@ -519,6 +519,8 @@
 //! - During the deploy of the first reactor, restart the queue workers too. A worker of the old
 //!   program doesn't know the job, so it fails there. The reaction stays, and is on the queue again
 //!   after an hour.
+//! - Sourcery 0.2 knows no reactions. While one of its processes holds the lease, the reactions wait,
+//!   and none is lost. They go to the queue when that process stops.
 //! - With the `sync` queue connection, the handlers run in the process of the poller, one after the
 //!   other, and nothing goes to the failed jobs: an event that fails runs again after a minute,
 //!   with no end.
