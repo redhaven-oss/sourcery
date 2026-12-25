@@ -116,7 +116,8 @@ use serde::de::DeserializeOwned;
 ///
 /// # A struct that changes
 ///
-/// A stored event never changes. So the struct of an event reads each payload that it stored.
+/// A stored event never changes, except by a [`redact`](#older-events-with-personal-data) that you
+/// write. So the struct of an event reads each payload that it stored.
 ///
 /// A serde attribute is enough when it can read the old payloads too:
 ///
@@ -178,7 +179,7 @@ use serde::de::DeserializeOwned;
 ///
 /// Sourcery stores the number of the shape with each event. When it reads an event of an older
 /// shape, it reads the payload into the struct of that shape, and converts it through each `From`
-/// up to today's struct. It does so on each read, and the stored event stays as it is. Aggregates
+/// up to today's struct. It does so on each read, and writes nothing to the stored event. Aggregates
 /// and projectors get today's struct alone, so each event set names today's struct alone. A
 /// conversion can run many times for one event, so it does nothing but convert.
 ///
@@ -206,6 +207,64 @@ use serde::de::DeserializeOwned;
 ///     total: u64,
 /// }
 /// ```
+///
+/// # Older events with personal data
+///
+/// A new field with data of a person is a [`Personal`](crate::Personal), so its value never lies in
+/// the event. An older event can hold the plain value. Name a function in `redact`, on the struct of
+/// the shape that has the plain value:
+///
+/// ```
+/// use redhaven_sourcery::{Event, Personal};
+/// use serde::{Deserialize, Serialize};
+/// use serde_json::Value;
+///
+/// #[derive(Event, Serialize, Deserialize)]
+/// #[event(name = "order.placed", redact = redact_placed)]
+/// struct OrderPlacedV1 {
+///     customer_id: String,
+///     email: String,
+/// }
+///
+/// #[derive(Event, Serialize, Deserialize)]
+/// #[event(name = "order.placed", from = OrderPlacedV1)]
+/// struct OrderPlaced {
+///     email: Personal<String>,
+/// }
+///
+/// impl From<OrderPlacedV1> for OrderPlaced {
+///     fn from(old: OrderPlacedV1) -> Self {
+///         Self {
+///             email: if old.email.is_empty() {
+///                 Personal::erased(old.customer_id)
+///             } else {
+///                 Personal::new(old.customer_id, old.email)
+///             },
+///         }
+///     }
+/// }
+///
+/// fn redact_placed(person: &str, payload: &mut Value) {
+///     if payload["customer_id"] == person {
+///         payload["email"] = "".into();
+///     }
+/// }
+/// ```
+///
+/// [`personal::erase`](crate::personal::erase) runs it on each stored event of the tenant that has
+/// this name and this shape. No other code runs it.
+///
+/// - It blanks the values that belong to `person`, and leaves the rest.
+/// - It can run many times for one event, so it changes nothing when the values are blank already.
+/// - Sourcery writes the event back only when its payload changed. The event's ID, version, shape,
+///   time, and metadata stay as they are.
+/// - The changed payload must still deserialize into the struct. Otherwise the erasure stops with
+///   [`Error::InvalidRedaction`](crate::Error::InvalidRedaction), and the event stays as it is.
+/// - The change is for ever. Aggregates, and projectors that replay, read the blank value.
+/// - Let the `From` give [`Personal::erased`](crate::Personal::erased) for a blank value, as above.
+///   Then [`get`](crate::Personal::get) gives `None`, as for each erased value. With
+///   `Personal::new`, the blank text counts as a new value of the person, and a command that copies
+///   it into an event is refused with [`Error::PersonErased`](crate::Error::PersonErased).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't an event",
     label = "expected an event",

@@ -8,9 +8,12 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use common::deployment::{Deployment, driver, signalled, together, waiting_transactions};
+use common::deployment::{
+    Deployment, driver, levels, on_another_thread, runs_again, signalled, together,
+    until_a_lock_waits_or,
+};
 use common::{Order, bounded, sourcery, statements};
-use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
+use laravel::db::{self, Driver, col, values};
 use laravel::foundation::Application;
 use redhaven_sourcery::__private::{LIMITS, position, read, snapshots_after};
 use redhaven_sourcery::testing::{project, react};
@@ -366,6 +369,7 @@ fn debug_shows_the_person_and_never_the_value() {
     assert_eq!(serde_json::from_value::<Personal<_>>(json).unwrap(), null);
     let gone: Personal<Option<String>> =
         serde_json::from_value(json!({ "$personal": { "person": "42" } })).unwrap();
+    assert_eq!(gone, Personal::erased(42));
     assert_eq!(gone.get(), None);
     assert_eq!(
         serde_json::to_value(&gone).unwrap(),
@@ -413,6 +417,9 @@ async fn a_person_has_an_id_of_1_to_128_characters_without_an_at_sign() -> larav
         assert!(text.contains(&length), "{text}");
         assert!(text.contains("1 to 128 characters and no `@`"), "{text}");
         assert!(!text.contains("example.com"), "{text}");
+
+        let email = Personal::erased(person);
+        assert!(serde_json::to_value(&email as &Personal<String>).is_err());
     }
     assert_eq!(events("8").await?, []);
     assert_eq!(people().await?.len(), 2);
@@ -572,6 +579,13 @@ fn seen(
     recorded: &Recorded,
 ) -> (String, Option<String>, Option<String>) {
     let name: Option<Personal<String>> = recorded.metadata("name");
+    if recorded.stream_id.starts_with("handled") {
+        let debug = format!("{recorded:?}");
+        assert!(debug.starts_with("Recorded { id: "), "{debug}");
+        assert!(debug.contains("\"person\": String("), "{debug}");
+        assert!(debug.contains("stream_id: \"handled-"), "{debug}");
+        assert!(!debug.contains("Ann"), "{debug}");
+    }
     (
         recorded.stream_id.clone(),
         booked.email.get().cloned(),
@@ -895,9 +909,14 @@ async fn each_statement_for_the_personal_values_names_the_tenant_and_reads_no_mo
             "select {table}.{place}, sourcery_personal_values.person, sourcery_personal_values.data \
              from {table} inner join sourcery_personal_values \
              on sourcery_personal_values.tenant_id = {table}.tenant_id \
-             and sourcery_personal_values.event_id = {table}.{id} where {table}.tenant_id = ?"
+             and sourcery_personal_values.event_id = {table}.{id} \
+             left join sourcery_people \
+             on sourcery_people.tenant_id = sourcery_personal_values.tenant_id \
+             and sourcery_people.person = sourcery_personal_values.person \
+             where {table}.tenant_id = ?"
         )
     };
+    let not_erased = "and sourcery_people.erased_at is null";
     let of_the_stream = joined("sourcery_events", "version", "id");
     let of_the_order = joined("sourcery_positions", "position", "event_id");
     assert_eq!(
@@ -905,7 +924,7 @@ async fn each_statement_for_the_personal_values_names_the_tenant_and_reads_no_mo
         [
             format!(
                 "{of_the_stream} and sourcery_events.aggregate = ? and \
-                 sourcery_events.stream_id = ? and sourcery_events.version > ?"
+                 sourcery_events.stream_id = ? and sourcery_events.version > ? {not_erased}"
             ),
             "select person from sourcery_people where tenant_id = ? and person in (?, ?)"
                 .to_owned(),
@@ -913,7 +932,7 @@ async fn each_statement_for_the_personal_values_names_the_tenant_and_reads_no_mo
                 .to_owned(),
             format!(
                 "{of_the_order} and sourcery_positions.position > ? and \
-                 sourcery_positions.position <= ?"
+                 sourcery_positions.position <= ? {not_erased}"
             ),
         ]
     );
@@ -1118,91 +1137,6 @@ async fn appends_of_new_people_at_the_same_moment_store_each_value_once() {
     .await;
 }
 
-/// Each isolation level of the server of the tests, with the name of a database for `test`.
-fn levels() -> Vec<(&'static str, &'static str)> {
-    const MYSQL: [(&str, &str); 3] = [
-        (
-            "rc",
-            "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
-        ),
-        (
-            "rr",
-            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
-        ),
-        ("sr", "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE"),
-    ];
-    const MARIADB: [(&str, &str); 4] = [
-        (
-            "rc",
-            "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
-        ),
-        (
-            "rr",
-            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;SET SESSION innodb_snapshot_isolation = OFF",
-        ),
-        (
-            "si",
-            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;SET SESSION innodb_snapshot_isolation = ON",
-        ),
-        ("sr", "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE"),
-    ];
-    const POSTGRES: [(&str, &str); 3] = [
-        (
-            "rc",
-            "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED",
-        ),
-        (
-            "rr",
-            "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ",
-        ),
-        (
-            "sr",
-            "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE",
-        ),
-    ];
-    match std::env::var("SOURCERY_TEST_DATABASE") {
-        Ok(url) if url.starts_with("mariadb:") => MARIADB.to_vec(),
-        Ok(url) if url.starts_with("mysql:") => MYSQL.to_vec(),
-        Ok(_) => POSTGRES.to_vec(),
-        // SQLite has one writer, so no close runs beside an append.
-        Err(_) => Vec::new(),
-    }
-}
-
-/// Whether `error` says that the work must run again from the start of its transaction.
-fn runs_again(error: &laravel::Error) -> bool {
-    let conflict = matches!(error.downcast_ref(), Some(Error::Conflict { .. }));
-    let server = error
-        .downcast_ref::<DatabaseError>()
-        .and_then(DatabaseError::as_server_error);
-    conflict
-        || server.is_some_and(|server| {
-            let kinds = [ErrorKind::SerializationFailure, ErrorKind::Deadlock];
-            kinds.contains(&server.kind) || server.to_string().contains("1020")
-        })
-}
-
-/// Waits until a transaction waits for a lock, or until `ended`: MariaDB's snapshot isolation ends
-/// a transaction with an error where the other levels wait. The report that `waiting_transactions`
-/// reads leaves out, on MySQL, a transaction that wrote nothing yet, such as an append at the lock
-/// of its person.
-async fn until_a_lock_waits_or(ended: impl Fn() -> bool) -> laravel::Result<()> {
-    let of_mysql = "SELECT COUNT(*) FROM performance_schema.data_locks \
-                    WHERE object_schema = DATABASE() AND lock_status = 'WAITING'";
-    for _ in 0..100_000 {
-        let waiting = if driver() == Driver::MySql {
-            let waiting = db::default_connection()?.query(of_mysql);
-            waiting.scalar::<i64>().await? > Some(0)
-        } else {
-            waiting_transactions().await? > 0
-        };
-        if waiting || ended() {
-            return Ok(());
-        }
-    }
-    panic!("no transaction waited for a lock, and none ended");
-}
-
 #[laravel::test]
 async fn a_close_waits_for_an_open_append_and_the_delete_after_it_leaves_no_value() {
     for (name, level) in levels() {
@@ -1328,27 +1262,6 @@ async fn an_append_in_a_transaction_that_began_before_the_erasure_stores_no_valu
     }
 }
 
-/// Runs `work` in `app`, on a thread of its own with a runtime of its own, and waits for it. A
-/// command calls it, which can't wait for a task. The wait blocks the caller's runtime, so the
-/// thread has the bound.
-fn on_another_thread(
-    app: &Application,
-    work: impl AsyncFnOnce() -> laravel::Result<()> + Send + 'static,
-) -> laravel::Result<()> {
-    let app = app.clone();
-    std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(app.scope(async || {
-                let cause = "it waits for a lock of the work that waits for this thread";
-                bounded("the work of the thread", cause, work()).await
-            }))
-    })
-    .join()
-    .expect("the thread ends")
-}
-
 #[laravel::test]
 async fn a_command_that_copied_a_value_before_its_erasure_runs_again_without_it() {
     for (name, level) in levels() {
@@ -1438,10 +1351,7 @@ async fn each_tenant_has_people_and_values_of_its_own() -> laravel::Result<()> {
         .filter(col("tenant_id").eq("globex") & col("data").eq(r#"["g2"]"#))
         .update(values! { tenant_id: "acme" })
         .await?;
-    assert_eq!(
-        enter(of("acme"), emails("7")).await?,
-        [Some("a".to_owned())]
-    );
+    assert_eq!(enter(of("acme"), emails("7")).await?, [None]);
     let found = enter(of("globex"), emails("7")).await?;
     assert_eq!(found, [Some("g".to_owned()), None]);
     Ok(())

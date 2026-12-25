@@ -9,12 +9,12 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 17] = [
+const LAYERS: [&str; 18] = [
     "event",
     "aggregate",
     "error",
     "tenant",
-    "personal",
+    "marker",
     "metadata",
     "stop",
     "order",
@@ -24,6 +24,7 @@ const LAYERS: [&str; 17] = [
     "lease",
     "build",
     "snapshot",
+    "erase",
     "store",
     "poller",
     "testing",
@@ -41,7 +42,7 @@ const SURFACES: [(&str, &[&str], &str); 11] = [
     (
         "laravel::db",
         &[
-            "personal",
+            "marker",
             "stop",
             "order",
             "projector",
@@ -50,6 +51,7 @@ const SURFACES: [(&str, &[&str], &str); 11] = [
             "lease",
             "build",
             "snapshot",
+            "erase",
             "store",
             "poller",
         ],
@@ -57,7 +59,8 @@ const SURFACES: [(&str, &[&str], &str); 11] = [
          events, `src/projector.rs`, with the checkpoints, `src/queue.rs`, with the signals, \
          `src/reactor.rs`, with the reactions, \
          `src/lease.rs`, with the lease, `src/build.rs`, with the list of building checkpoints, \
-         `src/snapshot.rs`, with the snapshots, `src/personal.rs`, with the personal values, \
+         `src/snapshot.rs`, with the snapshots, `src/marker.rs`, with the personal values, \
+         `src/erase.rs`, with the erasure of a person, \
          `src/stop.rs`, with the cancel and the kill of a round, \
          and `src/poller.rs`, with the slots' connections and the \
          migration, reach the database. Add what you need to one of them, and give the other \
@@ -73,7 +76,8 @@ const SURFACES: [(&str, &[&str], &str); 11] = [
         "inventory",
         &["projector"],
         "Only `src/projector.rs` collects items at link time: the projectors that `#[projector]` \
-         and `#[reactor]` submit. Read the projectors from there, and give the other modules plain values.",
+         and `#[reactor]` submit, and the redactions that `#[event(redact = ...)]` submits. Read \
+         them from there, and give the other modules plain values.",
     ),
     (
         "redhaven_tenant_contract",
@@ -115,7 +119,7 @@ const SURFACES: [(&str, &[&str], &str); 11] = [
     (
         "laravel::console",
         &["poller"],
-        "Only `src/poller.rs` has a command: `sourcery:work`. Add what you need there.",
+        "Only `src/poller.rs` has commands, such as `sourcery:work`. Add what you need there.",
     ),
     (
         "laravel_database",

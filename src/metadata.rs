@@ -43,7 +43,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::error::Error;
-use crate::personal;
+use crate::marker;
 
 const VALUES: &str = "sourcery.metadata";
 pub(crate) const CORRELATION_ID: &str = "correlation_id";
@@ -73,8 +73,8 @@ static CHANGES: Mutex<()> = Mutex::new(());
 ///
 /// # Personal data
 ///
-/// Sourcery never deletes or changes an event, so what you add stays for as long as the events
-/// do. Add the ID of a user. Add a name, an email address, or an IP address as a
+/// Sourcery never deletes an event or changes its metadata, so what you add stays for as long as
+/// the events do. Add the ID of a user. Add a name, an email address, or an IP address as a
 /// [`Personal`](crate::Personal) alone, which says whose it is:
 ///
 /// ```no_run
@@ -102,7 +102,7 @@ static CHANGES: Mutex<()> = Mutex::new(());
 /// Panics outside the application.
 #[track_caller]
 pub fn add(key: &str, value: impl Serialize) {
-    match personal::json(|| serde_json::to_value(value)) {
+    match marker::json(|| serde_json::to_value(value)) {
         Ok(value) => {
             changed(|values| {
                 values.insert(key.to_owned(), value);

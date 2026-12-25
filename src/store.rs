@@ -9,9 +9,9 @@ use laravel::str::Uuid;
 use crate::aggregate::{Aggregate, Named};
 use crate::error::{Error, Work};
 use crate::event::{self, EventSet};
+use crate::marker::{self, Values};
 use crate::metadata;
 use crate::order::{self, Hold, still_open};
-use crate::personal::{self, Values};
 use crate::snapshot::{self, Found, Unsaved};
 use crate::tenant::{COLUMN, EVENTS, Tenant};
 use crate::{lease, queue};
@@ -31,7 +31,9 @@ const PAUSE_MICROSECONDS: u64 = 4_000;
 /// redhaven_sourcery::create_tables!();
 /// ```
 ///
-/// `sourcery_events` holds one row for each event, and Sourcery never changes or deletes a row:
+/// `sourcery_events` holds one row for each event. Sourcery never deletes a row. It changes only the
+/// `payload`, and only with a [`redact`](crate::Event#older-events-with-personal-data) of the
+/// application:
 ///
 /// | Column | Holds |
 /// | --- | --- |
@@ -300,7 +302,7 @@ macro_rules! add_event_details {
 /// | `stream_id` | The stream's ID, of 255 characters at most |
 /// | `version` | The version of the last event in the state |
 /// | `build` | The build of the program that saved the state, of 64 characters at most |
-/// | `state` | The state, as the text of the JSON that the program wrote. No database changes it |
+/// | `state` | The state, as the text of the JSON that the program wrote. No database changes it. Empty after an erasure of a person of the stream |
 ///
 /// Its primary key is `tenant_id`, `aggregate`, and `stream_id`. The [crate docs](crate#snapshots)
 /// say when Sourcery saves a state.
@@ -381,7 +383,7 @@ macro_rules! add_reactions_and_snapshots {
 /// an append and a read of its event return [`Error::NotMigrated`](crate::Error::NotMigrated)
 /// until the migration ran. The migration changes no table that is there.
 ///
-/// `sourcery_people` holds one row for each person who has a personal value:
+/// `sourcery_people` holds one row for each person who had a personal value, or was erased:
 ///
 /// | Column | Holds |
 /// | --- | --- |
@@ -734,7 +736,7 @@ impl<A: Aggregate> Stream<A> {
                 & col(of("version")).gt(found.version),
         );
         let columns = [EVENTS, "version", "id"];
-        order::migrated(personal::put_back(json.collect(), same_events, columns).await)?;
+        order::migrated(marker::put_back(json.collect(), same_events, columns).await)?;
         let version = rows.last().map_or(found.version, |row| row.version);
         let last = rows.last().and_then(|row| row.id);
         let mut events = Vec::with_capacity(rows.len());
@@ -823,21 +825,21 @@ impl<A: Aggregate> Stream<A> {
         let appended_at = laravel::now().timestamp();
         let mut metadata = metadata::of_an_append();
         let mut of_metadata = Values::new();
-        personal::take_out(&mut metadata, &mut of_metadata);
+        marker::take_out(&mut metadata, &mut of_metadata);
         let mut of_events = vec![of_metadata.clone(); events.len()];
         let mut payloads = Vec::with_capacity(events.len());
         for (event, values) in events.iter().zip(&mut of_events) {
-            let payload = personal::json(|| event.payload());
+            let payload = marker::json(|| event.payload());
             let mut payload = payload.map_err(|source| Error::InvalidEvent {
                 aggregate: A::NAME,
                 event: event.name(),
                 source,
             })?;
-            personal::take_out(&mut payload, values);
+            marker::take_out(&mut payload, values);
             payloads.push(payload);
         }
         let admitted =
-            personal::admit(tenant.as_str(), &mut metadata, &of_metadata, &mut of_events).await;
+            marker::admit(tenant.as_str(), &mut metadata, &of_metadata, &mut of_events).await;
         order::migrated(admitted)?;
         let mut rows = Vec::with_capacity(events.len());
         let mut ids = Vec::with_capacity(events.len());
@@ -860,7 +862,7 @@ impl<A: Aggregate> Stream<A> {
         }
         db::table(EVENTS).insert(rows).await?;
         let values = ids.iter().copied().zip(of_events);
-        order::migrated(personal::add(tenant.as_str(), values).await)?;
+        order::migrated(marker::add(tenant.as_str(), values).await)?;
         added.store(true, Ordering::Relaxed);
         order::add(tenant, &ids).await?;
         added.store(false, Ordering::Relaxed);

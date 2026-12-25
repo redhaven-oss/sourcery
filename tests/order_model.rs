@@ -69,13 +69,13 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
          snapshots. No statement of the step reads or locks that table.",
     ),
     (
-        "personal::put_back",
-        "It reads rows of `sourcery_personal_values`, without a lock, and only for events that refer \
-         to them. They commit with their event, and no statement of the step reads or locks that \
-         table.",
+        "marker::put_back",
+        "It reads rows of `sourcery_personal_values`, and which of their people are erased, without a \
+         lock, and only for events that refer to them. The values commit with their event, and no \
+         statement of the step reads or locks those tables.",
     ),
     (
-        "personal::admit",
+        "marker::admit",
         "It sends no statement for an append without a personal value. Else it locks the rows of the \
          append's people in `sourcery_people`, or inserts them, before the append locks another row. \
          The delete of a tenant deletes that table before the tables that an append writes, so it \
@@ -83,7 +83,7 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
          step reads or locks that table.",
     ),
     (
-        "personal::add",
+        "marker::add",
         "It inserts new rows of `sourcery_personal_values`, with the new events' IDs in the key, so \
          it waits on no other append. No statement of the step reads or locks that table.",
     ),

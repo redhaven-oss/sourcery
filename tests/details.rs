@@ -230,7 +230,8 @@ async fn the_migration_of_the_reactions_and_the_snapshots_touches_no_table_that_
 
         let named: Vec<_> = statements
             .iter()
-            .filter(|sql| sql.contains("sourcery_"))
+            // The first append reads the lease in the background, at any moment.
+            .filter(|sql| sql.contains("sourcery_") && !sql.contains("sourcery_poller"))
             .collect();
         assert!(named.len() >= 3, "{named:?}");
         for sql in named {

@@ -19,6 +19,7 @@ use laravel::foundation::Application;
 use redhaven_sourcery::__private::{
     End, Ended, LIMITS, position, replay, restart, run as project, snapshots_after,
 };
+use redhaven_sourcery::personal::erase;
 use redhaven_sourcery::{
     Aggregate, Error, Event, EventSet, Personal, Reach, Recorded, Snapshots, Work, projector,
     stream,
@@ -704,6 +705,49 @@ async fn an_append_of_a_personal_value_against_the_delete_of_its_tenant_leaves_n
                     })
                     .await?;
                 }
+                assert_eq!(rows("acme").await?, none(), "{level:?}");
+                assert_eq!(personal("globex").await?, [1, 1], "{level:?}");
+                Ok(())
+            })
+            .await;
+    }
+}
+
+#[laravel::test]
+async fn an_erasure_against_the_delete_of_its_tenant_leaves_no_row() {
+    let driver = Deployment::new("erasure", Mode::OneDatabase).driver();
+    if driver == Driver::Sqlite {
+        return;
+    }
+    let erase = |person| run(tenant_id("acme"), move || erase(person));
+    for &level in Level::each(driver) {
+        let name_of = format!("erasure_{}", level.suffix());
+        let deployment = Deployment::new(&name_of, Mode::OneDatabase);
+        deployment
+            .run(deployment.app_at(level), async || {
+                central(create_projected).await?;
+                for tenant in ["acme", "globex"] {
+                    create(tenant).await?;
+                    name(tenant, "ann").await?;
+                }
+                let of_ann = during_the_delete("acme", async || {
+                    held_back(erase("new").await, "acme", Work::Erasure);
+                    Ok(laravel::task::spawn(erase("ann")))
+                })
+                .await?;
+                // It waits for the delete of the person's row, or it reads after the delete.
+                let error = of_ann.await?.expect_err("the tenant is gone");
+                assert!(
+                    matches!(
+                        sourcery(&error),
+                        Error::TenantUnreachable {
+                            reach: Reach::Gone,
+                            work: Work::Erasure,
+                            ..
+                        }
+                    ),
+                    "{level:?}: {error:?}"
+                );
                 assert_eq!(rows("acme").await?, none(), "{level:?}");
                 assert_eq!(personal("globex").await?, [1, 1], "{level:?}");
                 Ok(())

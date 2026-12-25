@@ -5,7 +5,7 @@ use laravel::str::Uuid;
 use laravel::time::Timestamp;
 
 use crate::error::{Error, Reach, Work};
-use crate::personal;
+use crate::marker;
 use crate::stop;
 use crate::tenant::{self, COLUMN, EVENTS, HEADS, POSITIONS, Reached, Tenant, UNPOSITIONED};
 
@@ -568,7 +568,7 @@ pub(crate) async fn read_in(tenant: &str, after: i64, limit: u64) -> laravel::Re
         col(at(COLUMN)).eq(tenant) & col(at("position")).gt(after) & col(at("position")).le(last),
     );
     let columns = [POSITIONS, "position", "event_id"];
-    migrated(personal::put_back(json.collect(), events, columns).await)?;
+    migrated(marker::put_back(json.collect(), events, columns).await)?;
     Ok(ordered)
 }
 

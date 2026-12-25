@@ -39,7 +39,9 @@ use syn::{
 const TAKES_NAME: &str = "`#[event]` takes the stored name of the event, as in \
                           `#[event(name = \"order.placed\")]`, and the struct of its older shape \
                           when the event has one, as in `#[event(name = \"order.placed\", from = \
-                          OrderPlacedV1)]`";
+                          OrderPlacedV1)]`. It also takes the function that blanks the values of \
+                          a person in its stored events, as in `#[event(name = \"order.placed\", \
+                          redact = redact_placed)]`";
 
 const LONGEST_NAME: usize = 128;
 
@@ -52,6 +54,10 @@ const LONGEST_NAME: usize = 128;
 /// A struct that changed its shape names the struct of its older shape, as in
 /// `#[event(name = "order.placed", from = OrderPlacedV1)]`. The older struct is an event with the
 /// same stored name, and the event has a `From` of it.
+///
+/// `#[event(name = "order.placed", redact = redact_placed)]` adds the function to the program. An
+/// erasure of a person runs it on the stored events of the struct's shape. It is a
+/// `fn(person: &str, payload: &mut serde_json::Value)`.
 #[proc_macro_derive(Event, attributes(event))]
 pub fn derive_event(input: TokenStream) -> TokenStream {
     expand(event_of(input.into()))
@@ -80,6 +86,10 @@ pub fn derive_event_set(input: TokenStream) -> TokenStream {
 /// tenant that has its tables from a lower revision. The revision is an integer from 1, and 1
 /// without the argument. `clear` is an `async fn(tenant: &str) -> laravel::Result<()>` that deletes
 /// the tenant's rows of the projector's tables. A revision over 1 without `clear` doesn't compile.
+///
+/// `#[projector(name = "sales", erase = forget_sales)]` cleans the projector's tables when a person
+/// is erased. `erase` is an `async fn(tenant: &str, person: &str) -> laravel::Result<()>` that
+/// deletes the person's data from them.
 #[proc_macro_attribute]
 pub fn projector(attribute: TokenStream, item: TokenStream) -> TokenStream {
     expand(projector_of(attribute.into(), item.into()))
@@ -120,9 +130,10 @@ fn event_of(input: Tokens) -> syn::Result<Tokens> {
         );
         return Err(syn::Error::new(event.generics.span(), message));
     }
-    let (name, from) = name_of(&event)?;
+    let (name, from, redact) = name_of(&event)?;
     let shape = from.as_ref().map(|old| shape_after(ident, old));
     let check = from.as_ref().map(|old| same_event(ident, old));
+    let redaction = redact.as_ref().map(|redact| redaction_of(ident, redact));
 
     Ok(quote! {
         impl ::redhaven_sourcery::Event for #ident {
@@ -131,7 +142,19 @@ fn event_of(input: Tokens) -> syn::Result<Tokens> {
         }
 
         #check
+
+        #redaction
     })
+}
+
+fn redaction_of(event: &Ident, redact: &Path) -> Tokens {
+    let private = quote!(::redhaven_sourcery::__private);
+    let redaction = quote_spanned!(redact.span()=> #private::Redaction::of::<#event>(#redact));
+    quote! {
+        const _: () = {
+            #private::inventory::submit! { #redaction }
+        };
+    }
 }
 
 fn shape_after(event: &Ident, old: &Path) -> Tokens {
@@ -174,13 +197,16 @@ fn same_event(event: &Ident, old: &Path) -> Tokens {
     }
 }
 
-fn name_of(event: &DeriveInput) -> syn::Result<(LitStr, Option<Path>)> {
+type Named = (LitStr, Option<Path>, Option<Path>);
+
+fn name_of(event: &DeriveInput) -> syn::Result<Named> {
     let ident = &event.ident;
     let mut found = None;
     let attributes = event.attrs.iter();
     for attribute in attributes.filter(|attribute| attribute.path().is_ident("event")) {
         let mut name = None;
         let mut from: Option<Path> = None;
+        let mut redact: Option<Path> = None;
         let parsed = attribute.parse_nested_meta(|meta| {
             if meta.path.is_ident("name") && name.is_none() {
                 name = Some(meta.value()?.parse::<LitStr>()?);
@@ -190,12 +216,16 @@ fn name_of(event: &DeriveInput) -> syn::Result<(LitStr, Option<Path>)> {
                 from = Some(meta.value()?.parse()?);
                 return Ok(());
             }
+            if meta.path.is_ident("redact") && redact.is_none() {
+                redact = Some(meta.value()?.parse()?);
+                return Ok(());
+            }
             Err(meta.error(TAKES_NAME))
         });
         let name = name
             .filter(|_| parsed.is_ok())
             .ok_or_else(|| syn::Error::new(attribute.span(), TAKES_NAME))?;
-        if found.replace((name, from)).is_some() {
+        if found.replace((name, from, redact)).is_some() {
             let message = format!(
                 "`{ident}` has two `#[event]` attributes, and an event has one stored name. Keep \
                  one"
@@ -203,7 +233,7 @@ fn name_of(event: &DeriveInput) -> syn::Result<(LitStr, Option<Path>)> {
             return Err(syn::Error::new(attribute.span(), message));
         }
     }
-    let (name, from) = found.ok_or_else(|| {
+    let (name, from, redact) = found.ok_or_else(|| {
         let message = format!(
             "`{ident}` has no stored name. Add `#[event(name = \"...\")]` above it, such as \
              `#[event(name = \"order.placed\")]`. Sourcery stores the event under that name, and \
@@ -235,7 +265,7 @@ fn name_of(event: &DeriveInput) -> syn::Result<(LitStr, Option<Path>)> {
         return Err(syn::Error::new(old.span(), message));
     }
 
-    Ok((name, from))
+    Ok((name, from, redact))
 }
 
 fn event_set_of(input: Tokens) -> syn::Result<Tokens> {
@@ -386,8 +416,8 @@ const SHAPE: &str = "async fn sales(event: Sales, recorded: &Recorded) -> larave
 
 fn projector_of(attribute: Tokens, item: Tokens) -> syn::Result<Tokens> {
     let handler = handler_of("projector", item)?;
-    let Attribute { name, replays } = projector_attribute(attribute, &handler.sig.ident)?;
-    submitted("projector", &handler, &name, |_| replays)
+    let Attribute { name, also } = projector_attribute(attribute, &handler.sig.ident)?;
+    submitted("projector", &handler, &name, |_| Some(also))
 }
 
 fn reactor_of(attribute: Tokens, item: Tokens) -> syn::Result<Tokens> {
@@ -479,33 +509,34 @@ fn submitted(
 
 struct Attribute {
     name: LitStr,
-    replays: Option<Tokens>,
+    also: Tokens,
 }
 
 fn projector_attribute(attribute: Tokens, ident: &Ident) -> syn::Result<Attribute> {
     let takes = format!(
         "`#[projector]` takes the stored name of the projector, as in `#[projector(name = \
          \"sales\")]`. Sourcery stores the checkpoint of `{ident}` under that name. After the \
-         name, it takes `revision` and `clear`, as in `#[projector(name = \"sales\", revision = \
-         2, clear = clear_sales)]`"
+         name, it takes `revision`, `clear` and `erase`, as in `#[projector(name = \"sales\", \
+         revision = 2, clear = clear_sales, erase = forget_sales)]`"
     );
     let span = attribute.span();
     let parsed = (|input: ParseStream| {
-        let (mut name, mut revision, mut clear) = (None, None, None);
+        let (mut name, mut revision, mut clear, mut erase) = (None, None, None, None);
         for argument in Punctuated::<Argument, Token![,]>::parse_terminated(input)? {
             let twice = match argument {
                 Argument::Name(value) => name.replace(value).is_some(),
                 Argument::Revision(value) => revision.replace(value).is_some(),
                 Argument::Clear(value) => clear.replace(value).is_some(),
+                Argument::Erase(value) => erase.replace(value).is_some(),
             };
             if twice {
                 return Err(input.error("an argument is there twice"));
             }
         }
-        Ok((name, revision, clear))
+        Ok((name, revision, clear, erase))
     })
     .parse2(attribute);
-    let Ok((Some(name), revision, clear)) = parsed else {
+    let Ok((Some(name), revision, clear, erase)) = parsed else {
         return Err(syn::Error::new(span, takes));
     };
     let name = checked_name("projector", name, ident)?;
@@ -548,7 +579,23 @@ fn projector_attribute(attribute: Tokens, ident: &Ident) -> syn::Result<Attribut
         }
     });
 
-    Ok(Attribute { name, replays })
+    let erases = erase.map(|erase| {
+        let start = quote_spanned!(erase.span()=> ::std::boxed::Box::pin(#erase(tenant, person)));
+        quote! {
+            .erases({
+                fn __redhaven_sourcery_erase<'a>(
+                    tenant: &'a str,
+                    person: &'a str,
+                ) -> ::redhaven_sourcery::__private::Handling<'a> {
+                    #start
+                }
+                __redhaven_sourcery_erase
+            })
+        }
+    });
+    let also = quote!(#replays #erases);
+
+    Ok(Attribute { name, also })
 }
 
 fn reactor_attribute(attribute: Tokens, ident: &Ident) -> syn::Result<LitStr> {
@@ -579,6 +626,7 @@ enum Argument {
     Name(LitStr),
     Revision(LitInt),
     Clear(Path),
+    Erase(Path),
 }
 
 impl Parse for Argument {
@@ -589,6 +637,7 @@ impl Parse for Argument {
             "name" => input.parse().map(Self::Name),
             "revision" => input.parse().map(Self::Revision),
             "clear" => input.parse().map(Self::Clear),
+            "erase" => input.parse().map(Self::Erase),
             _ => Err(syn::Error::new(key.span(), "no such argument")),
         }
     }
@@ -721,6 +770,9 @@ mod tests {
             quote!(#[event(name = "order.placed", from = A, from = B)]),
             quote!(#[event(name = "order.placed", from = "A")]),
             quote!(#[event(name = "order.placed", from)]),
+            quote!(#[event(name = "order.placed", redact = a, redact = b)]),
+            quote!(#[event(name = "order.placed", redact = "a")]),
+            quote!(#[event(redact = redact_placed)]),
             quote!(#[event(from = OrderPlacedV1)]),
             quote!(#[event()]),
             quote!(#[event]),
@@ -733,7 +785,9 @@ mod tests {
                 expanded,
                 "`#[event]` takes the stored name of the event, as in \
                  `#[event(name = \"order.placed\")]`, and the struct of its older shape when the \
-                 event has one, as in `#[event(name = \"order.placed\", from = OrderPlacedV1)]`",
+                 event has one, as in `#[event(name = \"order.placed\", from = OrderPlacedV1)]`. \
+                 It also takes the function that blanks the values of a person in its stored \
+                 events, as in `#[event(name = \"order.placed\", redact = redact_placed)]`",
                 "for {wrong}",
             );
         }
@@ -795,6 +849,38 @@ mod tests {
                 struct OrderPlaced;
             )));
             assert_eq!(event, expected.to_string());
+        }
+    }
+
+    #[test]
+    fn an_event_submits_its_redact_for_its_own_shape() {
+        let expected = quote! {
+            const _: () = {
+                ::redhaven_sourcery::__private::inventory::submit! {
+                    ::redhaven_sourcery::__private::Redaction::of::<OrderPlaced>(old::redact)
+                }
+            };
+        }
+        .to_string();
+        let expanded = |attribute| {
+            text(event_of(quote!(
+                #attribute
+                struct OrderPlaced;
+            )))
+        };
+        for (with, without) in [
+            (
+                quote!(#[event(name = "order.placed", redact = old::redact)]),
+                quote!(#[event(name = "order.placed")]),
+            ),
+            (
+                quote!(#[event(redact = old::redact, from = V1, name = "order.placed")]),
+                quote!(#[event(name = "order.placed", from = V1)]),
+            ),
+        ] {
+            let without = expanded(without);
+            assert!(!without.contains("submit"));
+            assert_eq!(expanded(with), format!("{without} {expected}"));
         }
     }
 
@@ -1109,8 +1195,9 @@ mod tests {
         );
         let takes = "`#[projector]` takes the stored name of the projector, as in \
                      `#[projector(name = \"sales\")]`. Sourcery stores the checkpoint of `sales` \
-                     under that name. After the name, it takes `revision` and `clear`, as in \
-                     `#[projector(name = \"sales\", revision = 2, clear = clear_sales)]`";
+                     under that name. After the name, it takes `revision`, `clear` and `erase`, \
+                     as in `#[projector(name = \"sales\", revision = 2, clear = clear_sales, \
+                     erase = forget_sales)]`";
         for wrong in [
             quote!(),
             quote!("sales"),
@@ -1120,6 +1207,8 @@ mod tests {
             quote!(name = "sales", name = "x"),
             quote!(name = "sales", revision = "2"),
             quote!(name = "sales", clear = 1),
+            quote!(name = "sales", erase = 1),
+            quote!(name = "sales", erase = a, erase = b),
             quote!(revision = 1),
         ] {
             let error = error(projector_of(wrong.clone(), handler.clone()));
@@ -1193,6 +1282,42 @@ mod tests {
              tenant's rows of the projector's tables, and name it, as in `#[projector(name = \
              \"daily\", revision = 2, clear = clear_sales)]`"
         );
+    }
+
+    #[test]
+    fn a_projector_takes_an_erase_with_a_clear_or_without_one() {
+        let expanded = |attribute| {
+            text(projector_of(
+                attribute,
+                quote!(
+                    async fn sales(event: Sales, recorded: &Recorded) -> laravel::Result<()> {}
+                ),
+            ))
+        };
+        let erases = quote! {
+            .erases({
+                fn __redhaven_sourcery_erase<'a>(
+                    tenant: &'a str,
+                    person: &'a str,
+                ) -> ::redhaven_sourcery::__private::Handling<'a> {
+                    ::std::boxed::Box::pin(tables::forget(tenant, person))
+                }
+                __redhaven_sourcery_erase
+            })
+        }
+        .to_string();
+        let plain = expanded(quote!(name = "sales"));
+        let clears = expanded(quote!(name = "sales", clear = tables::clear));
+        let alone = expanded(quote!(name = "sales", erase = tables::forget));
+        let both = expanded(quote!(
+            erase = tables::forget,
+            name = "sales",
+            clear = tables::clear
+        ));
+        assert!(!plain.contains("erases") && !clears.contains("erases"));
+        assert_eq!(alone.replace(&format!(" {erases}"), ""), plain);
+        assert_eq!(both.replace(&format!(" {erases}"), ""), clears);
+        assert!(both.contains("replays") && alone != plain && both != clears);
     }
 
     #[test]
@@ -1325,6 +1450,7 @@ mod tests {
             quote!(name = "mail", name = "x"),
             quote!(name = "mail", revision = 2),
             quote!(name = "mail", clear = clear),
+            quote!(name = "mail", erase = forget),
             quote!(name = "mail", tries = 3),
         ] {
             assert_eq!(
