@@ -13,7 +13,9 @@ use common::deployment::{
     tables_locked_by, together,
 };
 use common::scoped::{position, replay, restart, round, run};
-use common::{Order, OrderError, OrderEvent, OrderPlaced, OrderShipped, server_error, sourcery};
+use common::{
+    Order, OrderError, OrderEvent, OrderPlaced, OrderShipped, attempts, server_error, sourcery,
+};
 use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::testing::prelude::*;
 use redhaven_sourcery::__private::{Ended, LIMITS, Limits, Ran, Round};
@@ -645,6 +647,69 @@ async fn the_events_before_a_failing_event_commit_and_its_next_attempt_waits_a_s
         assert_eq!(run("sales", "once", LIMITS).await?, ran(3, Ended::Done));
         assert_eq!(positions("once", "sales").await?, from_1(5));
         assert_eq!(checkpoint_of("once", "sales").await?, Checkpoint::at(5));
+        Ok(())
+    })
+    .await;
+}
+
+/// The reads of `sourcery_positions` in `sent`, each with its limit alone.
+fn limits_of_the_reads(sent: &Mutex<Vec<String>>) -> Vec<String> {
+    std::mem::take(&mut *sent.lock().unwrap())
+        .iter()
+        .filter(|sql| sql.starts_with("select") && sql.contains("sourcery_positions"))
+        .map(|sql| sql.rsplit(' ').next().unwrap().to_owned())
+        .collect()
+}
+
+#[laravel::test]
+async fn a_round_reads_the_checkpoint_s_event_and_its_batch_at_once_and_one_that_waits_reads_no_batch()
+ {
+    deployed("projector_one_read", async || {
+        append::<Order>("one_read", "1", 3, false).await?;
+        drain("one_read").await?;
+        let sent = attempts();
+        assert_eq!(
+            run("sales", "one_read", limits(2, 1)).await?,
+            ran(2, Ended::Limits)
+        );
+        assert_eq!(limits_of_the_reads(&sent), ["2"]);
+        fail("one_read", "sales", 3, 1);
+        assert_eq!(
+            run("sales", "one_read", LIMITS).await?,
+            ran(0, Ended::Waits)
+        );
+        assert_eq!(limits_of_the_reads(&sent), ["201"]);
+        assert_eq!(
+            run("sales", "one_read", LIMITS).await?,
+            ran(0, Ended::Waits)
+        );
+        assert_eq!(limits_of_the_reads(&sent), ["1"]);
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn a_checkpoint_whose_event_lost_its_row_and_kept_its_position_goes_on_with_the_next_event() {
+    deployed("projector_lost_row", async || {
+        append::<Order>("lost_row", "1", 4, false).await?;
+        drain("lost_row").await?;
+        assert_eq!(
+            run("sales", "lost_row", limits(2, 1)).await?,
+            ran(2, Ended::Limits)
+        );
+        db::table("sourcery_events")
+            .filter(col("tenant_id").eq("lost_row") & col("version").eq(2_i64))
+            .delete()
+            .await?;
+
+        assert_eq!(
+            run("sales", "lost_row", limits(1, 1)).await?,
+            ran(1, Ended::Limits)
+        );
+        assert_eq!(positions("lost_row", "sales").await?, from_1(3));
+        assert_eq!(run("sales", "lost_row", LIMITS).await?, ran(1, Ended::Done));
+        assert_eq!(reported("lost_row"), [] as [String; 0]);
         Ok(())
     })
     .await;

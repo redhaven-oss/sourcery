@@ -2,9 +2,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::pin;
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::task::Poll;
+use std::task::{Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use laravel::config::app::Environment;
@@ -15,6 +14,9 @@ use laravel::context::Context;
 use laravel::db::{self, Driver};
 use laravel::foundation::{Host, ServiceProvider};
 use laravel::time::{Timestamp, ToSpan};
+use tokio::runtime::{Handle, Runtime};
+use tokio::sync::Notify;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::build::{self, Builder, Job, Request};
 use crate::erase::erase;
@@ -94,7 +96,8 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// `sourcery_visit_<n>_<k>`, with lock waits of 10 seconds at most. On MySQL and MariaDB it runs at
 /// READ COMMITTED, unless the binary log is in statement format: then it keeps REPEATABLE READ. Each round on MySQL and MariaDB reads its session's lock wait first: a value other than 10
 /// seconds means a proxy that shares server sessions between clients, and fails the visit. A slot
-/// runs its visits on a thread of its own, on the application's runtime. Each visit
+/// runs its visits on a thread of its own, on the application's runtime. The same thread waits for
+/// the slot's connection, so an answer of the database wakes no other thread. Each visit
 /// runs in a new context of the application, so a `laravel::once` of a handler lasts one visit.
 ///
 /// A projector that is more than 200 events behind when it is new for a tenant, or replays, is
@@ -176,7 +179,7 @@ impl ServiceProvider for SourceryServiceProvider {
             .name(REACTIONS);
         for n in 0..slots {
             app.ticks()
-                .every(1.millisecond(), move |poller: Inject<Poller>| {
+                .every(1.microsecond(), move |poller: Inject<Poller>| {
                     slot_tick(poller, n, slots)
                 })
                 .name(format!("sourcery:slot:{n}"));
@@ -461,8 +464,13 @@ async fn slot_tick(poller: Inject<Poller>, n: usize, slots: usize) -> laravel::R
     match poller.next(share).await? {
         None => Ok(()),
         Some(Work::Visit(tenant)) => {
+            let (visiting, of) = (poller.clone(), tenant.clone());
             let done = poller
-                .dispatch(n, |slot| visit(poller.clone(), tenant.clone(), slot))
+                .dispatch(
+                    n,
+                    |slot| read_signals(slot, tenant.clone()),
+                    |slot, read| visit(visiting, of, slot, read),
+                )
                 .await;
             poller.visited(&tenant);
             done
@@ -491,7 +499,7 @@ fn share_of_a_build(n: usize, slots: usize) -> Share {
     }
 }
 
-type OnThread = Box<dyn FnOnce() + Send>;
+type OnThread = Box<dyn FnOnce(&Runtime) + Send>;
 
 #[doc(hidden)]
 #[derive(Clone)]
@@ -501,7 +509,7 @@ struct Shared {
     lease: Mutex<Lease>,
     queue: Mutex<Queue>,
     builder: Mutex<Builder>,
-    filled: tokio::sync::Notify,
+    filled: Notify,
     threads: Mutex<Vec<Option<Thread>>>,
     times: Mutex<Times>,
     tally: Mutex<Tally>,
@@ -518,7 +526,7 @@ struct Reactions {
 
 #[derive(Clone)]
 struct Thread {
-    jobs: Sender<OnThread>,
+    jobs: UnboundedSender<OnThread>,
     slot: Slot,
 }
 
@@ -580,7 +588,7 @@ impl Poller {
             lease: Mutex::new(Lease::of(laravel::str::uuid().to_string())),
             queue: Mutex::new(Queue::default()),
             builder: Mutex::new(Builder::default()),
-            filled: tokio::sync::Notify::new(),
+            filled: Notify::new(),
             threads: Mutex::new(Vec::new()),
             times: Mutex::new(TIMES),
             tally: Mutex::new(Tally::default()),
@@ -938,8 +946,13 @@ impl Poller {
     }
 
     async fn build(&self, n: usize, job: Job) {
+        let (poller, of) = (self.clone(), job.clone());
         let built = self
-            .dispatch(n, |slot| build_visit(self.clone(), job.clone(), slot))
+            .dispatch(
+                n,
+                |slot| read_signals(slot, job.tenant.clone()),
+                |slot, _| build_visit(poller, of, slot),
+            )
             .await;
         let outcome = built.unwrap_or_else(|error| Outcome::of(failed(THE_VISIT, &error)));
         let (next, failing) = next_signal(&job.tenant, &outcome, job.attempts);
@@ -964,24 +977,27 @@ impl Poller {
         self.queue().in_flight.remove(tenant);
     }
 
-    async fn dispatch<T: Send + 'static, V>(
+    async fn dispatch<T: Send + 'static, F, V>(
         &self,
         n: usize,
-        visit: impl FnOnce(Slot) -> V,
+        first: impl FnOnce(Slot) -> F,
+        visit: impl FnOnce(Slot, F::Output) -> V + Send + 'static,
     ) -> laravel::Result<T>
     where
+        F: Future + Send + 'static,
         V: Future<Output = laravel::Result<T>> + Send + 'static,
     {
         let context = Context::current().ok_or_else(|| {
             laravel::Error::msg("a slot runs its visits inside a tick of the application")
         })?;
         let Thread { jobs, slot } = self.thread(n)?;
-        let visit = slot.clone().scope(visit(slot.clone()));
+        let first = context.clone().scope(first(slot.clone()));
         let (sent, received) = tokio::sync::oneshot::channel();
-        let handle = tokio::runtime::Handle::current();
-        let job: OnThread = Box::new(move || {
+        let app = Handle::current();
+        let job: OnThread = Box::new(move |own| {
             let done = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                handle.block_on(context.scope(visit))
+                let visit = visit(slot.clone(), own.block_on(first));
+                drive(&app, own, context.scope(slot.clone().scope(visit)))
             }));
             slot.clear();
             let unread = sent.send(done.unwrap_or_else(|panic| Err(panicked(&*panic))));
@@ -999,14 +1015,13 @@ impl Poller {
         if let Some(Some(thread)) = threads.get(n) {
             return Ok(thread.clone());
         }
-        let (sender, jobs) = std::sync::mpsc::channel::<OnThread>();
+        let (sender, jobs) = unbounded_channel();
+        let own = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
         std::thread::Builder::new()
             .name(format!("sourcery-slot-{n}"))
-            .spawn(move || {
-                for job in jobs {
-                    job();
-                }
-            })?;
+            .spawn(move || run_jobs(&own, jobs))?;
         if threads.len() <= n {
             threads.resize(n + 1, None);
         }
@@ -1020,15 +1035,19 @@ impl Poller {
         Ok(thread)
     }
 
-    async fn visit_on(&self, slot: &Slot, tenant: &str) -> laravel::Result<()> {
+    async fn visit_on(
+        &self,
+        slot: &Slot,
+        tenant: &str,
+        read: laravel::Result<queue::Read>,
+    ) -> laravel::Result<()> {
         if !self.valid(Instant::now()) {
             return Ok(());
         }
-        let read = queue::read(tenant).await?;
         let Claimed::Visit {
             continuation,
             attempts,
-        } = queue::claim(read).await?
+        } = queue::claim(read?).await?
         else {
             return Ok(());
         };
@@ -1045,6 +1064,41 @@ impl Poller {
         }
         finished
     }
+}
+
+fn run_jobs(own: &Runtime, mut jobs: UnboundedReceiver<OnThread>) {
+    while let Some(job) = own.block_on(jobs.recv()) {
+        job(own);
+    }
+}
+
+struct Woken(Notify);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+fn drive<T>(app: &Handle, own: &Runtime, visit: impl Future<Output = T>) -> T {
+    let mut visit = pin!(visit);
+    let woken = Arc::new(Woken(Notify::new()));
+    let waker = Waker::from(Arc::clone(&woken));
+    let mut context = std::task::Context::from_waker(&waker);
+    loop {
+        let polled = async { visit.as_mut().poll(&mut context) };
+        if let Poll::Ready(done) = app.block_on(polled) {
+            return done;
+        }
+        own.block_on(async {
+            woken.0.notified().await;
+            tokio::task::yield_now().await;
+        });
+    }
+}
+
+async fn read_signals(slot: Slot, tenant: String) -> laravel::Result<queue::Read> {
+    on_connection_of(&slot, || queue::read(&tenant)).await
 }
 
 fn panicked(panic: &(dyn std::any::Any + Send)) -> laravel::Error {
@@ -1291,8 +1345,13 @@ fn slot_connection(slot: &Slot) -> laravel::Result<Option<String>> {
     Ok(Some(name))
 }
 
-async fn visit(poller: Poller, tenant: String, slot: Slot) -> laravel::Result<()> {
-    on_connection_of(&slot, || Box::pin(poller.visit_on(&slot, &tenant))).await
+async fn visit(
+    poller: Poller,
+    tenant: String,
+    slot: Slot,
+    read: laravel::Result<queue::Read>,
+) -> laravel::Result<()> {
+    on_connection_of(&slot, || Box::pin(poller.visit_on(&slot, &tenant, read))).await
 }
 
 async fn build_visit(poller: Poller, job: Job, slot: Slot) -> laravel::Result<Outcome> {
@@ -1698,6 +1757,38 @@ mod tests {
     use super::*;
 
     const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    #[test]
+    fn a_visit_polls_in_the_application_s_runtime_and_the_tasks_of_the_slot_s_run_while_it_waits() {
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let app = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .build()
+                .unwrap();
+            let own = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let of_the_slot = own.spawn(tokio::task::yield_now());
+            let visit = async {
+                of_the_slot.await.unwrap();
+                let beside_a_visit_that_never_sleeps = own.spawn(tokio::task::yield_now());
+                while !beside_a_visit_that_never_sleeps.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+                let blocked = tokio::task::block_in_place(|| "a handler can block in place");
+                (blocked, Handle::current().runtime_flavor())
+            };
+            sent.send(drive(app.handle(), &own, visit)).unwrap();
+        });
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(10)),
+            Ok((
+                "a handler can block in place",
+                tokio::runtime::RuntimeFlavor::MultiThread
+            ))
+        );
+    }
 
     fn due(key: i64, tenant: &str) -> Due {
         Due {

@@ -81,6 +81,21 @@ async fn first(_: Placed, recorded: &Recorded) -> laravel::Result<()> {
                 .scalar::<i64>()
                 .await?;
         }
+        "drives" => {
+            let (entered, blocks) = tokio::sync::oneshot::channel();
+            let (done, frees) = std::sync::mpsc::channel();
+            let blocked = laravel::task::spawn(async move {
+                entered.send(()).unwrap();
+                frees.recv_timeout(SECOND * 5).is_ok()
+            });
+            blocks.await?;
+            db::default_connection()?
+                .query("SELECT 2")
+                .scalar::<i64>()
+                .await?;
+            done.send(()).ok();
+            *DROVE.lock().unwrap() = Some(blocked.await?);
+        }
         "elsewhere" => {
             db::using_connection("down", async {
                 db::default_connection()?
@@ -94,6 +109,10 @@ async fn first(_: Placed, recorded: &Recorded) -> laravel::Result<()> {
     }
     ran("a_first", recorded).await
 }
+
+/// Whether a statement of the handler `first` ended for the tenant `drives` while a task blocked the
+/// runtime of the application, which has one thread in a test.
+static DROVE: Mutex<Option<bool>> = Mutex::new(None);
 
 /// How long `first` waits inside its round for the tenant `idle`: past the 10 seconds after which
 /// the server ends a session that sits in a transaction.
@@ -1352,6 +1371,31 @@ async fn a_slot_visits_one_tenant_at_a_time_on_its_own_thread_and_connection() {
                 assert_ne!(c[0].0, a[0].0, "slot 1 has a thread of its own");
                 assert_eq!(c[0].1, "sourcery_visit_1_0");
             }
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn a_slot_drives_its_connection_on_its_own_thread_while_the_application_s_runtime_is_blocked()
+{
+    let deployment = Deployment::new("poller_drives");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            redhaven_tenant_contract::enter(scope("drives"), async {
+                stream::<Order>("7").execute(|order| order.place(1)).await
+            })
+            .await?;
+            take(&app).await;
+            slot(&app, 0).await;
+
+            assert_eq!(ran_for("drives").len(), 3);
+            assert_eq!(
+                *DROVE.lock().unwrap(),
+                Some(true),
+                "a statement of the slot ends while the application's runtime is blocked"
+            );
             Ok(())
         })
         .await;
