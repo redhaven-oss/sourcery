@@ -1,32 +1,3 @@
-//! Values that belong to a person, such as a name or an email address, which an event refers to and
-//! never holds.
-//!
-//! An event stays for ever, and a person can ask that you erase their data. So give each personal
-//! value of an event the type [`Personal`], and say whose it is:
-//!
-//! ```
-//! use redhaven_sourcery::{Event, Personal};
-//! use serde::{Deserialize, Serialize};
-//!
-//! #[derive(Event, Serialize, Deserialize)]
-//! #[event(name = "order.placed")]
-//! struct OrderPlaced {
-//!     total: u64,
-//!     email: Personal<String>,
-//! }
-//!
-//! let customer_id = 42;
-//! let event = OrderPlaced {
-//!     total: 2500,
-//!     email: Personal::new(customer_id, "ann@example.com".to_owned()),
-//! };
-//! assert_eq!(event.email.get().map(String::as_str), Some("ann@example.com"));
-//! assert_eq!(event.email.person(), "42");
-//! ```
-//!
-//! The [crate docs](crate#personal-data) say where the value lies, and what stays yours to look
-//! after.
-
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Debug, Display};
@@ -107,6 +78,31 @@ impl<T> Personal<T> {
         }
     }
 
+    /// The place of a value of the person whose ID is `person`, without the value:
+    /// [`get`](Self::get) gives `None`.
+    ///
+    /// The `From` of an older event gives it when the `redact` of that event blanked the value. A
+    /// test gives it to an aggregate, to show what the aggregate does after an erasure. An event
+    /// with it holds no value, so it is appended for an erased person too.
+    ///
+    /// The ID has the rules of [`new`](Self::new).
+    ///
+    /// ```
+    /// use redhaven_sourcery::Personal;
+    ///
+    /// let email: Personal<String> = Personal::erased(42);
+    /// assert_eq!((email.person(), email.get()), ("42", None));
+    /// ```
+    #[must_use]
+    pub fn erased(person: impl Display) -> Self {
+        Self {
+            marker: Marker {
+                person: person.to_string(),
+                value: None,
+            },
+        }
+    }
+
     /// The value. `None` when it was erased.
     #[must_use]
     pub const fn get(&self) -> Option<&T> {
@@ -131,22 +127,26 @@ impl<T> Debug for Personal<T> {
 
 impl<T: Serialize> Serialize for Personal<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(length) = invalid_length(&self.marker.person) {
+            return Err(S::Error::custom(format!(
+                "the ID of a person in a `Personal` has {length} characters, or an `@`, and it \
+                 has 1 to 128 characters and no `@`, because it stays in the events for ever; \
+                 name the person by an ID of your own, such as the key of the person's row"
+            )));
+        }
         if self.marker.value.is_some() {
-            let person = &self.marker.person;
-            let length = person.chars().count();
-            if !(1..=LONGEST_PERSON).contains(&length) || person.contains('@') {
-                return Err(S::Error::custom(format!(
-                    "the ID of a person in a `Personal` has {length} characters, or an `@`, and it \
-                     has 1 to 128 characters and no `@`, because it stays in the events for ever; \
-                     name the person by an ID of your own, such as the key of the person's row"
-                )));
-            }
             SERIALIZED.set(SERIALIZED.get() + 1);
         }
         let mut fields = serializer.serialize_struct("Personal", 1)?;
         fields.serialize_field(MARKER, &self.marker)?;
         fields.end()
     }
+}
+
+pub(crate) fn invalid_length(person: &str) -> Option<usize> {
+    let length = person.chars().count();
+    let valid = (1..=LONGEST_PERSON).contains(&length) && !person.contains('@');
+    (!valid).then_some(length)
 }
 
 pub(crate) type Values = BTreeMap<String, Vec<Value>>;
@@ -212,6 +212,14 @@ pub(crate) fn take_out(json: &mut Value, values: &mut Values) {
             list.push(value);
         }
     });
+}
+
+pub(crate) fn without_values(json: &Value) -> Value {
+    let mut json = json.clone();
+    each_marker(&mut json, &mut |marker| {
+        marker.remove(VALUE);
+    });
+    json
 }
 
 pub(crate) async fn admit(
@@ -307,6 +315,12 @@ pub(crate) async fn put_back(
             col(of(COLUMN)).eq(col(format!("{table}.{COLUMN}")))
                 & col(of("event_id")).eq(col(format!("{table}.{id}"))),
         )
+        .left_join(
+            PEOPLE,
+            col(format!("{PEOPLE}.{COLUMN}")).eq(col(of(COLUMN)))
+                & col(format!("{PEOPLE}.{PERSON}")).eq(col(of(PERSON))),
+        )
+        .filter(col(format!("{PEOPLE}.erased_at")).is_null())
         .select([format!("{table}.{place}"), of(PERSON), of("data")])
         .use_write_connection()
         .get()

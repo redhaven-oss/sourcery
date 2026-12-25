@@ -1065,7 +1065,7 @@ async fn sourcery_replay_asks_for_a_replay_of_one_tenant_or_of_each_and_the_buil
             .await
             .assert_failed()
             .assert_error_output_contains("couldn't run work in the tenant `held` now");
-        HELD.lock().unwrap().clear();
+        HELD.lock().unwrap().retain(|held| held != "held");
         replay_each(&app)
             .await
             .assert_successful()
@@ -1137,6 +1137,62 @@ async fn sourcery_replay_names_what_it_cant_replay_and_passes_over_a_tenant_that
             .await
             .assert_failed()
             .assert_error_output_contains("run `sourcery:replay daily --tenant=deleting`");
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn sourcery_erase_needs_a_tenant_that_the_tenancy_package_has() {
+    deployed("erase_command", async |app| {
+        let people = async || -> laravel::Result<Vec<(String, String)>> {
+            db::table("sourcery_people")
+                .select(["tenant_id", "person"])
+                .filter(col("erased_at").is_not_null())
+                .order_by("tenant_id")
+                .get()
+                .await
+        };
+        let erase = async |arguments: &str| {
+            let command = format!("sourcery:erase {arguments}");
+            let run = async { app.command(&command).await };
+            bounded(&command, "a batch of the erasure comes again", run).await
+        };
+        HELD.lock().unwrap().push("held_person".into());
+        for (command, error) in [
+            (
+                "42",
+                "name the tenant, as in `sourcery:erase 42 --tenant=acme`",
+            ),
+            (
+                "42 --tenant=gone",
+                "the tenancy package has no tenant `gone`",
+            ),
+            (
+                "42 --tenant=held_person",
+                "couldn't run work in the tenant `held_person` now; run `sourcery:erase 42 \
+                 --tenant=held_person` again",
+            ),
+            (
+                "42 --tenant=deleting",
+                "is being deleted or created; the erasure of the person stopped before its end",
+            ),
+        ] {
+            erase(command)
+                .await
+                .assert_failed()
+                .assert_error_output_contains(error);
+        }
+        assert_eq!(people().await?, []);
+
+        HELD.lock().unwrap().retain(|held| held != "held_person");
+        for tenant in ["", "held_person"] {
+            erase(&format!("42 --tenant={tenant}"))
+                .await
+                .assert_successful();
+        }
+        let closed = ["", "held_person"].map(|tenant| (tenant.to_owned(), "42".to_owned()));
+        assert_eq!(people().await?, closed);
         Ok(())
     })
     .await;

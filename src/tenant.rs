@@ -81,6 +81,10 @@ pub(crate) fn one_database(tenant: &str, found: Option<String>) -> Result<(), Er
     }
 }
 
+pub(crate) fn has_a_tenancy_package() -> bool {
+    redhaven_tenant_contract::tenancy().is_some()
+}
+
 pub(crate) fn own_database() -> Option<String> {
     redhaven_tenant_contract::connection()
 }
