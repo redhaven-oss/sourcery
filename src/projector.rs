@@ -15,10 +15,12 @@ use crate::error::{Cause, Error, Work};
 use crate::event::{self, EventSet};
 use crate::order::{self, Hold, LIMITS, Limits, Ordered};
 use crate::stop;
-use crate::tenant::{CHECKPOINTS, COLUMN, HEADS, Tenant};
+use crate::tenant::{CHECKPOINTS, COLUMN, EVENTS, HEADS, POSITIONS, REACTIONS, Tenant};
 
+pub(crate) const REACTORS: &str = "sourcery_reactors";
 const FIRST_REVISION: i32 = 1;
 const ASKED_TO_REPLAY: i32 = 0;
+const FIRST_PAGE: i64 = 200;
 const MOST_ATTEMPTS: u32 = 10;
 const CLEAR_ATTEMPTS: u32 = 3;
 const IDLE: Duration = Duration::from_secs(10);
@@ -34,8 +36,8 @@ const MYSQL_LOCK_WAIT_TIMEOUT: u16 = 1205;
 const SQLITE_NOMEM_IOERR_FULL: [i32; 3] = [7, 10, 13];
 const SQLITE_PRIMARY_CODE: i32 = 0xff;
 
-/// Where and when an event was recorded: what a read table needs beside the event itself. A
-/// projector's handler gets it with each event.
+/// Where and when an event was recorded: what a read table needs beside the event itself. The
+/// handler of a projector or of a reactor gets it with each event.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Recorded {
@@ -108,6 +110,7 @@ pub struct Projector {
     at: &'static str,
     revision: i32,
     clear: Option<Clear>,
+    reacts: Option<&'static [&'static str]>,
 }
 
 impl Projector {
@@ -121,7 +124,16 @@ impl Projector {
             at,
             revision: FIRST_REVISION,
             clear: None,
+            reacts: None,
         }
+    }
+
+    /// The reactor whose event set has the stored names `names`, as `#[reactor]` submits it. A
+    /// round of it writes a reaction for each event of those names, and a job runs the handler.
+    #[must_use]
+    pub const fn reacts(mut self, names: &'static [&'static str]) -> Self {
+        self.reacts = Some(names);
+        self
     }
 
     /// The projector at the revision `revision`, whose tables `clear` clears before Sourcery replays
@@ -140,16 +152,21 @@ impl Projector {
     pub(crate) const fn revision(&self) -> i32 {
         self.revision
     }
+
+    pub(crate) const fn is_a_reactor(&self) -> bool {
+        self.reacts.is_some()
+    }
 }
 
 inventory::collect!(Projector);
 
-/// What the handler of a projector returns: `laravel::Result<()>`.
+/// What the handler of a projector or of a reactor returns: `laravel::Result<()>`.
 ///
 /// A handler with another one doesn't compile, with a message that names the fix.
 /// `compile-errors/tests/messages.rs` checks the message.
 #[diagnostic::on_unimplemented(
-    message = "a projector returns `laravel::Result<()>`, and this one returns `{Self}`",
+    message = "a projector or a reactor returns `laravel::Result<()>`, and this one returns \
+               `{Self}`",
     label = "the handler returns `{Self}`",
     note = "write the handler as `async fn sales(event: Sales, recorded: &Recorded) -> \
             laravel::Result<()>`"
@@ -169,13 +186,13 @@ impl Returned for laravel::Result<()> {
     }
 }
 
-/// The second argument of the handler of a projector: `&Recorded`.
+/// The second argument of the handler of a projector or of a reactor: `&Recorded`.
 ///
 /// A handler with another one doesn't compile, with a message that names the fix.
 /// `compile-errors/tests/messages.rs` checks the message.
 #[diagnostic::on_unimplemented(
-    message = "a projector takes where each event was recorded as `&Recorded`, and this one takes \
-               `{Self}`",
+    message = "a projector or a reactor takes where each event was recorded as `&Recorded`, and \
+               this one takes `{Self}`",
     label = "the handler takes `{Self}`",
     note = "write the handler as `async fn sales(event: Sales, recorded: &Recorded) -> \
             laravel::Result<()>`"
@@ -215,9 +232,10 @@ where
     const {
         assert!(
             event::of_some_aggregate(E::NAMES),
-            "a projector names only events of aggregates, and the stored name of an event of an \
-             aggregate starts with the aggregate's stored name and a dot, as `order.placed`; give \
-             each event in the projector's event set the stored name of an aggregate's event"
+            "a projector or a reactor names only events of aggregates, and the stored name of an \
+             event of an aggregate starts with the aggregate's stored name and a dot, as \
+             `order.placed`; give each event in its event set the stored name of an aggregate's \
+             event"
         );
     }
     let Some(read) = E::from_stored(name, shape, payload) else {
@@ -229,11 +247,11 @@ where
     }))
 }
 
-/// Each projector of the program, in the order of their stored names.
+/// Each projector and each reactor of the program, in the order of their stored names.
 ///
 /// # Errors
 ///
-/// [`Error::SameProjectorName`] when two projectors have one stored name.
+/// [`Error::SameProjectorName`] when two of them have one stored name.
 pub fn projectors() -> Result<Vec<&'static Projector>, Error> {
     let mut all: Vec<&'static Projector> = inventory::iter::<Projector>.into_iter().collect();
     all.sort_unstable_by_key(|projector| (projector.name, projector.at));
@@ -524,6 +542,7 @@ pub async fn restart(projector: &str) -> laravel::Result<()> {
 /// [`Error::ProjectorInTransaction`] inside a transaction, [`Error::UnknownProjector`],
 /// [`Error::SameProjectorName`], an error of the scope, [`Error::TenantUnreachable`] when the
 /// tenancy package's hold doesn't let the update commit, [`Error::NoClear`],
+/// [`Error::ReactorReplay`],
 /// [`Error::NotMigrated`], or the database's error.
 pub async fn replay(projector: &str) -> laravel::Result<bool> {
     clear(replayable(projector)?, true).await
@@ -531,6 +550,11 @@ pub async fn replay(projector: &str) -> laravel::Result<bool> {
 
 pub(crate) fn replayable(projector: &str) -> Result<&'static Projector, Error> {
     let projector = find(projector)?;
+    if projector.is_a_reactor() {
+        return Err(Error::ReactorReplay {
+            reactor: projector.name,
+        });
+    }
     if projector.clear.is_none() {
         return Err(Error::NoClear {
             projector: projector.name,
@@ -865,23 +889,8 @@ async fn round_of(
         cleared_by(clear, projector, tenant).await?;
         seen.failed = None;
     }
-    let mut last = (start, checkpoint.event);
-    let mut handled = 0;
-    let mut cut = false;
-    for ordered in batch {
-        if handled > 0 && stop::takes_no_more_events() {
-            cut = true;
-            break;
-        }
-        last = (ordered.position, Some(ordered.id));
-        stop::at_event(ordered.position);
-        if let Err(error) = handle(projector, tenant, ordered).await {
-            seen.failed = Some(handled);
-            return Err(error);
-        }
-        stop::unless_stopped()?;
-        handled += 1;
-    }
+    let from = (start, checkpoint.event);
+    let (last, handled, cut) = pass(projector, tenant, batch, from, seen).await?;
     let goes_live = lane == Lane::Live || (short && !cut);
     move_to(tenant, projector, last, goes_live, replays).await?;
     seen.hold
@@ -892,6 +901,95 @@ async fn round_of(
         position: last.0,
         cut,
     })
+}
+
+type Passed = ((i64, Option<Uuid>), u64, bool);
+
+async fn pass(
+    projector: &Projector,
+    tenant: &str,
+    batch: Vec<Ordered>,
+    mut last: (i64, Option<Uuid>),
+    seen: &mut Seen,
+) -> laravel::Result<Passed> {
+    let mut reactions = match projector.reacts {
+        Some(names) => Some(Reactions::of(projector, names).await?),
+        None => None,
+    };
+    let mut handled = 0;
+    let mut cut = false;
+    for ordered in batch {
+        if handled > 0 && stop::takes_no_more_events() {
+            cut = true;
+            break;
+        }
+        last = (ordered.position, Some(ordered.id));
+        stop::at_event(ordered.position);
+        let done = match &mut reactions {
+            Some(reactions) => reactions.add(projector, tenant, &ordered),
+            None => handle(projector, tenant, ordered).await,
+        };
+        if let Err(error) = done {
+            seen.failed = Some(handled);
+            return Err(error);
+        }
+        stop::unless_stopped()?;
+        handled += 1;
+    }
+    if let Some(reactions) = reactions {
+        reactions.insert().await?;
+    }
+    Ok((last, handled, cut))
+}
+
+struct Reactions {
+    names: &'static [&'static str],
+    started_at: Option<Timestamp>,
+    rows: Vec<Values>,
+}
+
+impl Reactions {
+    async fn of(reactor: &Projector, names: &'static [&'static str]) -> laravel::Result<Self> {
+        Ok(Self {
+            names,
+            started_at: started_at(reactor.name).await?,
+            rows: Vec::new(),
+        })
+    }
+
+    fn add(&mut self, reactor: &Projector, tenant: &str, ordered: &Ordered) -> laravel::Result<()> {
+        let old = self.started_at.is_some_and(|at| ordered.appended_at < at);
+        if old || !self.names.contains(&ordered.event.as_str()) {
+            return Ok(());
+        }
+        let (aggregate, event) = (&ordered.aggregate, &ordered.event);
+        if !event::of_the_aggregate(aggregate, event) {
+            return Err(of_no_aggregate(reactor, aggregate, event, ordered.position).into());
+        }
+        self.rows.push(values! {
+            tenant_id: tenant,
+            reactor: reactor.name,
+            event_id: ordered.id,
+            position: ordered.position,
+            queue_at: 0_i64,
+        });
+        Ok(())
+    }
+
+    async fn insert(self) -> laravel::Result<()> {
+        order::migrated(db::table(REACTIONS).insert(self.rows).await)?;
+        Ok(())
+    }
+}
+
+async fn started_at(reactor: &str) -> laravel::Result<Option<Timestamp>> {
+    let started_at = db::table(REACTORS)
+        .select(["started_at"])
+        .filter(col("reactor").eq(reactor))
+        .use_write_connection()
+        .first()
+        .await;
+    order::migrated(started_at)
 }
 
 async fn change(
@@ -964,7 +1062,7 @@ async fn cleared_by(clear: Clear, projector: &Projector, tenant: &str) -> larave
     .await
 }
 
-async fn unwound(
+pub(crate) async fn unwound(
     mut handling: Handling<'_>,
     panicked: impl Fn(String) -> laravel::Error,
 ) -> laravel::Result<()> {
@@ -984,6 +1082,20 @@ async fn unwound(
 }
 
 async fn handled_by(projector: &Projector, tenant: &str, ordered: Ordered) -> laravel::Result<()> {
+    let (recorded, stored) = apart(tenant, ordered);
+    match started(projector, &recorded, stored)? {
+        Some(handling) => handling.await,
+        None => Ok(()),
+    }
+}
+
+pub(crate) struct Stored {
+    event: String,
+    shape: i32,
+    payload: serde_json::Value,
+}
+
+pub(crate) fn apart(tenant: &str, ordered: Ordered) -> (Recorded, Stored) {
     let recorded = Recorded {
         id: ordered.id,
         tenant: tenant.to_owned(),
@@ -994,34 +1106,55 @@ async fn handled_by(projector: &Projector, tenant: &str, ordered: Ordered) -> la
         appended_at: ordered.appended_at,
         metadata: ordered.metadata,
     };
-    let shape = event::stored_shape(ordered.shape);
-    let handled = (projector.handle)(&ordered.event, shape, ordered.payload, &recorded);
-    match handled {
-        None => Ok(()),
+    let stored = Stored {
+        event: ordered.event,
+        shape: event::stored_shape(ordered.shape),
+        payload: ordered.payload,
+    };
+    (recorded, stored)
+}
+
+pub(crate) fn started<'a>(
+    projector: &Projector,
+    recorded: &'a Recorded,
+    stored: Stored,
+) -> Result<Option<Handling<'a>>, Error> {
+    let Stored {
+        event,
+        shape,
+        payload,
+    } = stored;
+    let aggregate = recorded.aggregate.as_str();
+    match (projector.handle)(&event, shape, payload, recorded) {
+        None => Ok(None),
         Some(Err(Unread::Shape)) => Err(Error::NewerShape {
-            aggregate: recorded.aggregate.clone(),
-            event: ordered.event,
+            aggregate: aggregate.to_owned(),
+            event,
             shape,
-        }
-        .into()),
-        Some(_) if !event::of_the_aggregate(&recorded.aggregate, &ordered.event) => {
-            Err(Error::EventOfNoAggregate {
-                projector: projector.name,
-                aggregate: recorded.aggregate.clone(),
-                event: ordered.event,
-                position: ordered.position,
-            }
-            .into())
-        }
-        Some(Ok(handling)) => handling.await,
+        }),
+        Some(_) if !event::of_the_aggregate(aggregate, &event) => Err(of_no_aggregate(
+            projector,
+            aggregate,
+            &event,
+            recorded.position,
+        )),
+        Some(Ok(handling)) => Ok(Some(handling)),
         Some(Err(Unread::Payload(source))) => Err(Error::ProjectorPayload {
             projector: projector.name,
-            event: ordered.event,
+            event,
             shape,
-            position: ordered.position,
+            position: recorded.position,
             source,
-        }
-        .into()),
+        }),
+    }
+}
+
+fn of_no_aggregate(projector: &Projector, aggregate: &str, event: &str, position: i64) -> Error {
+    Error::EventOfNoAggregate {
+        projector: projector.name,
+        aggregate: aggregate.to_owned(),
+        event: event.to_owned(),
+        position,
     }
 }
 
@@ -1367,19 +1500,26 @@ async fn create(
     stop::unless_stopped()?;
     let mut hold = Hold::default();
     let done = db::transaction(async |_| {
-        let head = head(tenant).await?;
-        if head.is_none() {
+        let Some(head) = head(tenant).await? else {
             return Ok(Created::NoHead);
-        }
+        };
+        let Some(start) = start(projector, tenant, head, lane).await? else {
+            return Ok(Created::Busy);
+        };
+        let event = match start {
+            0 => None,
+            _ => order::event_at(tenant, start).await?,
+        };
         let checkpoint = values! {
             tenant_id: tenant,
             projector: projector.name,
-            position: 0_i64,
+            position: start,
+            event_id: event,
             attempts: 0_i32,
             stopped: false,
             revision: projector.revision,
         };
-        let waits_for_the_builder = lane == Lane::Live && too_far_behind(head, 0);
+        let waits_for_the_builder = lane == Lane::Live && too_far_behind(Some(head), start);
         let checkpoint = if waits_for_the_builder || lane == Lane::Builder {
             let clock = clock(db::default_connection()?.driver());
             checkpoint.set("building_since", clock)
@@ -1402,6 +1542,49 @@ async fn create(
     }
 }
 
+async fn start(
+    projector: &Projector,
+    tenant: &str,
+    head: i64,
+    lane: Lane,
+) -> laravel::Result<Option<i64>> {
+    if !projector.is_a_reactor() {
+        return Ok(Some(0));
+    }
+    let Some(started_at) = started_at(projector.name).await? else {
+        return Ok((lane == Lane::Test).then_some(0));
+    };
+    let (mut start, mut page) = (head, FIRST_PAGE);
+    while start != 0 {
+        let after = start.saturating_sub(page);
+        if !appended_since(started_at, tenant, after, start).await? {
+            break;
+        }
+        (start, page) = (after.max(0), page.saturating_mul(2));
+    }
+    Ok(Some(start))
+}
+
+async fn appended_since(
+    started_at: Timestamp,
+    tenant: &str,
+    after: i64,
+    to: i64,
+) -> laravel::Result<bool> {
+    let at = |column: &str| format!("{POSITIONS}.{column}");
+    db::table(POSITIONS)
+        .join(EVENTS, col(format!("{EVENTS}.id")).eq(col(at("event_id"))))
+        .filter(
+            col(at(COLUMN)).eq(tenant)
+                & col(at("position")).gt(after)
+                & col(at("position")).le(to)
+                & col(format!("{EVENTS}.appended_at")).ge(started_at),
+        )
+        .use_write_connection()
+        .exists()
+        .await
+}
+
 fn unknown_commit(projector: &Projector, tenant: &str, position: i64, error: String) {
     laravel::report(Error::UnknownCommit {
         projector: projector.name,
@@ -1415,7 +1598,7 @@ fn bounded(error: &str) -> String {
     error.chars().take(LONGEST_ERROR).collect()
 }
 
-fn wait_left(next_attempt_at: Option<i64>, clock: i64) -> i64 {
+pub(crate) fn wait_left(next_attempt_at: Option<i64>, clock: i64) -> i64 {
     next_attempt_at.map_or(0, |at| at.saturating_sub(clock).max(0))
 }
 

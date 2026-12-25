@@ -13,6 +13,9 @@ const INNODB_DEADLOCK: u16 = 1213;
 const POSTGRES_DEADLOCK: &str = "40P01";
 const MYSQL_UNKNOWN_COLUMN: u16 = 1054;
 const POSTGRES_UNKNOWN_COLUMN: &str = "42703";
+const MYSQL_UNKNOWN_TABLE: u16 = 1146;
+const POSTGRES_UNKNOWN_TABLE: &str = "42P01";
+const SQLITE_UNKNOWN_TABLE: &str = "no such table";
 const SQLITE_ERROR: &str = "1";
 const SQLITE_UNKNOWN_COLUMN: [&str; 2] = ["no such column", "has no column named"];
 const MOST_EVENTS: u64 = 500;
@@ -559,17 +562,19 @@ pub(crate) async fn read_in(tenant: &str, after: i64, limit: u64) -> laravel::Re
 
 pub(crate) fn migrated<T>(done: laravel::Result<T>) -> laravel::Result<T> {
     match done {
-        Err(error) if lacks_a_column(&error) => Err(Error::NotMigrated.into()),
+        Err(error) if lacks_a_part(&error) => Err(Error::NotMigrated.into()),
         done => done,
     }
 }
 
-fn lacks_a_column(error: &laravel::Error) -> bool {
+fn lacks_a_part(error: &laravel::Error) -> bool {
     error
         .downcast_ref::<DatabaseError>()
         .and_then(DatabaseError::as_server_error)
         .is_some_and(|server| {
-            unknown_column(server.mysql_errno, server.code.as_deref(), &server.message)
+            let (number, code) = (server.mysql_errno, server.code.as_deref());
+            unknown_column(number, code, &server.message)
+                || unknown_table(number, code, &server.message)
         })
 }
 
@@ -581,6 +586,13 @@ fn unknown_column(number: Option<u16>, code: Option<&str>, message: &str) -> boo
             && SQLITE_UNKNOWN_COLUMN
                 .iter()
                 .any(|text| message.contains(text)))
+}
+
+fn unknown_table(number: Option<u16>, code: Option<&str>, message: &str) -> bool {
+    let of_sqlite = matches!(code, None | Some(SQLITE_ERROR));
+    number == Some(MYSQL_UNKNOWN_TABLE)
+        || code == Some(POSTGRES_UNKNOWN_TABLE)
+        || (of_sqlite && message.contains(SQLITE_UNKNOWN_TABLE))
 }
 
 pub(crate) async fn event_at(tenant: &str, position: i64) -> laravel::Result<Option<Uuid>> {
@@ -840,7 +852,23 @@ mod tests {
             (None, Some("1811"), "no such column: raised by a trigger"),
         ] {
             assert!(!unknown_column(number, code, message), "{message}");
+            let of_a_table = !message.contains("column");
+            assert_eq!(
+                unknown_table(number, code, message),
+                of_a_table,
+                "{message}"
+            );
         }
+        assert!(!unknown_table(
+            None,
+            Some("1811"),
+            "no such table: raised by a trigger"
+        ));
+        assert!(!unknown_table(
+            Some(1054),
+            Some("42S22"),
+            "Unknown column 'shape'"
+        ));
     }
 
     #[test]

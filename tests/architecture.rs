@@ -9,7 +9,7 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 14] = [
+const LAYERS: [&str; 16] = [
     "event",
     "aggregate",
     "error",
@@ -19,8 +19,10 @@ const LAYERS: [&str; 14] = [
     "order",
     "projector",
     "queue",
+    "reactor",
     "lease",
     "build",
+    "snapshot",
     "store",
     "poller",
     "testing",
@@ -28,7 +30,7 @@ const LAYERS: [&str; 14] = [
 
 /// The framework's surfaces and the crates of `crates/`, with the only modules that use each one,
 /// and what the others do instead.
-const SURFACES: [(&str, &[&str], &str); 10] = [
+const SURFACES: [(&str, &[&str], &str); 11] = [
     (
         "redhaven_sourcery_macros",
         &["event"],
@@ -42,24 +44,34 @@ const SURFACES: [(&str, &[&str], &str); 10] = [
             "order",
             "projector",
             "queue",
+            "reactor",
             "lease",
             "build",
+            "snapshot",
             "store",
             "poller",
         ],
         "Only `src/store.rs`, with the streams, `src/order.rs`, with the order of each tenant's \
          events, `src/projector.rs`, with the checkpoints, `src/queue.rs`, with the signals, \
+         `src/reactor.rs`, with the reactions, \
          `src/lease.rs`, with the lease, `src/build.rs`, with the list of building checkpoints, \
+         `src/snapshot.rs`, with the snapshots, \
          `src/stop.rs`, with the cancel and the kill of a round, \
          and `src/poller.rs`, with the slots' connections and the \
          migration, reach the database. Add what you need to one of them, and give the other \
          modules plain values, such as an aggregate's state.",
     ),
     (
+        "laravel::queue",
+        &["reactor", "poller"],
+        "Only `src/reactor.rs` has a job, the job of a reaction, and only `src/poller.rs` puts it \
+         on the queue. Add what you need there.",
+    ),
+    (
         "inventory",
         &["projector"],
         "Only `src/projector.rs` collects items at link time: the projectors that `#[projector]` \
-         submits. Read the projectors from there, and give the other modules plain values.",
+         and `#[reactor]` submit. Read the projectors from there, and give the other modules plain values.",
     ),
     (
         "redhaven_tenant_contract",

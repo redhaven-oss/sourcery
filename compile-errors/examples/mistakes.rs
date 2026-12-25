@@ -57,12 +57,57 @@ async fn one_event(_: OrderPlaced, _: &Recorded) -> laravel::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "event_of_no_aggregate")]
+#[cfg(feature = "reactor_revision")]
+#[redhaven_sourcery::reactor(name = "reactor_revision", revision = 2)]
+async fn reactor_revision(_: Sales, _: &Recorded) -> laravel::Result<()> {
+    Ok(())
+}
+
+#[cfg(feature = "reactor_clear")]
+#[redhaven_sourcery::reactor(name = "reactor_clear", clear = clear)]
+async fn reactor_clear(_: Sales, _: &Recorded) -> laravel::Result<()> {
+    Ok(())
+}
+
+#[cfg(feature = "reactor_recorded_by_value")]
+#[redhaven_sourcery::reactor(name = "reactor_recorded_by_value")]
+async fn reactor_recorded_by_value(_: Sales, _: Recorded) -> laravel::Result<()> {
+    Ok(())
+}
+
+#[cfg(feature = "reactor_returns_nothing")]
+#[redhaven_sourcery::reactor(name = "reactor_returns_nothing")]
+async fn reactor_returns_nothing(_: Sales, _: &Recorded) {}
+
+#[cfg(feature = "reactor_takes_self")]
+struct Mailer;
+
+#[cfg(feature = "reactor_takes_self")]
+impl Mailer {
+    #[redhaven_sourcery::reactor(name = "reactor_takes_self")]
+    async fn reactor_takes_self(&self, _: Sales, _: &Recorded) -> laravel::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "reactor_not_async")]
+#[redhaven_sourcery::reactor(name = "reactor_not_async")]
+fn reactor_not_async(_: Sales, _: &Recorded) -> laravel::Result<()> {
+    Ok(())
+}
+
+#[cfg(any(
+    feature = "event_of_no_aggregate",
+    feature = "reactor_event_of_no_aggregate"
+))]
 #[derive(Event, Serialize, Deserialize)]
 #[event(name = "created")]
 struct Created;
 
-#[cfg(feature = "event_of_no_aggregate")]
+#[cfg(any(
+    feature = "event_of_no_aggregate",
+    feature = "reactor_event_of_no_aggregate"
+))]
 #[derive(EventSet)]
 enum Customers {
     Created(Created),
@@ -71,6 +116,12 @@ enum Customers {
 #[cfg(feature = "event_of_no_aggregate")]
 #[projector(name = "event_of_no_aggregate")]
 async fn event_of_no_aggregate(_: Customers, _: &Recorded) -> laravel::Result<()> {
+    Ok(())
+}
+
+#[cfg(feature = "reactor_event_of_no_aggregate")]
+#[redhaven_sourcery::reactor(name = "reactor_event_of_no_aggregate")]
+async fn reactor_event_of_no_aggregate(_: Customers, _: &Recorded) -> laravel::Result<()> {
     Ok(())
 }
 
@@ -157,6 +208,30 @@ struct Customer;
 ))]
 impl Aggregate for Customer {
     const NAME: &'static str = "customer";
+    type Event = Sales;
+
+    fn apply(&mut self, _: &Sales) {}
+}
+
+#[cfg(any(
+    feature = "snapshots_without_serialize",
+    feature = "snapshots_without_deserialize",
+    feature = "snapshots_without_partial_eq"
+))]
+#[derive(Default)]
+#[cfg_attr(not(feature = "snapshots_without_serialize"), derive(Serialize))]
+#[cfg_attr(not(feature = "snapshots_without_deserialize"), derive(Deserialize))]
+#[cfg_attr(not(feature = "snapshots_without_partial_eq"), derive(PartialEq))]
+struct Account;
+
+#[cfg(any(
+    feature = "snapshots_without_serialize",
+    feature = "snapshots_without_deserialize",
+    feature = "snapshots_without_partial_eq"
+))]
+impl Aggregate for Account {
+    const NAME: &'static str = "order";
+    const SNAPSHOTS: Option<redhaven_sourcery::Snapshots<Self>> = redhaven_sourcery::Snapshots::ON;
     type Event = Sales;
 
     fn apply(&mut self, _: &Sales) {}

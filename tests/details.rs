@@ -1,5 +1,6 @@
 //! The migration of `add_event_details!`, on tables of `create_tables!` that hold rows. And the
-//! work of a program on tables without it.
+//! work of a program on tables without it. And the migration of `add_reactions_and_snapshots!`
+//! after both.
 
 mod common;
 
@@ -20,6 +21,10 @@ mod poller {
 
 mod after {
     redhaven_sourcery::add_event_details!();
+}
+
+mod last {
+    redhaven_sourcery::add_reactions_and_snapshots!();
 }
 
 #[derive(EventSet, Debug)]
@@ -146,10 +151,12 @@ async fn before_the_migration_each_error_names_it_and_no_projector_counts_an_att
         }
         assert_eq!(
             state.to_string(),
-            "Sourcery's tables lack the columns that this version of Sourcery needs; add a \
-             migration that holds `redhaven_sourcery::add_event_details!();`, such as \
-             `database/migrations/2026_12_24_000000_add_sourcery_event_details.rs`, then run \
-             `laravel migrate`"
+            "the database lacks columns or tables that this version of Sourcery needs; add the \
+             one of these migrations that the application lacks, each in a file of its own, then \
+             run `laravel migrate`: `redhaven_sourcery::add_event_details!();`, such as \
+             `database/migrations/2026_12_24_000000_add_sourcery_event_details.rs`, and \
+             `redhaven_sourcery::add_reactions_and_snapshots!();`, such as \
+             `database/migrations/2026_12_25_000000_add_sourcery_reactions_and_snapshots.rs`"
         );
         assert_eq!(stored("7").await?, [(1, "order.placed".to_owned())]);
 
@@ -201,6 +208,40 @@ async fn on_mysql_and_mariadb_the_migration_copies_no_table() {
         for sql in alters {
             assert_eq!(sql.ends_with("algorithm=instant"), instant, "{sql}");
         }
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn the_migration_of_the_reactions_and_the_snapshots_touches_no_table_that_is_there() {
+    before_the_migration("details_reactions", async || {
+        migrate().await?;
+        stream::<Order>("7").execute(|order| order.place(2)).await?;
+        position(LIMITS).await?;
+        assert_eq!(run("nothing", LIMITS).await?.events, 2);
+        let events = stored("7").await?;
+
+        let statements = common::statements();
+        db::transaction(async |tx| last::migrate(tx).await).await?;
+        let statements = statements.lock().unwrap().clone();
+
+        let named: Vec<_> = statements
+            .iter()
+            .filter(|sql| sql.contains("sourcery_"))
+            .collect();
+        assert!(named.len() >= 3, "{named:?}");
+        for sql in named {
+            let new = ["reactors", "reactions", "snapshots"]
+                .iter()
+                .any(|table| sql.contains(&format!("sourcery_{table}")));
+            assert!(new, "{sql}");
+        }
+        assert_eq!(stored("7").await?, events);
+        assert_eq!(checkpoint("nothing").await?, Some((2, 0, false, None)));
+        stream::<Order>("7").execute(|order| order.place(3)).await?;
+        position(LIMITS).await?;
+        assert_eq!(run("nothing", LIMITS).await?.events, 1);
         Ok(())
     })
     .await;

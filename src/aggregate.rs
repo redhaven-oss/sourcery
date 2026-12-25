@@ -1,5 +1,8 @@
 use std::marker::PhantomData;
 
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
 use crate::event::EventSet;
 
 /// State that Sourcery builds from one stream, plus the commands that decide new events.
@@ -86,12 +89,85 @@ pub trait Aggregate: Default + Send + Sync + 'static {
     /// ```
     const CENTRAL: bool = false;
 
+    /// Whether Sourcery saves the state of a long stream, so that a load reads only the events after
+    /// it. It is `None` by default, so each load reads the whole stream. [`Snapshots::ON`] turns it
+    /// on.
+    ///
+    /// The [crate docs](crate#snapshots) say when to turn it on.
+    const SNAPSHOTS: Option<Snapshots<Self>> = None;
+
     /// The events of the aggregate: an enum that derives [`EventSet`].
     type Event: EventSet;
 
     /// Changes the state by one event of its stream. It can't fail: the event is a fact that
     /// happened.
     fn apply(&mut self, event: &Self::Event);
+}
+
+const EVENTS_BEFORE_A_SNAPSHOT: usize = 1_000;
+
+/// How Sourcery saves the state of an aggregate, for [`Aggregate::SNAPSHOTS`].
+///
+/// ```
+/// # use redhaven_sourcery::{Event, EventSet};
+/// use redhaven_sourcery::{Aggregate, Snapshots};
+/// use serde::{Deserialize, Serialize};
+///
+/// # #[derive(Event, Serialize, Deserialize)]
+/// # #[event(name = "account.credited")]
+/// # struct Credited { cents: i64 }
+/// # #[derive(EventSet)]
+/// # enum AccountEvent { Credited(Credited) }
+/// #[derive(Default, PartialEq, Serialize, Deserialize)]
+/// struct Account {
+///     cents: i64,
+/// }
+///
+/// impl Aggregate for Account {
+///     const NAME: &'static str = "account";
+///     const SNAPSHOTS: Option<Snapshots<Self>> = Snapshots::ON;
+///     type Event = AccountEvent;
+///
+///     fn apply(&mut self, AccountEvent::Credited(credited): &AccountEvent) {
+///         self.cents += credited.cents;
+///     }
+/// }
+/// ```
+pub struct Snapshots<A> {
+    pub(crate) after: usize,
+    pub(crate) write: fn(&A) -> Option<String>,
+    pub(crate) read: fn(&str) -> Option<A>,
+}
+
+impl<A: Serialize + DeserializeOwned + PartialEq> Snapshots<A> {
+    /// Saves the state when a load read 1,000 events or more.
+    ///
+    /// The aggregate derives `Serialize`, `Deserialize`, and `PartialEq`. Sourcery reads each state
+    /// back from its JSON before it saves it, and compares the two. So `PartialEq` compares each
+    /// field, as the derived one does.
+    pub const ON: Option<Self> = snapshots_after(EVENTS_BEFORE_A_SNAPSHOT);
+}
+
+/// [`Snapshots::ON`] with another number of events, which a test can lower.
+#[must_use]
+pub const fn snapshots_after<A>(events: usize) -> Option<Snapshots<A>>
+where
+    A: Serialize + DeserializeOwned + PartialEq,
+{
+    Some(Snapshots {
+        after: events,
+        write: json_that_reads_back,
+        read: read_json,
+    })
+}
+
+fn json_that_reads_back<A: Serialize + DeserializeOwned + PartialEq>(state: &A) -> Option<String> {
+    let json = serde_json::to_string(state).ok()?;
+    (read_json::<A>(&json)? == *state).then_some(json)
+}
+
+fn read_json<A: DeserializeOwned>(json: &str) -> Option<A> {
+    serde_json::from_str(json).ok()
 }
 
 /// Builds the state of an aggregate from the events of its stream. It starts from `Default`, and

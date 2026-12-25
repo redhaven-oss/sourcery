@@ -14,9 +14,10 @@
 //!
 //! The database keeps each stream, in the table `sourcery_events`. A migration of the application
 //! creates Sourcery's tables with [`create_tables!`], on the database that the migration runs on. A
-//! second migration adds columns to them with [`add_event_details!`].
+//! second migration adds columns to them with [`add_event_details!`]. A third one creates the tables
+//! of the reactions and the snapshots with [`add_reactions_and_snapshots!`].
 //! Add [`SourceryServiceProvider`] to the application's providers. Its own migration creates the
-//! tables of the poller, and it runs the step and the projectors in the background.
+//! tables of the poller, and it runs the step, the projectors, and the reactors in the background.
 //! [`stream`] names a stream. Its [`state`](Stream::state) reads the events, and
 //! [`execute`](Stream::execute) runs a command and appends its events:
 //!
@@ -42,7 +43,7 @@
 //! ```
 //!
 //! Each event carries [`metadata`], such as who acts: the application says it once, with
-//! [`metadata::add`], and a projector reads it with [`Recorded::metadata`].
+//! [`metadata::add`], and a projector or a reactor reads it with [`Recorded::metadata`].
 //!
 //! Sourcery uses the database driver that the application's `laravel-rust` selects.
 //!
@@ -280,7 +281,7 @@
 //!   the checkpoint, or not at all.
 //! - A projector has no effect outside the database: no mail, no queued job, no request to
 //!   another service, no other connection, no task, and no [`execute`](Stream::execute). A
-//!   later release adds reactors for those.
+//!   [reactor](crate#reactors) does those.
 //! - The projector is in the program when the program links its crate. Rust links a dependency
 //!   only when the program's code names it, so a crate of projectors and nothing else is left out,
 //!   with its projectors, and no error. Cargo warns of it as an unused dependency. Name the crate
@@ -453,6 +454,142 @@
 //!
 //! In a test, [`testing::project`] replays too.
 //!
+//! # Reactors
+//!
+//! A reactor does the work outside the database that an event asks for, such as a mail, a request to
+//! another service, or a command of another aggregate. Its handler is an `async fn` with
+//! [`reactor`], with the arguments of a projector's. It runs in a job on the application's queue:
+//!
+//! ```no_run
+//! # use redhaven_sourcery::Event;
+//! # use serde::{Deserialize, Serialize};
+//! # #[derive(Event, Serialize, Deserialize)]
+//! # #[event(name = "order.placed")]
+//! # struct OrderPlaced { email: String }
+//! # async fn send_receipt(_: &str) -> laravel::Result<()> { Ok(()) }
+//! use redhaven_sourcery::{EventSet, Recorded, reactor};
+//!
+//! #[derive(EventSet)]
+//! enum Placed {
+//!     Placed(OrderPlaced),
+//! }
+//!
+//! #[reactor(name = "order-mail")]
+//! async fn order_mail(event: Placed, _: &Recorded) -> laravel::Result<()> {
+//!     let Placed::Placed(placed) = event;
+//!     send_receipt(&placed.email).await
+//! }
+//! ```
+//!
+//! It needs the tables of [`add_reactions_and_snapshots!`], and a queue worker, as
+//! `laravel queue:work`.
+//!
+//! - No event is lost. A round writes a reaction for each event that the reactor names, to
+//!   `sourcery_reactions`, and commits it with the checkpoint. The holder of the lease puts a job
+//!   for each reaction on the queue, within a second or so. The reaction goes once the handler
+//!   returned `Ok`. A job that the queue lost is on the queue again after an hour.
+//! - An effect repeats only when a process stops, runs out of time, or loses the database between
+//!   the effect and the record of it. No library can close that gap. A handler that returns an
+//!   error runs again too, with each effect that it had before the error.
+//! - So pass [`Recorded::id`] to a payment service as the idempotency key. Use it as the ID of a
+//!   new stream too: then a second run appends to the same stream, and its command returns no
+//!   events.
+//! - The order isn't kept. Two events can run at once, and a later one can run first.
+//! - A handler has 60 seconds. A handler that needs longer dispatches a job of its own.
+//! - An event whose handler fails runs again, 10 times in all, over about 9 minutes. Then the job is
+//!   in the queue's failed jobs, and `laravel queue:retry` runs it again. The other events go on.
+//! - The handler runs outside each transaction. It runs in the tenant of the event.
+//! - Each event that the handler appends has the `causation_id` of the event that it handled, and
+//!   its `correlation_id`. The other [`metadata`] doesn't pass on.
+//! - A reactor that appends events that it handles itself goes on until its command returns no
+//!   events.
+//! - A new reactor handles the events that were appended since the program with it first ran, also
+//!   in a tenant that is created later. It never handles an older event. `sourcery_reactors` holds
+//!   the time.
+//! - A reactor never replays, because each effect would repeat: [`Error::ReactorReplay`]. It has no
+//!   revision and no `clear`. A reactor with a new stored name is a new reactor.
+//! - An event of a newer shape, and a reaction of a reactor that the program doesn't have, wait and
+//!   try again each minute, with a line in the log. Both happen during a deploy. A reactor that is
+//!   gone for good leaves its reactions: delete its rows of `sourcery_reactions`.
+//! - The round of a reactor reads no payload and calls no handler. When a round fails, the reactor
+//!   waits, stops, and restarts with `sourcery:restart` as a projector does, and the errors call it
+//!   a projector.
+//! - When no job took a reaction in an hour, Sourcery reports [`Error::ReactionsWaiting`], once an
+//!   hour. Most likely no queue worker runs.
+//! - During the deploy of the first reactor, restart the queue workers too. A worker of the old
+//!   program doesn't know the job, so it fails there. The reaction stays, and is on the queue again
+//!   after an hour.
+//! - Sourcery 0.2 knows no reactions. While one of its processes holds the lease, the reactions wait,
+//!   and none is lost. They go to the queue when that process stops.
+//! - With the `sync` queue connection, the handlers run in the process of the poller, one after the
+//!   other, and nothing goes to the failed jobs: an event that fails runs again after a minute,
+//!   with no end.
+//!
+//! In a test, [`testing::react`] runs the reactors, with no queue and no worker.
+//!
+//! # Snapshots
+//!
+//! A load reads each event of its stream. 1,000 small events take a few milliseconds, so most
+//! aggregates need nothing more. For streams of thousands of events, turn snapshots on, with
+//! [`Aggregate::SNAPSHOTS`] and three derives:
+//!
+//! ```
+//! # use redhaven_sourcery::{Event, EventSet};
+//! use redhaven_sourcery::{Aggregate, Snapshots};
+//! use serde::{Deserialize, Serialize};
+//!
+//! # #[derive(Event, Serialize, Deserialize)]
+//! # #[event(name = "account.credited")]
+//! # struct Credited { cents: i64 }
+//! # #[derive(EventSet)]
+//! # enum AccountEvent { Credited(Credited) }
+//! #[derive(Default, PartialEq, Serialize, Deserialize)]
+//! struct Account {
+//!     cents: i64,
+//! }
+//!
+//! impl Aggregate for Account {
+//!     const NAME: &'static str = "account";
+//!     const SNAPSHOTS: Option<Snapshots<Self>> = Snapshots::ON;
+//! #   type Event = AccountEvent;
+//!     // ...
+//! #   fn apply(&mut self, AccountEvent::Credited(credited): &AccountEvent) {
+//! #       self.cents += credited.cents;
+//! #   }
+//! }
+//! ```
+//!
+//! A snapshot is the saved state of one stream, a row of `sourcery_snapshots`. Each
+//! [`state`](Stream::state) and each [`execute`](Stream::execute) of the aggregate then reads the
+//! snapshot, and only the events after it. When it read 1,000 events or more, it saves the state
+//! that it loaded.
+//!
+//! - `apply` reads the event and the state, and nothing else: no clock, no config, no file. A
+//!   snapshot keeps what `apply` did when the state was saved.
+//! - A snapshot serves only the build of the program that saved it, and only the type that it is a
+//!   state of. So a change of `apply` never meets an old state, and there is no version to raise.
+//!   After each deploy, the first load of each long stream reads the whole stream once.
+//! - While two builds run at once, each replaces the snapshots of the other. The loads are slower,
+//!   and never wrong.
+//! - The build is a hash of the program's own file, which Sourcery reads once in each process, on
+//!   Linux. It doesn't see a change outside that file, as in a library that the program loads while
+//!   it runs, or a patch of the running program. On another system, each process is a build of its
+//!   own. So is a process on Linux that can't read the file, and Sourcery reports that once.
+//! - A deletion of each row of `sourcery_snapshots` is always safe, at any time.
+//! - Whoever changes stored events by hand deletes the snapshot of their stream too. Sourcery
+//!   itself never changes an event.
+//! - Sourcery saves a snapshot after the append has committed, or after the read. Inside a
+//!   transaction of the caller, it saves after that transaction has committed. A rollback saves
+//!   nothing.
+//! - A save that fails changes nothing for the caller. Sourcery reports it through
+//!   `laravel::report`. The save takes 2 seconds at most, as when it waits for the lock of another
+//!   transaction. When another writer saves at the same moment, one of the two saves, with no
+//!   report.
+//! - Before a save, Sourcery reads the state back from its JSON, and compares the two. When they
+//!   differ, as with a `#[serde(skip)]` field or a NaN, it saves nothing, and reports
+//!   [`Error::UnsavedSnapshot`], once for each aggregate in a process.
+//! - A load on another connection than the application's default reads and saves no snapshot.
+//!
 //! # Tenants
 //!
 //! A tenancy package runs each piece of work in a tenant, or in central, which is work for the
@@ -490,10 +627,11 @@
 //!
 //! The column `tenant_id` holds the tenant's ID, and is empty for a stream of no tenant. Each read
 //! filters on it, and each append writes it. Each tenant has an order of its own. Sourcery names
-//! each of its tables to the tenancy package, so the delete of a tenant deletes the tenant's events
-//! and its order.
+//! each of its tables with the column to the tenancy package, so the delete of a tenant deletes the
+//! tenant's events, its order, and its snapshots.
 //!
-//! The migrations of [`create_tables!`] and [`add_event_details!`] go where the tenants' tables go:
+//! The migrations of [`create_tables!`], [`add_event_details!`], and
+//! [`add_reactions_and_snapshots!`] go where the tenants' tables go:
 //!
 //! - With one database for all tenants, in the application's migrations.
 //! - With a database for each tenant, in the tenant migrations, such as the folder
@@ -509,6 +647,8 @@
 //!   `UPDATE sourcery_events SET tenant_id = 'acme' WHERE tenant_id = '' AND aggregate = 'order' AND stream_id IN ('7', '8')`.
 //!   Then move the rows of their events in `sourcery_unpositioned`, as in
 //!   `UPDATE sourcery_unpositioned SET tenant_id = 'acme' WHERE tenant_id = '' AND event_id IN (SELECT id FROM sourcery_events WHERE tenant_id = 'acme')`.
+//!   Then delete the snapshots of the streams, as in
+//!   `DELETE FROM sourcery_snapshots WHERE tenant_id = '' AND aggregate = 'order' AND stream_id IN ('7', '8')`.
 //!   With a database for each tenant, copy the rows into the tenant's database, with its ID in
 //!   `tenant_id`.
 //! - An event that a step gave a position keeps it in the order of no tenant. The move above
@@ -568,20 +708,23 @@ mod order;
 mod poller;
 mod projector;
 mod queue;
+mod reactor;
+mod snapshot;
 mod stop;
 mod store;
 mod tenant;
 pub mod testing;
 
-pub use self::aggregate::{Aggregate, fold};
+pub use self::aggregate::{Aggregate, Snapshots, fold};
 pub use self::error::{Cause, Error, Reach, Work};
-pub use self::event::{Event, EventSet, projector};
+pub use self::event::{Event, EventSet, projector, reactor};
 pub use self::poller::SourceryServiceProvider;
 pub use self::projector::Recorded;
 pub use self::store::{Executed, Stream, stream};
 
 #[doc(hidden)]
 pub mod __private {
+    pub use crate::aggregate::snapshots_after;
     pub use crate::event::{Converts, same_name};
     pub use crate::lease::watch_at;
     pub use crate::order::{
@@ -593,6 +736,7 @@ pub mod __private {
         inventory, projectors, recorded, replay, restart, run,
     };
     pub use crate::queue::{Claimed, Next, Read, claim, finish, read as read_signals};
+    pub use crate::reactor::React;
     pub use crate::stop::Times;
     pub use serde_json;
 }

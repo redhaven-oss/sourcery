@@ -1,4 +1,5 @@
 use std::fmt::Write;
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -14,6 +15,8 @@ pub(crate) const UNPOSITIONED: &str = "sourcery_unpositioned";
 pub(crate) const POSITIONS: &str = "sourcery_positions";
 pub(crate) const HEADS: &str = "sourcery_heads";
 pub(crate) const CHECKPOINTS: &str = "sourcery_checkpoints";
+pub(crate) const REACTIONS: &str = "sourcery_reactions";
+pub(crate) const SNAPSHOTS: &str = "sourcery_snapshots";
 pub(crate) const COLUMN: &str = "tenant_id";
 const LONGEST_ID: usize = 63;
 
@@ -32,6 +35,8 @@ redhaven_tenant_contract::tenant_table!(TenantTable::new(UNPOSITIONED, COLUMN));
 redhaven_tenant_contract::tenant_table!(TenantTable::new(POSITIONS, COLUMN));
 redhaven_tenant_contract::tenant_table!(TenantTable::new(HEADS, COLUMN).locked_first());
 redhaven_tenant_contract::tenant_table!(TenantTable::new(CHECKPOINTS, COLUMN).locked_first());
+redhaven_tenant_contract::tenant_table!(TenantTable::new(REACTIONS, COLUMN));
+redhaven_tenant_contract::tenant_table!(TenantTable::new(SNAPSHOTS, COLUMN));
 
 pub(crate) struct Tenant(Option<Id>);
 
@@ -96,6 +101,33 @@ pub(crate) async fn visit(
         Ok(reach) => Ok(reached(reach)),
         Err(error) => Err(laravel::Error::msg(error.to_string())),
     }
+}
+
+pub(crate) async fn in_central<T: Send + 'static>(
+    work: impl Future<Output = laravel::Result<T>> + Send + 'static,
+) -> laravel::Result<T> {
+    match in_tenant("", work).await {
+        (Ok(_), Some(done)) => done,
+        (Err(error), _) => Err(error),
+        (Ok(reached), None) => Err(laravel::Error::msg(format!(
+            "the tenancy package gave `{reached:?}` for central work, and ran none of it"
+        ))),
+    }
+}
+
+pub(crate) async fn in_tenant<T: Send + 'static>(
+    tenant: &str,
+    work: impl Future<Output = T> + Send + 'static,
+) -> (laravel::Result<Reached>, Option<T>) {
+    let done = Arc::new(Mutex::new(None));
+    let into = Arc::clone(&done);
+    let work = async move {
+        let output = work.await;
+        *into.lock().unwrap_or_else(PoisonError::into_inner) = Some(output);
+    };
+    let reached = visit(tenant, Box::pin(work)).await;
+    let output = done.lock().unwrap_or_else(PoisonError::into_inner).take();
+    (reached, output)
 }
 
 pub(crate) async fn visits() -> Result<(), Error> {

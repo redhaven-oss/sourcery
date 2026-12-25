@@ -789,7 +789,9 @@ async fn a_checkpoint_whose_event_left_its_position_stops_the_projector_and_is_r
                        position 2, but the tenant's order holds another event there, or none: a \
                        run raced the delete of a tenant with this ID, or a writer other than \
                        Sourcery changed `sourcery_positions`; give the projector a `clear`, then \
-                       run `sourcery:replay sales --tenant=reused`";
+                       run `sourcery:replay sales --tenant=reused`; a reactor never replays, so \
+                       give its checkpoint the `position` and the `event_id` of the last event \
+                       that it handled, then run `sourcery:restart sales reused`";
         assert_eq!(reported("reused"), [message]);
         let stopped = Checkpoint {
             last_error: Some(message.to_owned()),
@@ -1568,8 +1570,8 @@ async fn a_run_or_a_restart_inside_a_transaction_or_of_an_unknown_projector_is_a
         let unknown = run("nobody", "refused", LIMITS).await.unwrap_err();
         assert_eq!(
             unknown.to_string(),
-            "no projector of the program has the stored name `nobody`; add `#[projector(name = \
-             \"nobody\")]` to an `async fn` of a crate that the program uses"
+            "no projector and no reactor of the program has the stored name `nobody`; add \
+             `#[projector(name = \"nobody\")]` or `#[reactor(name = \"nobody\")]` to an `async fn` of a crate that the program uses"
         );
         assert!(restart("nobody", "refused").await.is_err());
         let statements = statements.lock().unwrap();

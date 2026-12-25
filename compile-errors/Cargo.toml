@@ -1,5 +1,5 @@
-# The tests of the compile errors of Sourcery: each mistake in a projector or in the stored names of
-# events gives a message that names its fix. A doctest's `compile_fail` passes on any error, and
+# The tests of the compile errors of Sourcery: each mistake in a projector, in a reactor, in the
+# stored names of events, or in the snapshots gives a message that names its fix. A doctest's `compile_fail` passes on any error, and
 # stable rustdoc doesn't check its error code. So `tests/messages.rs` checks each mistake of
 # `examples/mistakes.rs`, one feature at a time, and reads the message. Never published.
 [package]
@@ -23,6 +23,13 @@ returns_u32 = ["mistakes"]
 returns_nothing = ["mistakes"]
 takes_self = ["mistakes"]
 one_event = ["mistakes"]
+reactor_revision = ["mistakes"]
+reactor_clear = ["mistakes"]
+reactor_recorded_by_value = ["mistakes"]
+reactor_returns_nothing = ["mistakes"]
+reactor_takes_self = ["mistakes"]
+reactor_event_of_no_aggregate = ["mistakes"]
+reactor_not_async = ["mistakes"]
 event_of_no_aggregate = ["mistakes"]
 event_of_another_aggregate = ["mistakes"]
 fold_of_another_aggregate = ["mistakes"]
@@ -33,6 +40,9 @@ another_name = ["mistakes"]
 from_no_event = ["mistakes"]
 from_itself = ["mistakes"]
 from_each_other = ["mistakes"]
+snapshots_without_serialize = ["mistakes"]
+snapshots_without_deserialize = ["mistakes"]
+snapshots_without_partial_eq = ["mistakes"]
 
 [[example]]
 name = "mistakes"
