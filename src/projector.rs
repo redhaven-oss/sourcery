@@ -1555,7 +1555,7 @@ async fn start(
         return Ok((lane == Lane::Test).then_some(0));
     };
     let (mut start, mut page) = (head, FIRST_PAGE);
-    while start > 0 {
+    while start != 0 {
         let after = start.saturating_sub(page);
         if !appended_since(started_at, tenant, after, start).await? {
             break;
