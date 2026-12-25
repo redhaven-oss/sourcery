@@ -19,7 +19,7 @@ use common::{Order, OrderEvent, OrderPlaced, attempts, sourcery};
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, AssertSqlSafe, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::str::Uuid;
-use redhaven_sourcery::__private::{End, LIMITS, Limits, Positioned, Round};
+use redhaven_sourcery::__private::{End, Limits, Positioned, Round};
 use redhaven_sourcery::{Error, stream};
 use redhaven_tenant_contract::{Current, Id};
 use tokio::sync::Notify;
@@ -54,6 +54,9 @@ async fn append(of: &str, id: &str, events: usize) -> laravel::Result<()> {
     Box::pin(redhaven_tenant_contract::enter(scope(of), execute)).await?;
     Ok(())
 }
+
+/// The limits of the poller, but of no time: a slow machine ends no step before its last event.
+const LIMITS: Limits = Limits::of(200, 50, Duration::MAX).unwrap();
 
 /// Limits of 50 rounds of `events` events, and of no time: a slow machine runs each round too.
 fn rounds_of(events: u64) -> Limits {
