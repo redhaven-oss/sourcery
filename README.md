@@ -19,7 +19,7 @@ It needs `laravel-rust` 0.5 and Rust 1.99. Its tests run on SQLite, PostgreSQL, 
 ```toml
 [dependencies]
 laravel-rust = { version = "0.5", features = ["database-postgres"] }
-redhaven-sourcery = "0.3"
+redhaven-sourcery = "0.4"
 serde = { version = "1", features = ["derive"] }
 ```
 

@@ -6,7 +6,7 @@ members = ["crates/macros", "compile-errors", "with-tenantry"]
 default-members = [".", "crates/macros", "compile-errors", "with-tenantry"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -53,7 +53,7 @@ laravel-rust = { version = "0.5", default-features = false, features = ["databas
 # Each `#[projector]` of the program, collected at link time, as `redhaven-tenant-contract` collects
 # tables.
 inventory = "0.3"
-redhaven-sourcery-macros = { version = "0.3.0", path = "crates/macros" }
+redhaven-sourcery-macros = { version = "0.4.0", path = "crates/macros" }
 # Which tenant the running work is for, from the application's tenancy package, if it has one.
 redhaven-tenant-contract = "1"
 serde = { version = "1", features = ["derive"] }
