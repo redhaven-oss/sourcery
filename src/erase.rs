@@ -17,7 +17,7 @@ use crate::tenant::{self, COLUMN, EVENTS, PEOPLE, PERSONAL_VALUES, SNAPSHOTS, Te
 
 const PAGE: u64 = 200;
 const ATTEMPTS: u32 = 10;
-const PAUSE: Duration = Duration::from_millis(10);
+const PAUSE: Duration = Duration::from_millis(50);
 const NO_VALUES: &str = "[]";
 
 /// Erases the data of a person: the values of each [`Personal`](crate::Personal) with the ID
@@ -162,7 +162,7 @@ async fn runs_again<T>(done: &laravel::Result<T>, attempt: &mut u32) -> bool {
     if !met_another_writer || *attempt == ATTEMPTS {
         return false;
     }
-    laravel::task::sleep(PAUSE * *attempt).await;
+    laravel::task::sleep(PAUSE).await;
     *attempt += 1;
     true
 }

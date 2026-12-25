@@ -93,6 +93,38 @@ fn redact_text(person: &str, payload: &mut Value) {
     }
 }
 
+/// The first shape of `Named`. Each shape has a plain text and a `redact` of its own, which writes
+/// the number of the shape.
+#[derive(Event, Serialize, Deserialize, Clone, Debug)]
+#[event(name = "booking.named", redact = redact_named_v1)]
+struct NamedV1 {
+    text: String,
+}
+
+#[derive(Event, Serialize, Deserialize, Clone, Debug)]
+#[event(name = "booking.named", from = NamedV1, redact = redact_named)]
+struct Named {
+    text: String,
+}
+
+impl From<NamedV1> for Named {
+    fn from(old: NamedV1) -> Self {
+        Self { text: old.text }
+    }
+}
+
+fn redact_named_v1(person: &str, payload: &mut Value) {
+    if payload["text"] == secret(person) {
+        payload["text"] = "shape 1".into();
+    }
+}
+
+fn redact_named(person: &str, payload: &mut Value) {
+    if payload["text"] == secret(person) {
+        payload["text"] = "shape 2".into();
+    }
+}
+
 #[derive(Event, Serialize, Deserialize, Clone, Debug)]
 #[event(name = "booking.kept")]
 struct Kept {
@@ -111,6 +143,7 @@ enum BookingEvent {
     Noted(Noted),
     Remarked(Remarked),
     Grumbled(Grumbled),
+    Named(Named),
     Kept(Kept),
     Counted(Counted),
 }
@@ -132,6 +165,7 @@ impl Aggregate for Booking {
             BookingEvent::Noted(noted) => noted.name.get().cloned(),
             BookingEvent::Remarked(remarked) => Some(remarked.text.clone()),
             BookingEvent::Grumbled(grumbled) => Some(grumbled.text.clone()),
+            BookingEvent::Named(named) => Some(named.text.clone()),
             BookingEvent::Kept(kept) => kept.name.get().cloned(),
             BookingEvent::Counted(counted) => Some(counted.seats.to_string()),
         });
@@ -823,6 +857,99 @@ async fn a_redact_changes_the_payloads_of_its_own_shape_and_nothing_else() {
 }
 
 #[laravel::test]
+async fn each_shape_of_an_event_has_a_redact_of_its_own() {
+    deployed("erase_shapes", None, async |_| {
+        let named = || {
+            Named {
+                text: secret("ann"),
+            }
+            .into()
+        };
+        append("acme", "1", vec![named(), named()]).await?;
+        let shapes = async || {
+            db::table("sourcery_events")
+                .order_by("version")
+                .pluck::<i32>("shape")
+                .await
+        };
+        assert_eq!(shapes().await?, [2, 2]);
+        db::table("sourcery_events")
+            .filter(col("version").eq(1_i64))
+            .update(values! { shape: 1_i32 })
+            .await?;
+
+        erase("acme", "ann").await?;
+        let blank = ["shape 1", "shape 2"].map(|text| Some(text.to_owned()));
+        assert_eq!(texts("acme", "1").await?, blank);
+        assert_eq!(shapes().await?, [1, 2]);
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn an_erasure_that_stopped_after_a_redact_cleans_the_projectors_beside_a_value_of_another() {
+    deployed("erase_evidence", None, async |_| {
+        // The older event holds the text of ann, and its metadata has a value of bob.
+        metadata::add("name", Personal::new("bob", secret("bob")));
+        append_old("acme", "1", "ann").await?;
+        rounds("acme").await?;
+        let of_guests = [row(1, "ann", Some(secret("ann")))];
+        assert_eq!(rows("guests", "acme").await?, of_guests);
+
+        // The close is the first transaction, the redact the second, and a projector the third.
+        before_transaction(3, || Err(laravel::Error::msg("the test stops the erasure")));
+        let error = erase("acme", "ann").await.expect_err("it stopped");
+        assert_eq!(error.to_string(), "the test stops the erasure");
+        assert_eq!(rows("guests", "acme").await?, of_guests);
+
+        erase("acme", "ann").await?;
+        assert_eq!(found_of("ann").await?, [""; 0]);
+        assert_eq!(found_of("bob").await?, ["sourcery_personal_values.data"]);
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn a_stream_without_a_snapshot_sends_no_update_for_the_snapshots_of_others() {
+    deployed("erase_others", None, async |_| {
+        append("acme", "1", vec![booked("ann")]).await?;
+        let others = [
+            ("acme", "booking", "2"),
+            ("acme", "other", "1"),
+            ("globex", "booking", "1"),
+        ];
+        for (tenant, aggregate, stream) in others {
+            db::table("sourcery_snapshots")
+                .insert(values! {
+                    tenant_id: tenant, aggregate: aggregate, stream_id: stream,
+                    version: 1_i64, build: "a build", state: "{}",
+                })
+                .await?;
+        }
+        let updates = Arc::new(AtomicUsize::new(0));
+        db::manager().before_executing({
+            let updates = Arc::clone(&updates);
+            move |query| {
+                let sql = query.sql.to_ascii_lowercase();
+                if sql.starts_with("update") && sql.contains("sourcery_snapshots") {
+                    updates.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+        });
+        erase("acme", "ann").await?;
+        assert_eq!(updates.load(Ordering::Relaxed), 0);
+        let snapshots = db::table("sourcery_snapshots");
+        let states: Vec<String> = snapshots.order_by("state").pluck("state").await?;
+        assert_eq!(states, ["", "{}", "{}", "{}"]);
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
 async fn a_redact_reaches_each_page_of_each_stream() {
     deployed("erase_pages", None, async |_| {
         let many = |n: usize| (0..n).map(|_| remarked(secret("ann"))).collect::<Vec<_>>();
@@ -850,6 +977,26 @@ async fn a_redact_reaches_each_page_of_each_stream() {
             assert!(bound.contains(" and stream_id >= "), "{page}");
         }
         assert_eq!(texts("acme", "3").await?, [Some("fine".to_owned())]);
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn an_erasure_whose_events_vanish_after_its_scan_ends_and_deletes_the_values() {
+    deployed("erase_vanished", None, async |other| {
+        append_old("acme", "1", "ann").await?;
+        append("acme", "2", vec![booked("ann")]).await?;
+        // The close is the first transaction, and the redact of the scanned event is the second.
+        before_transaction(2, move || {
+            on_another_thread(&other, async || {
+                db::table("sourcery_events").delete().await.map(drop)
+            })
+        });
+        erase("acme", "ann").await?;
+        assert_eq!(db::table("sourcery_events").count().await?, 0);
+        assert_eq!(db::table("sourcery_personal_values").count().await?, 0);
+        assert_eq!(db::table("sourcery_snapshots").count().await?, 0);
         Ok(())
     })
     .await;
@@ -1273,8 +1420,11 @@ async fn sourcery_erase_erases_a_person_of_a_tenant_or_of_none() {
 async fn a_reaction_that_read_its_event_before_the_erasure_ends_after_it_and_a_later_one_gets_none()
 {
     for (name, level) in each_level() {
-        for tenant in ["mails", "quotes"] {
-            deployed("erase_reaction", Some(level), async |app| {
+        for (database, tenant) in [
+            ("erase_reaction_1", "mails"),
+            ("erase_reaction_2", "quotes"),
+        ] {
+            deployed(database, Some(level), async |app| {
                 db::transaction(async |tx| queue_tables::migrate(tx).await).await?;
                 let now = laravel::now().timestamp();
                 db::table("sourcery_reactors")
@@ -1505,6 +1655,42 @@ async fn a_load_that_read_the_old_values_saves_no_snapshot_after_the_erasure() {
             })
             .await;
         }
+    }
+}
+
+#[laravel::test]
+async fn a_snapshot_that_vanishes_before_the_erasure_updates_it_gets_a_row_without_a_state() {
+    // At a stricter level, the delete waits for the erasure, or the erasure runs again.
+    for (name, level) in levels().into_iter().filter(|(name, _)| *name == "rc") {
+        deployed("erase_no_row", Some(level), async |other| {
+            append("acme", "1", vec![booked("ann")]).await?;
+            texts("acme", "1").await?;
+            let deleted = Arc::new(AtomicUsize::new(0));
+            db::manager().before_executing({
+                let deleted = Arc::clone(&deleted);
+                move |query| {
+                    let sql = query.sql.to_ascii_lowercase();
+                    let updates = sql.starts_with("update") && sql.contains("sourcery_snapshots");
+                    if !updates || deleted.fetch_add(1, Ordering::Relaxed) > 0 {
+                        return Ok(());
+                    }
+                    on_another_thread(&other, async || {
+                        let rows = db::table("sourcery_snapshots").delete().await?;
+                        assert_eq!(rows, 1, "the snapshot of the load");
+                        Ok(())
+                    })
+                }
+            });
+            erase("acme", "ann").await?;
+            assert_eq!(deleted.load(Ordering::Relaxed), 1, "{name}: it ran once");
+            let rows: Vec<(i64, String)> = db::table("sourcery_snapshots")
+                .select(["version", "state"])
+                .get()
+                .await?;
+            assert_eq!(rows, [(0, String::new())], "{name}");
+            Ok(())
+        })
+        .await;
     }
 }
 
