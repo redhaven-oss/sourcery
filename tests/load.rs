@@ -216,7 +216,16 @@ async fn create_tables() -> laravel::Result<()> {
     Ok(())
 }
 
-/// The work of one tenant until `until`: three writers, a step of the order, and three runners of
+/// How long the load waits for the first event that fails, on a slow machine.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Whether the load goes on: until `until`, and then until an event failed, within `PATIENCE`.
+fn goes_on(until: Instant) -> bool {
+    let now = Instant::now();
+    now < until || (FAILED.load(Ordering::Relaxed) == 0 && now < until + PATIENCE)
+}
+
+/// The work of one tenant while the load goes on: three writers, a step of the order, and three runners of
 /// each projector, which restart it at random when it waits or stops.
 fn work(
     tenant: &'static str,
@@ -228,7 +237,7 @@ fn work(
         let appended = Arc::clone(appended);
         tasks.push(laravel::task::spawn(async move {
             let mut i = 0_u64;
-            while Instant::now() < until {
+            while goes_on(until) {
                 let id = format!("{writer}-{}", i % 5);
                 let events = 1 + random() % 3;
                 let done = if i.is_multiple_of(2) {
@@ -247,7 +256,7 @@ fn work(
         }));
     }
     tasks.push(laravel::task::spawn(async move {
-        while Instant::now() < until {
+        while goes_on(until) {
             match position(tenant, LIMITS).await {
                 Ok(positioned) => note(format!("step {:?}", positioned.end)),
                 Err(error) => note(format!("step error: {error}")),
@@ -258,7 +267,7 @@ fn work(
         for _ in 0..3 {
             tasks.push(laravel::task::spawn(async move {
                 let limits = Limits::of(1 + random() % 9, 3, Duration::from_secs(1)).unwrap();
-                while Instant::now() < until {
+                while goes_on(until) {
                     match run(projector, tenant, limits).await {
                         Ok(ran) => {
                             note(format!("{projector} {:?}", ran.end));
@@ -386,7 +395,7 @@ async fn wrong(projector: &str, tenant: &str) -> laravel::Result<Vec<String>> {
     Ok(wrong)
 }
 
-/// The work of each tenant for `seconds`, then the checks.
+/// The work of each tenant for `seconds`, and until an event failed, then the checks.
 async fn under_load(deployment: &'static Deployment, seconds: u64) {
     FAILING.store(true, Ordering::Relaxed);
     deployment
@@ -403,6 +412,11 @@ async fn under_load(deployment: &'static Deployment, seconds: u64) {
                     .expect("no work panics: a panic of a handler is a failure of its event");
             }
             FAILING.store(false, Ordering::Relaxed);
+            assert!(
+                FAILED.load(Ordering::Relaxed) > 0,
+                "no event failed within {PATIENCE:?} after the {seconds} seconds of the load: \
+                 `load` fails its first event, so no run of it reached an event"
+            );
 
             let mut wrong = Vec::new();
             for tenant in TENANTS {

@@ -45,7 +45,8 @@
 //! ```
 //!
 //! Each event carries [`metadata`], such as who acts: the application says it once, with
-//! [`metadata::add`], and a projector or a reactor reads it with [`Recorded::metadata`].
+//! [`metadata::add`], and a projector or a reactor reads it with [`Recorded::metadata`]. The
+//! [history](#history) of a stream gives it with [`PastEvent::metadata`].
 //!
 //! Sourcery uses the database driver that the application's `laravel-rust` selects.
 //!
@@ -593,6 +594,59 @@
 //!   [`Error::UnsavedSnapshot`], once for each aggregate in a process.
 //! - A load on another connection than the application's default reads and saves no snapshot.
 //!
+//! # History
+//!
+//! An audit screen shows what happened in one stream, and who did it.
+//! [`history`](Stream::history) gives the newest events, the newest first, and
+//! [`history_before`](Stream::history_before) gives the page after them:
+//!
+//! ```no_run
+//! # use redhaven_sourcery::{Aggregate, Event, EventSet, stream};
+//! # use serde::{Deserialize, Serialize};
+//! # #[derive(Event, Serialize, Deserialize)]
+//! # #[event(name = "order.placed")]
+//! # struct OrderPlaced { total: u64 }
+//! # #[derive(EventSet)]
+//! # enum OrderEvent { Placed(OrderPlaced) }
+//! # #[derive(Default)]
+//! # struct Order;
+//! # impl Aggregate for Order {
+//! #     const NAME: &'static str = "order";
+//! #     type Event = OrderEvent;
+//! #     fn apply(&mut self, _: &OrderEvent) {}
+//! # }
+//! # async fn show(id: laravel::str::Uuid) -> laravel::Result<()> {
+//! let page = stream::<Order>(id).history(50).await?;
+//! for past in &page {
+//!     let user: Option<i64> = past.metadata("user_id");
+//!     match &past.event {
+//!         Ok(OrderEvent::Placed(placed)) => {
+//!             println!("{} {user:?} placed {}", past.appended_at, placed.total);
+//!         }
+//!         Err(_) => println!("{} an event that this version can't show", past.appended_at),
+//!     }
+//! }
+//! if let Some(last) = page.last() {
+//!     let older = stream::<Order>(id).history_before(last.version, 50).await?;
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! - Sourcery gives the history of the tenant that the work runs in. It doesn't know who asks, so
+//!   give the route a permission check of its own.
+//! - An old event comes as today's struct. An event that this program can't read is an `Err` in its
+//!   place, and the others come as they are. The text of the error can quote a personal value, so
+//!   never show it on the screen.
+//! - An event that is missing in the page, or between it and the page before it, is
+//!   [`Error::BrokenStream`].
+//! - A [`Personal`] comes with its value, and with `None` once the person is erased.
+//! - A [`PastEvent`] has no position. The newest events have none yet.
+//! - A page reads its own events and no others, also in a long stream. It uses no snapshot.
+//!
+//! For a screen across streams, such as everything that one user did, keep a table with a
+//! [projector](#projectors).
+//!
 //! # Personal data
 //!
 //! An event stays for ever. So a name, an email address, or another value that belongs to a person
@@ -633,7 +687,7 @@
 //!
 //! - The append writes the value to `sourcery_personal_values`, in its own transaction. The event in
 //!   `sourcery_events` holds the person's ID, and never the value.
-//! - Aggregates, projectors, and reactors get the value back with the event. [`Personal::get`] gives
+//! - Aggregates, projectors, reactors, and the history get the value back with the event. [`Personal::get`] gives
 //!   an `Option`: `None` when the table has no value any more. So write each of them for an event
 //!   without its value.
 //! - The person's ID stays in the events for ever. Use the key of the person's row, and never an
@@ -643,7 +697,8 @@
 //! - An append holds a shared lock of the rows of its people until its transaction ends. Two appends
 //!   of one person wait for each other only while the first one creates the person's row.
 //! - A load of a stream sends one more query when its events refer to personal values, and none
-//!   otherwise. So does each read of a projector or a reactor.
+//!   otherwise. So does each read of a projector or a reactor. A page of the [history](#history)
+//!   sends one more for each 500 of its events.
 //!
 //! ## Erase a person
 //!
@@ -732,8 +787,8 @@
 //!   lies in the queue, and in the table of the failed jobs.
 //! - The error of a reactor. The framework reports it, and stores it in the column `error` of
 //!   `failed_jobs` when the reaction failed for good. So write no value of a person into an error.
-//! - A mail, a log line, and what you sent to another service. The `Debug` of a `Personal` and of a
-//!   [`Recorded`] never shows the value.
+//! - A mail, a log line, and what you sent to another service. The `Debug` of a `Personal`, of a
+//!   [`Recorded`], and of the metadata of a [`PastEvent`] never shows the value.
 //! - The backups of the database. After you restore one, run each erasure since that backup again. So
 //!   keep a list of the erased IDs outside the database.
 //!
@@ -753,16 +808,16 @@
 //! a crate doesn't update the lock file, so an application that already has Tenantry can keep an
 //! earlier one when it adds Sourcery. The provider of an earlier Tenantry sets a section of the
 //! application's config, and Sourcery finds the section. Then each [`state`](Stream::state), each
-//! [`execute`](Stream::execute), each run of a projector, its restart and its replay, and each
+//! [`history`](Stream::history), each [`execute`](Stream::execute), each run of a projector, its restart and its replay, and each
 //! step of the order returns [`Error::OldTenantry`], before any SQL.
 //!
 //! An application can call an earlier Tenantry's `run` and never add its provider. The work still
 //! runs in the tenant. Sourcery sees no tenancy package, so the tenants share each stream, with no
 //! error.
 //!
-//! Each [`state`](Stream::state) and each [`execute`](Stream::execute) finds the stream's tenant
-//! before it sends any SQL. It reads where the work is, and the aggregate's
-//! [`CENTRAL`](Aggregate::CENTRAL):
+//! Each [`state`](Stream::state), each [`history`](Stream::history), and each
+//! [`execute`](Stream::execute) finds the stream's tenant before it sends any SQL. It reads where
+//! the work is, and the aggregate's [`CENTRAL`](Aggregate::CENTRAL):
 //!
 //! - Without a tenancy package, work in a tenant has the tenant's streams. All other work has the
 //!   streams of no tenant. `CENTRAL` changes nothing.
@@ -879,7 +934,7 @@ pub use self::event::{Event, EventSet, projector, reactor};
 pub use self::marker::Personal;
 pub use self::poller::SourceryServiceProvider;
 pub use self::projector::Recorded;
-pub use self::store::{Executed, Stream, stream};
+pub use self::store::{Executed, PastEvent, Stream, stream};
 
 pub mod personal {
     //! Values that belong to a person, such as a name or an email address, which an event refers to and

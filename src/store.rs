@@ -5,12 +5,14 @@ use std::time::Duration;
 
 use laravel::db::{self, DatabaseError, ErrorKind, col, values};
 use laravel::str::Uuid;
+use laravel::time::Timestamp;
+use serde::de::DeserializeOwned;
 
 use crate::aggregate::{Aggregate, Named};
 use crate::error::{Error, Work};
 use crate::event::{self, EventSet};
 use crate::marker::{self, Values};
-use crate::metadata;
+use crate::metadata::{self, Metadata};
 use crate::order::{self, Hold, still_open};
 use crate::snapshot::{self, Found, Unsaved};
 use crate::tenant::{COLUMN, EVENTS, Tenant};
@@ -20,6 +22,7 @@ const ATTEMPTS: u32 = 3;
 const LONGEST_ID: usize = 255;
 const LONGEST_NAME: usize = 128;
 const PAUSE_MICROSECONDS: u64 = 4_000;
+const EVENTS_OF_ONE_READ_OF_VALUES: usize = 500;
 
 /// Defines a migration's `migrate` function that creates Sourcery's five tables.
 ///
@@ -507,6 +510,57 @@ pub struct Stream<A> {
 #[non_exhaustive]
 pub struct Executed {}
 
+/// An event of a stream's history, from [`Stream::history`] and [`Stream::history_before`].
+///
+/// It has no position. The newest events have none yet: a step gives it to them after the append.
+///
+/// Its `Debug` shows the metadata, and of a [`Personal`](crate::Personal) in it only the person.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct PastEvent<E> {
+    /// The event's ID: a UUID of version 7.
+    pub id: Uuid,
+    /// The event's version: its place in its stream, from 1.
+    pub version: i64,
+    /// When the event was appended, from `laravel::now()` on the application's server. A later
+    /// version can have an earlier time, as when the clocks of two servers differ.
+    pub appended_at: Timestamp,
+    /// The event, as today's struct. Or why this program can't read it: [`Error::UnknownEvent`],
+    /// [`Error::NewerShape`], or [`Error::InvalidPayload`]. The text of the last one can quote a
+    /// value of the payload, also a personal one.
+    pub event: Result<E, Error>,
+    metadata: Metadata,
+}
+
+impl<E> PastEvent<E> {
+    /// The value that the application added with [`metadata::add`](crate::metadata::add) before
+    /// it appended the event. Sourcery adds the value `correlation_id`.
+    ///
+    /// It gives what [`Recorded::metadata`](crate::Recorded::metadata) gives: `None` when the event
+    /// carries no value of `key`, or when the value doesn't deserialize as a `T`. It works for an
+    /// event that this program can't read too.
+    ///
+    /// ```no_run
+    /// # fn example<E>(past: &redhaven_sourcery::PastEvent<E>) {
+    /// let user: Option<i64> = past.metadata("user_id");
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn metadata<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+        self.metadata.get(key)
+    }
+}
+
+type PastRow = (
+    Uuid,
+    i64,
+    Timestamp,
+    Option<serde_json::Value>,
+    String,
+    serde_json::Value,
+    Option<i32>,
+);
+
 struct Loaded<A> {
     state: A,
     version: i64,
@@ -688,6 +742,125 @@ impl<A: Aggregate> Stream<A> {
         }
     }
 
+    /// The newest events of the stream, at most `limit` of them, the newest first. A stream without
+    /// events gives none.
+    ///
+    /// [`history_before`](Self::history_before) gives the page after it.
+    ///
+    /// It reads from the connection's writer, never from a read replica. Inside a transaction, it
+    /// sees the events that the transaction appended. It reads no snapshot, and saves none.
+    ///
+    /// An event that this program can't read doesn't fail the page: its [`PastEvent::event`] is the
+    /// error.
+    ///
+    /// It gives the stream of the tenant that the work runs in. It doesn't know who asks, so the
+    /// route needs a permission check of its own.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BrokenStream`] when the page lacks an event: between two of its events, or before
+    /// the last one of a page with fewer than `limit` events. Else [`Error::NoProvider`],
+    /// [`Error::InvalidName`], [`Error::InvalidId`], an error of the tenant, such as
+    /// [`Error::Outside`] or [`Error::OtherConnection`], [`Error::NotMigrated`], or the database's
+    /// error.
+    pub async fn history(&self, limit: u64) -> laravel::Result<Vec<PastEvent<A::Event>>> {
+        self.history_before(i64::MAX, limit).await
+    }
+
+    /// The newest events of the stream before the version `before`, at most `limit` of them, the
+    /// newest first. It is the page after one of [`history`](Self::history) whose last event has the
+    /// version `before`.
+    ///
+    /// A version never changes. So no event comes twice, and none is left out, when a writer appends
+    /// between two pages.
+    ///
+    /// When the stream has the event `before`, the page starts at `before - 1`, and an event that is
+    /// missing there is [`Error::BrokenStream`] too. So a gap between two pages is an error, and an
+    /// empty page is the end of the stream. When the stream has no event `before`, the page starts at
+    /// the newest event below it. The rest is as in [`history`](Self::history).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`history`](Self::history).
+    pub async fn history_before(
+        &self,
+        before: i64,
+        limit: u64,
+    ) -> laravel::Result<Vec<PastEvent<A::Event>>> {
+        let tenant = self.check()?;
+        let rows = db::table(EVENTS)
+            .select([
+                "id",
+                "version",
+                "appended_at",
+                "metadata",
+                "event",
+                "payload",
+                "shape",
+            ])
+            .filter(
+                col(COLUMN).eq(tenant.as_str())
+                    & col("aggregate").eq(A::NAME)
+                    & col("stream_id").eq(self.id.as_str())
+                    & col("version").le(before),
+            )
+            .order_by(col("version").desc())
+            .limit(limit.saturating_add(1).min(i64::MAX.unsigned_abs()))
+            .use_write_connection()
+            .get()
+            .await;
+        let mut rows: Vec<PastRow> = order::migrated(rows)?;
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let first = rows.first().map(|(_, version, ..)| *version);
+        let newest = if first == Some(before) {
+            rows.remove(0);
+            before - 1
+        } else {
+            first.unwrap_or(0)
+        };
+        rows.truncate(limit);
+        let mut found = rows.iter().map(|(_, version, ..)| *version);
+        let missing = (1..=newest)
+            .rev()
+            .take(limit)
+            .find(|version| found.next() != Some(*version));
+        if let Some(version) = missing {
+            return Err(self.broken(version).into());
+        }
+        for rows in rows.chunks_mut(EVENTS_OF_ONE_READ_OF_VALUES) {
+            let ids: Vec<Uuid> = rows.iter().map(|(id, ..)| *id).collect();
+            let json = rows
+                .iter_mut()
+                .flat_map(|(_, version, _, metadata, _, payload, _)| {
+                    let both = [Some(payload), metadata.as_mut()];
+                    both.into_iter().flatten().map(|json| (*version, json))
+                });
+            let of = |column: &str| format!("{EVENTS}.{column}");
+            let same_events = db::table(EVENTS)
+                .filter(col(of(COLUMN)).eq(tenant.as_str()) & col(of("id")).is_in(ids));
+            let columns = [EVENTS, "version", "id"];
+            order::migrated(marker::put_back(json.collect(), same_events, columns).await)?;
+        }
+        let past = rows.into_iter().map(
+            |(id, version, appended_at, metadata, event, payload, shape)| PastEvent {
+                id,
+                version,
+                appended_at,
+                event: read::<A>(event, shape, payload),
+                metadata: Metadata(metadata),
+            },
+        );
+        Ok(past.collect())
+    }
+
+    fn broken(&self, version: i64) -> Error {
+        Error::BrokenStream {
+            aggregate: A::NAME,
+            id: self.id.clone(),
+            version,
+        }
+    }
+
     fn check(&self) -> Result<Tenant, Error> {
         if !queue::provided() {
             return Err(Error::NoProvider);
@@ -749,36 +922,9 @@ impl<A: Aggregate> Stream<A> {
                 ..
             } = row;
             if version != expected {
-                return Err(Error::BrokenStream {
-                    aggregate: A::NAME,
-                    id: self.id.clone(),
-                    version: expected,
-                }
-                .into());
+                return Err(self.broken(expected).into());
             }
-            let shape = event::stored_shape(shape);
-            let read = A::Event::from_stored(&event, shape, payload);
-            let Some(read) = read else {
-                let error = if A::Event::NAMES.contains(&event.as_str()) {
-                    Error::NewerShape {
-                        aggregate: A::NAME.to_owned(),
-                        event,
-                        shape,
-                    }
-                } else {
-                    Error::UnknownEvent {
-                        aggregate: A::NAME,
-                        event,
-                    }
-                };
-                return Err(error.into());
-            };
-            events.push(read.map_err(|source| Error::InvalidPayload {
-                aggregate: A::NAME,
-                event,
-                shape,
-                source,
-            })?);
+            events.push(read::<A>(event, shape, payload)?);
         }
 
         let mut state = found.state;
@@ -869,6 +1015,31 @@ impl<A: Aggregate> Stream<A> {
         queue::signal(tenant.as_str()).await?;
 
         Ok(true)
+    }
+}
+
+fn read<A: Aggregate>(
+    event: String,
+    shape: Option<i32>,
+    payload: serde_json::Value,
+) -> Result<A::Event, Error> {
+    let shape = event::stored_shape(shape);
+    match A::Event::from_stored(&event, shape, payload) {
+        Some(read) => read.map_err(|source| Error::InvalidPayload {
+            aggregate: A::NAME,
+            event,
+            shape,
+            source,
+        }),
+        None if A::Event::NAMES.contains(&event.as_str()) => Err(Error::NewerShape {
+            aggregate: A::NAME.to_owned(),
+            event,
+            shape,
+        }),
+        None => Err(Error::UnknownEvent {
+            aggregate: A::NAME,
+            event,
+        }),
     }
 }
 

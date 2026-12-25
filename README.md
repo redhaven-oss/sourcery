@@ -8,6 +8,7 @@ Event sourcing for [Laravel for Rust](https://github.com/laravel/rust).
 - **Events that change.** Give an event a new struct, and write a `From` of the old one. The stored events stay as they are, and your code sees today's struct alone.
 - **A new projector builds its history** in the background, while the others go on.
 - **Metadata.** Say once who acts, and each event carries it, with an ID that links the events of a request and its jobs.
+- **History.** Read the events of one stream, newest first, a page at a time, with who did what.
 - **Personal data.** Mark a value of an event as personal, and say whose it is. It lies in a table of its own, never in the event, and one command erases a person.
 - **Snapshots.** One line lets a stream of thousands of events load from its saved state. A deploy never meets an old state.
 - **Tenants.** With [Tenantry](https://crates.io/crates/redhaven-tenantry), each tenant has its own streams, order, and projections.
@@ -153,6 +154,54 @@ let user: Option<i64> = recorded.metadata("user_id");
 ```
 
 Sourcery adds a `correlation_id`, which the events of one request and its jobs share. An event is never deleted, and its metadata never changes, so add the ID of a user, and add a name, an email address, or an IP address only as a `Personal`.
+
+## History
+
+An audit screen reads the events of one stream, newest first, a page at a time:
+
+```rust,ignore
+let page = stream::<Order>(id).history(50).await?;
+for past in &page {
+    let user: Option<i64> = past.metadata("user_id");
+    match &past.event {
+        Ok(OrderEvent::Placed(placed)) => println!("{} {user:?} placed {}", past.appended_at, placed.total),
+        Err(_) => println!("{} an event that this version can't show", past.appended_at),
+    }
+}
+if let Some(last) = page.last() {
+    let older = stream::<Order>(id).history_before(last.version, 50).await?;
+}
+```
+
+An event that your program can't read is an `Err` in its place. The others come as they are. Never show the text of the error: it can quote a personal value. Sourcery checks the tenant, and not who asks, so give the route a permission check of its own.
+
+For a screen across streams, such as everything that user 7 did, keep a table with a projector:
+
+```rust,ignore
+#[projector(name = "activity", clear = clear_activity)]
+async fn activity(event: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
+    let Some(user) = recorded.metadata::<i64>("user_id") else {
+        return Ok(());
+    };
+    let OrderEvent::Placed(placed) = event;
+    db::table("activity")
+        .insert(values! {
+            tenant_id: recorded.tenant.as_str(),
+            position: recorded.position,
+            user_id: user,
+            what: format!("placed order {} of {}", recorded.stream_id, placed.total),
+        })
+        .await?;
+    Ok(())
+}
+
+async fn clear_activity(tenant: &str) -> laravel::Result<()> {
+    db::table("activity").filter(col("tenant_id").eq(tenant)).delete().await?;
+    Ok(())
+}
+```
+
+With `clear`, you can change what the table holds and write it again from the first event. An erasure of a person does the same, unless the projector has an `erase`.
 
 ## Personal data
 

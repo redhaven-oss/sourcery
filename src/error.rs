@@ -592,8 +592,8 @@ pub enum Error {
     /// The application has no [`SourceryServiceProvider`](crate::SourceryServiceProvider). So no
     /// process would give the appended events their positions or run the projectors on them.
     ///
-    /// [`state`](crate::Stream::state) and [`execute`](crate::Stream::execute) return it before
-    /// any SQL.
+    /// [`state`](crate::Stream::state), [`history`](crate::Stream::history), and
+    /// [`execute`](crate::Stream::execute) return it before any SQL.
     #[error(
         "the application has no `SourceryServiceProvider`, so no process would project the events \
          that it appends; add `providers.add(redhaven_sourcery::SourceryServiceProvider)` to the \
@@ -618,8 +618,8 @@ pub enum Error {
     ///
     /// [`execute`](crate::Stream::execute) returns it before any SQL in two cases: it runs on
     /// another connection, as inside `laravel::db::using_connection`, or the tenant has a database
-    /// of its own. [`state`](crate::Stream::state) and each visit of the tenant return it for a
-    /// tenant with a database of its own.
+    /// of its own. [`state`](crate::Stream::state), [`history`](crate::Stream::history), and each
+    /// visit of the tenant return it for a tenant with a database of its own.
     #[error("{}", other_connection(tenant, found, expected, *own_database))]
     OtherConnection {
         /// The tenant's ID.

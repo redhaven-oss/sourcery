@@ -1,6 +1,5 @@
 pub use inventory;
 
-use std::fmt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
@@ -14,7 +13,7 @@ use serde::de::DeserializeOwned;
 
 use crate::error::{Cause, Error, Work};
 use crate::event::{self, Event, EventSet};
-use crate::marker;
+use crate::metadata::Metadata;
 use crate::order::{self, Hold, LIMITS, Limits, Ordered};
 use crate::stop;
 use crate::tenant::{CHECKPOINTS, COLUMN, EVENTS, HEADS, POSITIONS, REACTIONS, Tenant};
@@ -43,7 +42,7 @@ const SQLITE_PRIMARY_CODE: i32 = 0xff;
 /// handler of a projector or of a reactor gets it with each event.
 ///
 /// Its `Debug` shows the metadata, and of a [`Personal`](crate::Personal) in it only the person.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Recorded {
     /// The event's ID: a UUID of version 7.
@@ -62,7 +61,7 @@ pub struct Recorded {
     /// follow the order of the positions: a later position can have an earlier time, as when the
     /// clocks of two servers differ.
     pub appended_at: Timestamp,
-    metadata: Option<serde_json::Value>,
+    metadata: Metadata,
 }
 
 impl Recorded {
@@ -79,24 +78,7 @@ impl Recorded {
     /// ```
     #[must_use]
     pub fn metadata<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
-        T::deserialize(self.metadata.as_ref()?.get(key)?).ok()
-    }
-}
-
-impl fmt::Debug for Recorded {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let metadata = self.metadata.as_ref().map(marker::without_values);
-        formatter
-            .debug_struct("Recorded")
-            .field("id", &self.id)
-            .field("tenant", &self.tenant)
-            .field("aggregate", &self.aggregate)
-            .field("stream_id", &self.stream_id)
-            .field("version", &self.version)
-            .field("position", &self.position)
-            .field("appended_at", &self.appended_at)
-            .field("metadata", &metadata)
-            .finish()
+        self.metadata.get(key)
     }
 }
 
@@ -193,7 +175,7 @@ impl Projector {
             version: 0,
             position: 0,
             appended_at: laravel::now().timestamp(),
-            metadata: None,
+            metadata: Metadata(None),
         };
         (self.handle)(event, NO_SHAPE, serde_json::Value::Null, &recorded).is_some()
     }
@@ -1274,7 +1256,7 @@ pub(crate) fn apart(tenant: &str, ordered: Ordered) -> (Recorded, Stored) {
         version: ordered.version,
         position: ordered.position,
         appended_at: ordered.appended_at,
-        metadata: ordered.metadata,
+        metadata: Metadata(ordered.metadata),
     };
     let stored = Stored {
         event: ordered.event,
