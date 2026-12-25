@@ -314,8 +314,9 @@ async fn the_delete_of_a_tenant_deletes_its_events_and_keeps_the_others() {
     }
 }
 
-/// The tenants of the rows of `sourcery_reactions` and of `sourcery_snapshots`.
-async fn tenants_of_reactions_and_snapshots() -> laravel::Result<[Vec<String>; 2]> {
+/// The tenants of the rows of `sourcery_reactions`, `sourcery_snapshots`, `sourcery_people`, and
+/// `sourcery_personal_values`.
+async fn tenants_of_the_later_tables() -> laravel::Result<[Vec<String>; 4]> {
     let tenants = async |table: &str| {
         db::table(table)
             .select(["tenant_id"])
@@ -326,11 +327,13 @@ async fn tenants_of_reactions_and_snapshots() -> laravel::Result<[Vec<String>; 2
     Ok([
         tenants("sourcery_reactions").await?,
         tenants("sourcery_snapshots").await?,
+        tenants("sourcery_people").await?,
+        tenants("sourcery_personal_values").await?,
     ])
 }
 
 #[laravel::test]
-async fn the_delete_of_a_tenant_deletes_its_reactions_and_snapshots_and_needs_no_such_table() {
+async fn the_delete_of_a_tenant_deletes_its_rows_of_the_later_tables_and_needs_no_such_table() {
     let deployment = Deployment::new("reactions", Mode::OneDatabase);
     deployment
         .run(deployment.app(|app| app), async || {
@@ -356,17 +359,35 @@ async fn the_delete_of_a_tenant_deletes_its_reactions_and_snapshots_and_needs_no
                             state: "{}",
                         })
                         .await?;
+                    db::table("sourcery_people")
+                        .insert(values! { tenant_id: tenant, person: "ann" })
+                        .await?;
+                    db::table("sourcery_personal_values")
+                        .insert(values! {
+                            tenant_id: tenant,
+                            person: "ann",
+                            event_id: laravel::str::uuid7(),
+                            data: "[]",
+                        })
+                        .await?;
                 }
                 Ok::<_, laravel::Error>(())
             })
             .await?;
 
             tenants::delete(tenant_id("acme")).await?;
-            let left = central(tenants_of_reactions_and_snapshots).await?;
-            assert_eq!(left, [["globex"], ["globex"]]);
+            let left = central(tenants_of_the_later_tables).await?;
+            assert_eq!(left, [["globex"]; 4]);
 
             central(|| async {
-                for table in ["reactors", "reactions", "snapshots"] {
+                let later = [
+                    "reactors",
+                    "reactions",
+                    "snapshots",
+                    "people",
+                    "personal_values",
+                ];
+                for table in later {
                     let table = format!("sourcery_{table}");
                     db::default_connection()?.schema().drop(&table).await?;
                 }

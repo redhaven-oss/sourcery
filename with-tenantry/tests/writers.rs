@@ -19,7 +19,10 @@ use laravel::foundation::Application;
 use redhaven_sourcery::__private::{
     End, Ended, LIMITS, position, replay, restart, run as project, snapshots_after,
 };
-use redhaven_sourcery::{Aggregate, Error, Reach, Recorded, Snapshots, Work, projector, stream};
+use redhaven_sourcery::{
+    Aggregate, Error, Event, EventSet, Personal, Reach, Recorded, Snapshots, Work, projector,
+    stream,
+};
 use redhaven_tenantry::{central, run, tenants};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -82,10 +85,12 @@ async fn statement() -> laravel::Result<()> {
 }
 
 /// The tables that a delete of a tenant empties of its rows: Sourcery's, and `projected`.
-const TABLES: [&str; 8] = [
+const TABLES: [&str; 10] = [
     "sourcery_checkpoints",
     "sourcery_events",
     "sourcery_heads",
+    "sourcery_people",
+    "sourcery_personal_values",
     "sourcery_positions",
     "sourcery_reactions",
     "sourcery_snapshots",
@@ -628,6 +633,154 @@ async fn an_append_whose_snapshot_is_older_than_the_delete_runs_again_and_gives_
                     "{level:?}: a hold at an older snapshot than the delete gives no answer, and \
                      the append runs again"
                 );
+                assert_eq!(rows("acme").await?, none(), "{level:?}");
+                Ok(())
+            })
+            .await;
+    }
+}
+
+/// An event with a personal value.
+#[derive(Event, Serialize, Deserialize)]
+#[event(name = "guest.named")]
+struct Named {
+    name: Personal<String>,
+}
+
+#[derive(EventSet)]
+enum GuestEvent {
+    Named(Named),
+}
+
+#[derive(Default)]
+struct Guest;
+
+impl Aggregate for Guest {
+    const NAME: &'static str = "guest";
+    type Event = GuestEvent;
+
+    fn apply(&mut self, _: &GuestEvent) {}
+}
+
+/// Appends a personal value of `person` in `tenant`.
+async fn name(tenant: &str, person: &'static str) -> laravel::Result<()> {
+    run(tenant_id(tenant), move || async move {
+        let command = |_: &Guest| {
+            let name = Personal::new(person, "secret".to_owned());
+            Ok::<_, laravel::Error>(vec![Named { name }.into()])
+        };
+        stream::<Guest>("7").execute(command).await.map(drop)
+    })
+    .await
+}
+
+/// How many people and how many rows of personal values `tenant` has.
+async fn personal(tenant: &str) -> laravel::Result<[u64; 2]> {
+    let rows = rows(tenant).await?;
+    let of = |table| rows.iter().find(|(name, _)| *name == table).unwrap().1;
+    Ok([of("sourcery_people"), of("sourcery_personal_values")])
+}
+
+#[laravel::test]
+async fn an_append_of_a_personal_value_against_the_delete_of_its_tenant_leaves_no_row() {
+    let driver = Deployment::new("personal", Mode::OneDatabase).driver();
+    for &level in Level::each(driver) {
+        let name_of = format!("personal_{}", level.suffix());
+        let deployment = Deployment::new(&name_of, Mode::OneDatabase);
+        deployment
+            .run(deployment.app_at(level), async || {
+                central(create_projected).await?;
+                for tenant in ["acme", "globex"] {
+                    create(tenant).await?;
+                    name(tenant, "ann").await?;
+                    assert_eq!(personal(tenant).await?, [1, 1]);
+                }
+                if driver == Driver::Sqlite {
+                    tenants::delete(tenant_id("acme")).await?;
+                } else {
+                    during_the_delete("acme", async || {
+                        held_back(name("acme", "bob").await, "acme", Work::Stream("guest"));
+                        Ok(())
+                    })
+                    .await?;
+                }
+                assert_eq!(rows("acme").await?, none(), "{level:?}");
+                assert_eq!(personal("globex").await?, [1, 1], "{level:?}");
+                Ok(())
+            })
+            .await;
+    }
+}
+
+#[laravel::test]
+async fn the_delete_waits_for_an_append_that_locked_its_person_before_it_holds_any_other_row() {
+    let driver = Deployment::new("person", Mode::OneDatabase).driver();
+    if driver == Driver::Sqlite {
+        return;
+    }
+    for &level in Level::each(driver) {
+        let name_of = format!("person_{}", level.suffix());
+        let deployment = Deployment::new(&name_of, Mode::OneDatabase);
+        let other = deployment.app_at(level);
+        deployment
+            .run(deployment.app_at(level), async || {
+                central(create_projected).await?;
+                create("acme").await?;
+                name("acme", "ann").await?;
+                let deleting = Arc::new(Mutex::new(None));
+                db::manager().before_executing({
+                    let deleting = Arc::clone(&deleting);
+                    move |query| {
+                        let sql = query.sql.to_ascii_lowercase();
+                        let mut deleting = deleting.lock().unwrap();
+                        let insert = sql.starts_with("insert") && sql.contains("sourcery_events");
+                        if !insert || deleting.is_some() {
+                            return Ok(());
+                        }
+                        let (waits, waiting) = mpsc::channel();
+                        let app = other.clone();
+                        *deleting = Some(std::thread::spawn(move || {
+                            on_another_thread(&app, async move || {
+                                let deletes = Arc::new(Mutex::new(Vec::new()));
+                                db::manager().before_executing({
+                                    let deletes = Arc::clone(&deletes);
+                                    move |query| {
+                                        let sql = query.sql.to_ascii_lowercase();
+                                        if sql.starts_with("delete") {
+                                            deletes.lock().unwrap().push(sql);
+                                        }
+                                        Ok(())
+                                    }
+                                });
+                                let delete =
+                                    laravel::task::spawn(tenants::delete(tenant_id("acme")));
+                                let of = central(|| until_a_lock_waits(&delete)).await?;
+                                let deletes = std::mem::take(&mut *deletes.lock().unwrap());
+                                waits.send((of, deletes)).unwrap();
+                                delete.await?
+                            })
+                        }));
+                        let (waits, deletes) =
+                            waiting.recv_timeout(Duration::from_secs(20)).unwrap();
+                        let of = match driver {
+                            Driver::Postgres => "transactionid",
+                            _ => "sourcery_people",
+                        };
+                        assert_eq!(waits, BTreeSet::from([of.to_owned()]));
+                        let first = ["sourcery_checkpoints", "sourcery_heads", "sourcery_people"];
+                        let marked = |sql: &String| first.iter().any(|table| sql.contains(table));
+                        assert!(deletes.iter().all(marked), "{deletes:?}");
+                        assert!(
+                            deletes.iter().any(|sql| sql.contains("sourcery_people")),
+                            "{deletes:?}"
+                        );
+                        Ok(())
+                    }
+                });
+
+                held_back(name("acme", "ann").await, "acme", Work::Stream("guest"));
+                let delete = deleting.lock().unwrap().take().expect("the delete ran");
+                delete.join().expect("the thread ends")?;
                 assert_eq!(rows("acme").await?, none(), "{level:?}");
                 Ok(())
             })

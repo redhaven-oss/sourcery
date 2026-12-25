@@ -210,16 +210,20 @@ pub enum Error {
         /// The shape of the event's payload.
         shape: i32,
     },
-    /// The database lacks the columns of [`add_event_details!`](crate::add_event_details), or the
-    /// tables of [`add_reactions_and_snapshots!`](crate::add_reactions_and_snapshots). It counts no
-    /// attempt of a projector or of a reactor.
+    /// The database lacks the columns of [`add_event_details!`](crate::add_event_details), the
+    /// tables of [`add_reactions_and_snapshots!`](crate::add_reactions_and_snapshots), or, for an
+    /// event with a [`Personal`](crate::Personal), the tables of
+    /// [`add_personal_values!`](crate::add_personal_values). It counts no attempt of a projector or
+    /// of a reactor.
     #[error(
         "the database lacks columns or tables that this version of Sourcery needs; add the one of \
          these migrations that the application lacks, each in a file of its own, then run `laravel \
          migrate`: `redhaven_sourcery::add_event_details!();`, such as \
          `database/migrations/2026_12_24_000000_add_sourcery_event_details.rs`, and \
          `redhaven_sourcery::add_reactions_and_snapshots!();`, such as \
-         `database/migrations/2026_12_25_000000_add_sourcery_reactions_and_snapshots.rs`"
+         `database/migrations/2026_12_25_000000_add_sourcery_reactions_and_snapshots.rs`, and, for \
+         events with a `Personal`, `redhaven_sourcery::add_personal_values!();`, such as \
+         `database/migrations/2026_12_26_000000_add_sourcery_personal_values.rs`"
     )]
     NotMigrated,
     /// The state of an aggregate isn't the same after it is written as JSON and read back, so
@@ -236,7 +240,9 @@ pub enum Error {
         /// The stored name of the aggregate.
         aggregate: &'static str,
     },
-    /// An event's struct doesn't serialize to JSON, so the event has no payload to append.
+    /// An event's struct doesn't serialize to JSON, so the event has no payload to append. Or it
+    /// holds a [`Personal`](crate::Personal) whose person has an invalid ID, or whose value would
+    /// stay in the event.
     #[error(
         "the event `{event}` of `{aggregate}` doesn't serialize to JSON: {source}; give its struct \
          a `Serialize` that writes JSON, with text as the keys of each map"
@@ -249,8 +255,21 @@ pub enum Error {
         /// The error of the serialization.
         source: serde_json::Error,
     },
-    /// A value of [`metadata::add`](crate::metadata::add) doesn't serialize to JSON, so no event
-    /// carries it. Sourcery reports it through `laravel::report`.
+    /// An append holds a value of a person who is erased, so nothing was appended. A value of the
+    /// person in the metadata alone never gives this error: the append drops it.
+    #[error(
+        "the person `{person}` is erased, and an event holds a new value of the person, so nothing \
+         was appended; let the command return no `Personal` with a value of the person, or give a \
+         person who comes back a new ID"
+    )]
+    #[status(409)]
+    PersonErased {
+        /// The person's ID.
+        person: String,
+    },
+    /// A value of [`metadata::add`](crate::metadata::add) doesn't serialize to JSON, or holds a
+    /// [`Personal`](crate::Personal) that an event can't hold, so no event carries it. Sourcery
+    /// reports it through `laravel::report`.
     #[error(
         "the metadata `{key}` doesn't serialize to JSON: {source}, so no event carries it; add a \
          value that serializes to JSON, with text as the keys of each map"

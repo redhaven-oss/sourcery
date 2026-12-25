@@ -568,6 +568,32 @@ async fn a_lower_version_never_replaces_a_higher_one() {
 }
 
 #[laravel::test]
+async fn a_save_replaces_only_the_snapshot_that_its_load_found() {
+    deployed("snapshot_found", async |reported| {
+        credit([1, 2, 3]).await?;
+        load().await?;
+        credit([4, 5, 6]).await?;
+        let (found, build, state) = snapshots().await?.remove(0);
+        for (version, of) in [(3_i64, "another"), (4, build.as_str())] {
+            db::transaction(async |_| {
+                load().await?;
+                change(values! { version: version, build: of, state: "later" }).await
+            })
+            .await?;
+            let later = [(version, of.to_owned(), "later".to_owned())];
+            assert_eq!(snapshots().await?, later, "written after the load");
+            change(values! { version: found, build: build.as_str(), state: state.as_str() })
+                .await?;
+        }
+        load().await?;
+        assert_eq!(versions().await?, [6], "the next load finds it");
+        assert_eq!(*reported.lock().unwrap(), [""; 0]);
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
 async fn a_state_of_events_that_are_gone_at_the_save_is_never_saved() {
     deployed("snapshot_gone", async |reported| {
         credit([1, 2, 3]).await?;

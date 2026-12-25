@@ -1,5 +1,5 @@
-//! The tables of `create_tables!`, `add_event_details!`, and `add_reactions_and_snapshots!`, and
-//! what an append writes.
+//! The tables of `create_tables!`, `add_event_details!`, `add_reactions_and_snapshots!`, and
+//! `add_personal_values!`, and what an append writes.
 
 mod common;
 
@@ -442,6 +442,88 @@ async fn the_names_and_ids_of_reactions_and_snapshots_compare_each_character_exa
                 .count()
                 .await?;
             assert_eq!(count, rows, "{table}.{column}: {name:?}");
+        }
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn the_tables_of_the_personal_values_have_their_columns_and_keys() -> laravel::Result<()> {
+    let connection = db::default_connection()?;
+    let events = columns("sourcery_events").await?;
+    let typed = |columns: &[(&str, &str)]| -> Vec<(String, String)> {
+        let typed = |&(name, like): &(&str, &str)| {
+            let found = events.iter().find(|(column, _)| column == like);
+            let kind = found.map_or(like, |(_, type_name)| type_name);
+            (name.to_owned(), kind.to_owned())
+        };
+        columns.iter().map(typed).collect()
+    };
+    let text = match connection.driver() {
+        Driver::Sqlite => "TEXT",
+        Driver::Postgres => "text",
+        Driver::MySql | Driver::MariaDb => "longtext",
+    };
+    assert_eq!(
+        columns("sourcery_people").await?,
+        typed(&[
+            ("erased_at", "appended_at"),
+            ("person", "aggregate"),
+            ("tenant_id", "tenant_id"),
+        ])
+    );
+    assert_eq!(
+        columns("sourcery_personal_values").await?,
+        typed(&[
+            ("data", text),
+            ("event_id", "id"),
+            ("person", "aggregate"),
+            ("tenant_id", "tenant_id"),
+        ])
+    );
+    assert_eq!(nullable("sourcery_people").await?, ["erased_at"]);
+    assert_eq!(nullable("sourcery_personal_values").await?, [""; 0]);
+    assert_eq!(
+        keys("sourcery_people").await?,
+        [key(true, &["tenant_id", "person"])]
+    );
+    assert_eq!(
+        keys("sourcery_personal_values").await?,
+        [key(true, &["tenant_id", "person", "event_id"])]
+    );
+    let of_an_event = connection
+        .schema()
+        .indexes("sourcery_personal_values")
+        .await?
+        .into_iter()
+        .find(|index| index.name == "sourcery_personal_values_event")
+        .map(|index| (index.unique, index.columns));
+    assert_eq!(of_an_event, Some(key(false, &["tenant_id", "event_id"])));
+
+    let names = ["sales", "Sales", "sales ", "sälés"];
+    let event = laravel::str::uuid7();
+    for name in names {
+        for (tenant, person) in [("acme", name), (name, "acme")] {
+            db::table("sourcery_people")
+                .insert(values! { tenant_id: tenant, person: person })
+                .await?;
+            db::table("sourcery_personal_values")
+                .insert(values! {
+                    tenant_id: tenant, person: person, event_id: event, data: name,
+                })
+                .await?;
+        }
+    }
+    for (table, column, rows) in [
+        ("sourcery_people", "tenant_id", 1),
+        ("sourcery_people", "person", 1),
+        ("sourcery_personal_values", "tenant_id", 1),
+        ("sourcery_personal_values", "person", 1),
+        ("sourcery_personal_values", "data", 2),
+    ] {
+        for name in names {
+            let found = db::table(table).filter(col(column).eq(name));
+            assert_eq!(found.count().await?, rows, "{table}.{column}: {name:?}");
         }
     }
     Ok(())

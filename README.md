@@ -8,6 +8,7 @@ Event sourcing for [Laravel for Rust](https://github.com/laravel/rust).
 - **Events that change.** Give an event a new struct, and write a `From` of the old one. The stored events stay as they are, and your code sees today's struct alone.
 - **A new projector builds its history** in the background, while the others go on.
 - **Metadata.** Say once who acts, and each event carries it, with an ID that links the events of a request and its jobs.
+- **Personal data.** Mark a value of an event as personal, and say whose it is. It lies in a table of its own, never in the event.
 - **Snapshots.** One line lets a stream of thousands of events load from its saved state. A deploy never meets an old state.
 - **Tenants.** With [Tenantry](https://crates.io/crates/redhaven-tenantry), each tenant has its own streams, order, and projections.
 
@@ -151,7 +152,30 @@ A projector or a reactor reads it:
 let user: Option<i64> = recorded.metadata("user_id");
 ```
 
-Sourcery adds a `correlation_id`, which the events of one request and its jobs share. An event is never deleted, so add the ID of a user, and never a name, an email address, or an IP address.
+Sourcery adds a `correlation_id`, which the events of one request and its jobs share. An event is never deleted, so add the ID of a user, and add a name, an email address, or an IP address only as a `Personal`.
+
+## Personal data
+
+An event stays for ever, so a value that belongs to a person never goes in it as it is. Give the value the type `Personal`, and say whose it is:
+
+```rust,ignore
+#[derive(Event, Serialize, Deserialize)]
+#[event(name = "order.placed")]
+struct OrderPlaced {
+    total: i64,
+    email: Personal<String>,
+}
+
+OrderPlaced { total, email: Personal::new(customer.id, email) }
+```
+
+The event keeps the person's ID, so use a key of your own, and never an email address. The value lies in the table `sourcery_personal_values`, and `event.email.get()` gives it back as an `Option`: `None` when the table has it no more. It needs one more migration, such as `database/migrations/2026_01_01_000003_add_sourcery_personal_values.rs`:
+
+```rust,ignore
+redhaven_sourcery::add_personal_values!();
+```
+
+A copy of the value that you store elsewhere, such as in a projection or a queued job, is yours to look after.
 
 ## Snapshots
 
@@ -189,6 +213,7 @@ assert_eq!(db::table("orders").count().await?, 1);
 
 ## Not there yet
 
+- A command that erases the personal values of a person.
 - A database for each tenant. Sourcery keeps the events of every tenant in the application's database.
 
 [The documentation](https://docs.rs/redhaven-sourcery) says how each part works.
