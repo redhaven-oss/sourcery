@@ -919,11 +919,13 @@ async fn a_reactor_gets_no_checkpoint_before_its_row_and_each_process_starts_it_
         db::table("sourcery_reactors").delete().await?;
         first.queue_reactions_at(Instant::now()).await?;
         assert_eq!(rows().await?, [], "a process adds the rows once");
-        let inserts = Arc::new(Notify::new());
+        let (wrote, inserts) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         let mut other = laravel::task::spawn({
-            let (other, inserts) = (app_on(&deployment, "database"), Arc::clone(&inserts));
+            let other = app_on(&deployment, "database");
+            let (wrote, inserts) = (Arc::clone(&wrote), Arc::clone(&inserts));
             async move {
                 let poller = Poller::clone(&*other.resolve::<Poller>().await);
+                wrote.notified().await;
                 other
                     .scope(async || {
                         db::manager().before_executing(move |query| {
@@ -942,6 +944,7 @@ async fn a_reactor_gets_no_checkpoint_before_its_row_and_each_process_starts_it_
             db::table("sourcery_reactors")
                 .insert(values! { reactor: "mail", started_at: started[0].1 })
                 .await?;
+            wrote.notify_one();
             signalled(&inserts, &mut other).await;
             Ok(())
         })
