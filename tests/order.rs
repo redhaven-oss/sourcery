@@ -662,25 +662,35 @@ struct Held {
 async fn locks_of(connection: i64) -> laravel::Result<Vec<Held>> {
     if driver() == Driver::MySql {
         let sql = "SELECT CAST(l.OBJECT_NAME AS CHAR), CAST(COALESCE(l.INDEX_NAME, '') AS CHAR), \
-                   CAST(l.LOCK_MODE AS CHAR), CAST(COALESCE(l.LOCK_DATA, '') AS CHAR) \
+                   CAST(l.LOCK_MODE AS CHAR), CAST(l.LOCK_DATA AS CHAR) \
                    FROM performance_schema.data_locks l \
                    JOIN performance_schema.threads t ON t.THREAD_ID = l.THREAD_ID \
                    WHERE t.PROCESSLIST_ID = ? AND l.LOCK_TYPE = 'RECORD' \
                    AND l.OBJECT_SCHEMA = DATABASE()";
-        let rows: Vec<(String, String, String, String)> = db::default_connection()?
-            .query(sql)
-            .bind(connection)
-            .select_as()
-            .await?;
-        return Ok(rows
-            .into_iter()
-            .map(|(table, index, mode, key)| Held {
-                table,
-                index,
-                record_alone: mode.contains("REC_NOT_GAP"),
-                key,
-            })
-            .collect());
+        for _ in 0..500 {
+            let rows: Vec<(String, String, String, Option<String>)> = db::default_connection()?
+                .query(sql)
+                .bind(connection)
+                .select_as()
+                .await?;
+            // MySQL gives no key for a record whose page left its memory. A read brings it back.
+            if let Some((table, index, ..)) = rows.iter().find(|(.., key)| key.is_none()) {
+                let sql = format!("SELECT * FROM {table} FORCE INDEX (`{index}`)");
+                let read = db::default_connection()?.query(AssertSqlSafe(sql));
+                read.select().await?;
+                continue;
+            }
+            return Ok(rows
+                .into_iter()
+                .map(|(table, index, mode, key)| Held {
+                    table,
+                    index,
+                    record_alone: mode.contains("REC_NOT_GAP"),
+                    key: key.unwrap_or_default(),
+                })
+                .collect());
+        }
+        panic!("the locks of the step stay without their keys");
     }
     for _ in 0..500 {
         let held = mariadb_locks_of(connection).await?;
