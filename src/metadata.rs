@@ -1,7 +1,7 @@
 //! What the application says about the events that it appends, such as who acts.
 //!
 //! The application says it once, with [`add`], as in a middleware. Each event that the same work
-//! appends after that carries it. A projector reads it with
+//! appends after that carries it. A projector or a reactor reads it with
 //! [`Recorded::metadata`](crate::Recorded::metadata).
 //!
 //! The values live in the framework's context, `laravel::context`, among the hidden values. So:
@@ -26,17 +26,27 @@
 //! An application that has an ID of its own, as from a header, adds it as `correlation_id` before
 //! the first append. A value of `None` counts as no ID, and Sourcery makes one. A command that works through many pieces of work adds a new one at the start
 //! of each.
+//!
+//! # The causation ID
+//!
+//! The value `causation_id` is the ID of the event that a reactor handled when it appended this
+//! one. Sourcery adds it to each event that the reactor's handler appends, and gives the event the
+//! `correlation_id` of the event that it handled. The jobs that the handler dispatches carry both.
+//! The other values of the handled event don't pass on.
 
+use std::future::Future;
 use std::sync::{Mutex, PoisonError};
 
 use laravel::context;
+use laravel::str::Uuid;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::error::Error;
 
 const VALUES: &str = "sourcery.metadata";
-const CORRELATION_ID: &str = "correlation_id";
+pub(crate) const CORRELATION_ID: &str = "correlation_id";
+const CAUSATION_ID: &str = "causation_id";
 
 static CHANGES: Mutex<()> = Mutex::new(());
 
@@ -92,6 +102,26 @@ pub fn add(key: &str, value: impl Serialize) {
 
 pub(crate) fn of_an_append() -> Value {
     changed(|_| ())
+}
+
+pub(crate) async fn caused_by<T>(
+    event: Uuid,
+    correlation: Option<Value>,
+    work: impl Future<Output = T>,
+) -> T {
+    let before: Option<Map<String, Value>> = context::get_hidden(VALUES);
+    let mut values = Map::new();
+    values.insert(CAUSATION_ID.to_owned(), event.to_string().into());
+    if let Some(correlation) = correlation {
+        values.insert(CORRELATION_ID.to_owned(), correlation);
+    }
+    context::add_hidden(VALUES, &values);
+    let done = work.await;
+    match before {
+        Some(before) => context::add_hidden(VALUES, before),
+        None => context::forget_hidden(VALUES),
+    }
+    done
 }
 
 #[track_caller]

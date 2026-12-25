@@ -1,7 +1,7 @@
 //! Builds each mistake of `examples/mistakes.rs`, and reads the message of the compiler. The
 //! builds have a folder of their own, so they wait for no other build. They build, and don't only
 //! check: the checks of stored names run when the compiler makes the code of `stream`, `fold`,
-//! `testing::given` and a projector, which `cargo check` never does.
+//! `testing::given`, a projector and a reactor, which `cargo check` never does.
 
 use std::path::Path;
 use std::process::Command;
@@ -62,12 +62,13 @@ fn names_the_fix(mistake: &str, message: &str) {
 fn a_projector_that_takes_where_an_event_was_recorded_by_value_names_the_fix() {
     names_the_fix(
         "recorded_by_value",
-        "a projector takes where each event was recorded as `&Recorded`, and this one takes \
-         `Recorded`",
+        "a projector or a reactor takes where each event was recorded as `&Recorded`, and this one \
+         takes `Recorded`",
     );
     names_the_fix(
         "recorded_str",
-        "a projector takes where each event was recorded as `&Recorded`, and this one takes `&str`",
+        "a projector or a reactor takes where each event was recorded as `&Recorded`, and this one \
+         takes `&str`",
     );
 }
 
@@ -80,7 +81,10 @@ fn a_projector_that_returns_anything_but_a_result_of_nothing_names_the_fix() {
     ] {
         names_the_fix(
             mistake,
-            &format!("a projector returns `laravel::Result<()>`, and this one returns {returned}"),
+            &format!(
+                "a projector or a reactor returns `laravel::Result<()>`, and this one returns \
+                 {returned}"
+            ),
         );
     }
 }
@@ -96,10 +100,40 @@ fn a_projector_with_self_or_of_one_event_names_the_fix() {
 }
 
 #[test]
+fn a_mistake_in_a_reactor_names_the_fix() {
+    for mistake in ["reactor_revision", "reactor_clear"] {
+        names_the_fix(
+            mistake,
+            "`#[reactor]` takes the stored name of the reactor and nothing else, as in \
+             `#[reactor(name = \"order-mail\")]`",
+        );
+    }
+    names_the_fix(
+        "reactor_recorded_by_value",
+        "a projector or a reactor takes where each event was recorded as `&Recorded`, and this one \
+         takes `Recorded`",
+    );
+    names_the_fix(
+        "reactor_returns_nothing",
+        "a projector or a reactor returns `laravel::Result<()>`, and this one returns `()`",
+    );
+    names_the_fix(
+        "reactor_takes_self",
+        "the reactor `reactor_takes_self` takes `self`, and a reactor is an `async fn` outside \
+         each `impl`",
+    );
+    names_the_fix("reactor_not_async", "the reactor `reactor_not_async` isn't");
+    names_the_fix(
+        "reactor_event_of_no_aggregate",
+        "a projector or a reactor names only events of aggregates",
+    );
+}
+
+#[test]
 fn an_event_whose_stored_name_isn_t_its_aggregate_s_names_the_fix() {
     names_the_fix(
         "event_of_no_aggregate",
-        "a projector names only events of aggregates",
+        "a projector or a reactor names only events of aggregates",
     );
     for mistake in [
         "event_of_another_aggregate",

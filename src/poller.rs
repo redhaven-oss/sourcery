@@ -14,7 +14,7 @@ use laravel::container::{Container, Inject, Registrar};
 use laravel::context::Context;
 use laravel::db::{self, Driver};
 use laravel::foundation::{Host, ServiceProvider};
-use laravel::time::ToSpan;
+use laravel::time::{Timestamp, ToSpan};
 
 use crate::build::{self, Builder, Job, Request};
 use crate::error::{Error, Reach};
@@ -22,8 +22,9 @@ use crate::lease::{self, Lease, Plan, Step, Watch};
 use crate::order::{self, End, LIMITS, Limits, Positioned, SLOT};
 use crate::projector::{self, Ended, Lane, Part, Projector, Ran, of_the_environment, wait};
 use crate::queue::{self, Claimed, Due, Next, PAGE, Settings};
+use crate::reactor;
 use crate::stop::{self, Act, CONTROL, Slot, TIMES, Tally, Times, Verdict, Watched};
-use crate::tenant::{self, Reached};
+use crate::tenant::{self, Reached, in_central, in_tenant};
 
 laravel::db::migrations!(fn migrations = "migrations");
 
@@ -32,6 +33,7 @@ const BUILD: &str = "sourcery::build";
 const LEASE: &str = "sourcery:lease";
 const WORK: &str = "sourcery:work";
 const WATCHDOG: &str = "sourcery:watchdog";
+const REACTIONS: &str = "sourcery:reactions";
 const CONTROLS: u32 = 2;
 const POLL: Duration = Duration::from_millis(200);
 const WAIT_FOR_A_TENANT: Duration = Duration::from_secs(1);
@@ -130,6 +132,9 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 ///   runs to its end. A hung round holds the write lock of the file, so its stop is recorded, and
 ///   the lease released, once the handler returns.
 ///
+/// The holder also puts the job of each new reaction on the queue, 500 each second at most, and
+/// the queue workers run them, as the [crate docs](crate#reactors) say.
+///
 /// Each minute at most, the holder reports [`Error::RoundStopped`] for the rounds of a projector
 /// that ended in a lock wait, sat idle, or ran 20 seconds.
 ///
@@ -163,6 +168,9 @@ impl ServiceProvider for SourceryServiceProvider {
             .name(LEASE)
             .run_on_shutdown();
         app.ticks().every(1.second(), watchdog_tick).name(WATCHDOG);
+        app.ticks()
+            .every(1.second(), reactions_tick)
+            .name(REACTIONS);
         for n in 0..slots {
             app.ticks()
                 .every(1.millisecond(), move |poller: Inject<Poller>| {
@@ -360,35 +368,12 @@ async fn replay_each(projector: &'static str) -> laravel::Result<usize> {
     )))
 }
 
-async fn in_central<T: Send + 'static>(
-    work: impl Future<Output = laravel::Result<T>> + Send + 'static,
-) -> laravel::Result<T> {
-    match in_tenant("", work).await {
-        (Ok(_), Some(done)) => done,
-        (Err(error), _) => Err(error),
-        (Ok(reached), None) => Err(laravel::Error::msg(format!(
-            "the tenancy package gave `{reached:?}` for central work, and ran none of it"
-        ))),
-    }
-}
-
-async fn in_tenant<T: Send + 'static>(
-    tenant: &str,
-    work: impl Future<Output = T> + Send + 'static,
-) -> (laravel::Result<Reached>, Option<T>) {
-    let done = Arc::new(Mutex::new(None));
-    let into = Arc::clone(&done);
-    let work = async move {
-        let output = work.await;
-        *into.lock().unwrap_or_else(PoisonError::into_inner) = Some(output);
-    };
-    let reached = tenant::visit(tenant, Box::pin(work)).await;
-    let output = done.lock().unwrap_or_else(PoisonError::into_inner).take();
-    (reached, output)
-}
-
 async fn watchdog_tick(poller: Inject<Poller>) {
     poller.watch_parts_at(Instant::now());
+}
+
+async fn reactions_tick(poller: Inject<Poller>) -> laravel::Result<()> {
+    poller.queue_reactions_at(Instant::now()).await
 }
 
 async fn lease_tick(poller: Inject<Poller>) -> laravel::Result<()> {
@@ -466,6 +451,14 @@ struct Shared {
     times: Mutex<Times>,
     tally: Mutex<Tally>,
     owed: Mutex<Vec<Owed>>,
+    started: Timestamp,
+    reactions: Mutex<Reactions>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Reactions {
+    registered: bool,
+    reported: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -537,6 +530,8 @@ impl Poller {
             times: Mutex::new(TIMES),
             tally: Mutex::new(Tally::default()),
             owed: Mutex::new(Vec::new()),
+            started: Timestamp::now(),
+            reactions: Mutex::new(Reactions::default()),
         }))
     }
 
@@ -639,6 +634,43 @@ impl Poller {
         if !recorded(&done) {
             self.owed().push(stop);
         }
+    }
+
+    fn reactions(&self) -> std::sync::MutexGuard<'_, Reactions> {
+        self.0
+            .reactions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs the tick of the reactions at `now`. It starts each new reactor once, and the holder of
+    /// the lease puts a job for each reaction that is due on the queue.
+    ///
+    /// # Errors
+    ///
+    /// The database's error, the queue's, or [`Error::NotMigrated`].
+    pub async fn queue_reactions_at(&self, now: Instant) -> laravel::Result<()> {
+        let reactors = reactor::reactors();
+        if reactors.is_empty() {
+            return Ok(());
+        }
+        if !self.reactions().registered {
+            in_central(reactor::register(reactors, self.0.started)).await?;
+            self.reactions().registered = true;
+        }
+        if !self.valid(now) {
+            return Ok(());
+        }
+        let due = in_central(reactor::due()).await?;
+        let hour = self.times().hour;
+        let said = |at| now.saturating_duration_since(at) < hour;
+        if reactor::waited(&due) && !self.reactions().reported.is_some_and(said) {
+            let reactions = in_central(reactor::how_many_waited()).await?;
+            laravel::report(Error::ReactionsWaiting { reactions });
+            self.reactions().reported = Some(now);
+        }
+        laravel::queue::bulk(due.iter().map(|due| due.react.clone())).await?;
+        in_central(reactor::queued(due)).await
     }
 
     fn hangs(&self) -> bool {
