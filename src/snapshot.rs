@@ -87,7 +87,7 @@ fn of_this_process() -> String {
 pub(crate) struct Found<A> {
     pub(crate) state: A,
     pub(crate) version: i64,
-    pub(crate) saved: bool,
+    pub(crate) saved: Option<(i64, String)>,
 }
 
 pub(crate) async fn find<A: Aggregate>(
@@ -105,7 +105,7 @@ pub(crate) async fn find<A: Aggregate>(
         Err(error) if lacks_the_table(&error) => return Err(Error::NotMigrated.into()),
         row => row?,
     };
-    let saved = row.is_some();
+    let saved = row.as_ref().map(|(version, of, _)| (*version, of.clone()));
     let read = row
         .filter(|(_, of, _)| of == build)
         .and_then(|(version, _, state)| Some((version, (A::SNAPSHOTS?.read)(&state)?)));
@@ -141,7 +141,7 @@ pub(crate) struct Unsaved {
     pub(crate) event: Uuid,
     pub(crate) build: String,
     pub(crate) state: String,
-    pub(crate) replaces: bool,
+    pub(crate) replaces: Option<(i64, String)>,
 }
 
 impl Unsaved {
@@ -168,10 +168,13 @@ impl Unsaved {
             if !has_its_event {
                 return Ok(());
             }
-            if self.replaces {
+            if let Some((version, build)) = &self.replaces {
+                let as_found = col("version").eq(*version) & col("build").eq(build.as_str());
                 let older = col("version").lt(self.version) | col("build").ne(self.build.as_str());
                 db::table(SNAPSHOTS)
-                    .filter(of_stream(&self.tenant, self.aggregate, &self.stream_id) & older)
+                    .filter(
+                        of_stream(&self.tenant, self.aggregate, &self.stream_id) & as_found & older,
+                    )
                     .update(values! {
                         version: self.version,
                         build: self.build.as_str(),
