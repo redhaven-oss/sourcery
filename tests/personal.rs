@@ -1038,6 +1038,8 @@ async fn without_the_tables_only_an_event_with_a_personal_value_names_the_migrat
             assert!(error.to_string().contains(migration), "{error}");
         };
         not_migrated(events("7").await.expect_err("a stream's read"));
+        let history = stream::<Booking>("7").history(1).await;
+        not_migrated(history.expect_err("a stream's history"));
         not_migrated(read(0, 1).await.expect_err("an ordered read"));
         let insert = append("8", vec![booked("ann", SECRET)]).await;
         not_migrated(insert.expect_err("the insert of the values"));

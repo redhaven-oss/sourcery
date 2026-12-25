@@ -81,7 +81,7 @@ fn with_replica() -> Application {
 }
 
 #[laravel::test(app = with_replica)]
-async fn the_state_reads_from_the_writer() -> laravel::Result<()> {
+async fn the_state_and_the_history_read_from_the_writer() -> laravel::Result<()> {
     db::migrate().await?;
     stream::<Order>("7")
         .execute(|order| order.place(2500))
@@ -89,9 +89,11 @@ async fn the_state_reads_from_the_writer() -> laravel::Result<()> {
 
     let replica = db::table("sourcery_events").count().await;
     let order = stream::<Order>("7").state().await?;
+    let history = stream::<Order>("7").history(9).await?;
 
     let error = replica.expect_err("the replica has no table");
     assert!(error.to_string().contains("no such table"), "{error}");
     assert_eq!((order.total, order.events), (2500, 1));
+    assert_eq!(history.len(), 1);
     Ok(())
 }

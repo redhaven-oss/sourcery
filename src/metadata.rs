@@ -2,7 +2,8 @@
 //!
 //! The application says it once, with [`add`], as in a middleware. Each event that the same work
 //! appends after that carries it. A projector or a reactor reads it with
-//! [`Recorded::metadata`](crate::Recorded::metadata).
+//! [`Recorded::metadata`](crate::Recorded::metadata), and the history of a stream gives it with
+//! [`PastEvent::metadata`](crate::PastEvent::metadata).
 //!
 //! The values live in the framework's context, `laravel::context`, among the hidden values. So:
 //!
@@ -34,12 +35,14 @@
 //! `correlation_id` of the event that it handled. The jobs that the handler dispatches carry both.
 //! The other values of the handled event don't pass on.
 
+use std::fmt::{self, Debug};
 use std::future::Future;
 use std::sync::{Mutex, PoisonError};
 
 use laravel::context;
 use laravel::str::Uuid;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::error::Error;
@@ -50,6 +53,22 @@ pub(crate) const CORRELATION_ID: &str = "correlation_id";
 const CAUSATION_ID: &str = "causation_id";
 
 static CHANGES: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct Metadata(pub(crate) Option<Value>);
+
+impl Metadata {
+    pub(crate) fn get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+        T::deserialize(self.0.as_ref()?.get(key)?).ok()
+    }
+}
+
+impl Debug for Metadata {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let metadata = self.0.as_ref().map(marker::without_values);
+        metadata.fmt(formatter)
+    }
+}
 
 /// Adds a value to the metadata of each event that the current work appends from now on.
 ///
