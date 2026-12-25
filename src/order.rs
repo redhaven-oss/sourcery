@@ -501,6 +501,32 @@ pub async fn read(after: i64, limit: u64) -> laravel::Result<Vec<Ordered>> {
 }
 
 pub(crate) async fn read_in(tenant: &str, after: i64, limit: u64) -> laravel::Result<Vec<Ordered>> {
+    let rows = rows_from(tenant, after, limit).await?;
+    in_order(tenant, after, rows).await
+}
+
+pub(crate) async fn read_past(
+    tenant: &str,
+    after: i64,
+    event: Option<Uuid>,
+    limit: u64,
+) -> laravel::Result<Option<Vec<Ordered>>> {
+    if after == 0 {
+        return Ok(Some(read_in(tenant, after, limit).await?));
+    }
+    let mut rows = rows_from(tenant, after - 1, limit + 1).await?;
+    let found = match rows.first() {
+        Some(row) if row.0 == after => Some(rows.remove(0).1),
+        _ => event_at(tenant, after).await?,
+    };
+    if found != event {
+        return Ok(None);
+    }
+    rows.truncate(usize::try_from(limit)?);
+    Ok(Some(in_order(tenant, after, rows).await?))
+}
+
+async fn rows_from(tenant: &str, after: i64, limit: u64) -> laravel::Result<Vec<OrderedRow>> {
     let at = |column: &str| format!("{POSITIONS}.{column}");
     let of = |column: &str| format!("{EVENTS}.{column}");
     let rows = db::table(POSITIONS)
@@ -523,7 +549,15 @@ pub(crate) async fn read_in(tenant: &str, after: i64, limit: u64) -> laravel::Re
         .use_write_connection()
         .get()
         .await;
-    let rows: Vec<OrderedRow> = migrated(rows)?;
+    migrated(rows)
+}
+
+async fn in_order(
+    tenant: &str,
+    after: i64,
+    rows: Vec<OrderedRow>,
+) -> laravel::Result<Vec<Ordered>> {
+    let at = |column: &str| format!("{POSITIONS}.{column}");
     let mut ordered = Vec::with_capacity(rows.len());
     for (expected, row) in (after + 1..).zip(rows) {
         let (

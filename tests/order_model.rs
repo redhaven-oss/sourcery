@@ -303,6 +303,7 @@ const AWAITS: &[(&str, &[&str])] = &[
     ("order::create", &["transaction(insert)", "insert", "last"]),
     ("order::exists", &["exists"]),
     ("order::has_work", &["exists"]),
+    ("order::in_order", &["put_back"]),
     (
         "order::position",
         &[
@@ -313,7 +314,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "round_of",
         ],
     ),
-    ("order::read_in", &["get", "put_back"]),
+    ("order::read_in", &["rows_from", "in_order"]),
     ("order::remove", &["statement", "delete"]),
     ("order::round", &["transaction(round_of)", "round_of"]),
     (
@@ -330,6 +331,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "last",
         ],
     ),
+    ("order::rows_from", &["get"]),
     (
         "store::Stream::decide",
         &["load", "admit", "insert", "add", "add", "signal"],
@@ -600,7 +602,8 @@ enum At {
     /// The commit of the round. A round that filled its batch is followed by another, up to the
     /// step's rounds.
     Commit,
-    /// The read of the order after the reader's position: `order::read_in`.
+    /// The read of the order after the reader's position: `order::read_in`, with the query of
+    /// `order::rows_from` and the checks of `order::in_order`.
     Reading,
     /// The delete of the tenant's rows of the table at `Task::tables` of the delete's order.
     Deleting,

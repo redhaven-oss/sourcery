@@ -942,7 +942,21 @@ async fn round_of(
     } else if lane == Lane::Builder {
         return Ok(Batch::Ended(Ended::Done));
     }
-    if start > 0 && order::event_at(tenant, start).await? != checkpoint.event {
+    let at = (start, checkpoint.next_attempt_at);
+    let left = match lane {
+        Lane::Test => 0,
+        _ => wait_left(checkpoint.next_attempt_at, checkpoint.clock),
+    };
+    let held = expected.is_some_and(|expected| expected != at || replays);
+    let reads = left == 0 && !held;
+    let limit = if reads { events } else { 0 };
+    if reads {
+        seen.start = Some(at);
+        seen.replays = replays;
+        stop::at_checkpoint(start, checkpoint.attempts);
+    }
+    let Some(batch) = order::read_past(tenant, start, checkpoint.event, limit).await? else {
+        seen.start = None;
         let report = Error::CheckpointNotInOrder {
             projector: projector.name,
             tenant: tenant.to_owned(),
@@ -956,21 +970,13 @@ async fn round_of(
         };
         change(tenant, projector, stopped, &mut seen.hold).await?;
         return Ok(Batch::NotInOrder(report));
+    };
+    if left > 0 {
+        return Ok(Batch::Waits(left));
     }
-    if lane != Lane::Test && wait_left(checkpoint.next_attempt_at, checkpoint.clock) > 0 {
-        return Ok(Batch::Waits(wait_left(
-            checkpoint.next_attempt_at,
-            checkpoint.clock,
-        )));
-    }
-    let at = (start, checkpoint.next_attempt_at);
-    if expected.is_some_and(|expected| expected != at || replays) {
+    if held {
         return Ok(Batch::Ended(Ended::Held));
     }
-    seen.start = Some(at);
-    seen.replays = replays;
-    stop::at_checkpoint(start, checkpoint.attempts);
-    let batch = order::read_in(tenant, start, events).await?;
     let short = u64::try_from(batch.len())? < events;
     if batch.is_empty() && !replays {
         if checkpoint.building {
