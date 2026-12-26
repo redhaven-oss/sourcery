@@ -1,0 +1,6 @@
+# The version of Rust for CI and for each check. Renovate raises it when the checks pass on the new one.
+# Users can have any version from `rust-version` in `Cargo.toml`.
+[toolchain]
+channel = "1.101.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

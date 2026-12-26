@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Lists each file of the diff from main that `.github/CODEOWNERS` owns: the files that hold the
-# rules of the crate. In CI, each one is a warning on the pull request, so a change to a rule is
-# seen before the merge. It never fails.
+# Lists each file of the diff from main that `.github/CODEOWNERS` lists by its path: the files that
+# hold the rules of the repository. The line `*` gives the owner each other file, and doesn't count.
+# In CI, each one is a warning on the pull request, so a change to a rule is seen before the merge.
+# It never fails.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -22,7 +23,7 @@ owned() {
 while IFS= read -r file; do
   owned "$file" || continue
   if [ -n "${GITHUB_ACTIONS:-}" ]; then
-    echo "::warning file=$file::This pull request changes $file, which holds rules of the crate. Check that the change doesn't loosen a rule so that the code passes."
+    echo "::warning file=$file::This pull request changes $file, which holds rules of the repository. Check that the change doesn't loosen a rule so that the code passes."
     echo "- \`$file\`" >>"$GITHUB_STEP_SUMMARY"
   else
     echo "$file"

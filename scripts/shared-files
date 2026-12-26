@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Checks that no file of `.github/shared.sha256` changed here. The Red Haven repositories share these
+# files, and redhaven-oss/redhaven-maintenance holds the master copies.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+if ! sha256sum --check --quiet .github/shared.sha256; then
+  echo "The Red Haven repositories share each file above, so don't change it here. Change it in" >&2
+  echo "\`shared/\` of redhaven-oss/redhaven-maintenance. The next daily run there opens a pull request" >&2
+  echo "here with the change. To put the file back: git checkout origin/main -- <file>" >&2
+  exit 1
+fi

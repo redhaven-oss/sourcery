@@ -1,3 +1,5 @@
+*                             @therecluse26
+
 # The files that hold the rules of the crate, and the checks that run them. The `rules` job of CI
 # names each one that a pull request changes, so a rule doesn't loosen in the change that breaks it.
 # Where GitHub has code owners, the pull request asks the owner for a review too.
@@ -20,3 +22,8 @@
 /AGENTS.md                    @therecluse26
 /CLAUDE.md                    @therecluse26
 /.claude/                     @therecluse26
+
+# No owner, so a pull request that changes only these can merge without one. CI's `age` job then asks
+# that each new version is 3 days old. These lines stay last: the last line that matches a file counts.
+Cargo.lock
+rust-toolchain.toml

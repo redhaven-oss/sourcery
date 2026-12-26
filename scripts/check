@@ -3,6 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# The files that the Red Haven repositories share.
+scripts/shared-files
+
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 # The library alone, without the dev-dependencies, as `cargo publish` builds it.
