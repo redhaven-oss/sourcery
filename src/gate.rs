@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use laravel::db::{self, Builder, Values, col, values};
+use laravel::db::{self, Builder, Driver, Values, col, values};
 use laravel::str::Uuid;
 
 use crate::order;
@@ -14,8 +14,24 @@ pub(crate) async fn enter(tenant: &str, cleared: Option<i64>) -> laravel::Result
         db::table(GATES).insert(first).await?;
         return Ok(true);
     };
-    let locked: Option<i64> = of(tenant).select(["cleared"]).shared_lock().first().await?;
+    let locked: Option<i64> = of(tenant)
+        .select(["cleared"])
+        .shared_lock()
+        .skip_locked()
+        .first()
+        .await?;
     Ok(locked == Some(cleared))
+}
+
+pub(crate) async fn first_of_a_clearing() -> laravel::Result<()> {
+    let connection = db::default_connection()?;
+    if connection.driver() == Driver::Postgres {
+        connection
+            .query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .statement()
+            .await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn close(tenant: &str, projector: &str) -> laravel::Result<()> {
@@ -23,11 +39,11 @@ pub(crate) async fn close(tenant: &str, projector: &str) -> laravel::Result<()> 
 }
 
 async fn closed(tenant: &str, projector: &str) -> laravel::Result<()> {
-    if count(tenant).await? == 0 {
-        let first = values! { tenant_id: tenant, cleared: 1_i64 };
+    if !locked(tenant).await? {
+        let first = values! { tenant_id: tenant, cleared: 0_i64 };
         let inserted = db::transaction(async |_| db::table(GATES).insert(first).await).await;
         if let Err(error) = inserted
-            && (!db::is_unique_violation(&error) || count(tenant).await? == 0)
+            && (!db::is_unique_violation(&error) || !locked(tenant).await?)
         {
             return Err(error);
         }
@@ -36,8 +52,18 @@ async fn closed(tenant: &str, projector: &str) -> laravel::Result<()> {
     Ok(())
 }
 
-async fn count(tenant: &str) -> laravel::Result<u64> {
-    of(tenant).increment("cleared", 1_i64).await
+async fn locked(tenant: &str) -> laravel::Result<bool> {
+    let gate: Option<i64> = of(tenant)
+        .select(["cleared"])
+        .lock_for_update()
+        .first()
+        .await?;
+    Ok(gate.is_some())
+}
+
+pub(crate) async fn count(tenant: &str) -> laravel::Result<()> {
+    of(tenant).increment("cleared", 1_i64).await?;
+    Ok(())
 }
 
 pub(crate) async fn marked(

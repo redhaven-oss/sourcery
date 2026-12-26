@@ -398,7 +398,7 @@ pub fn runs_again(error: &laravel::Error) -> bool {
     conflict
         || server.is_some_and(|server| {
             let kinds = [ErrorKind::SerializationFailure, ErrorKind::Deadlock];
-            kinds.contains(&server.kind) || server.to_string().contains("1020")
+            kinds.contains(&server.kind) || server.mysql_errno == Some(1020)
         })
 }
 

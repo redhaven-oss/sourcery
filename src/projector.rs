@@ -507,6 +507,7 @@ struct Seen {
     start: Option<At>,
     failed: Option<u64>,
     replays: bool,
+    clears: bool,
     hold: Hold,
 }
 
@@ -522,6 +523,12 @@ type CheckpointRow = (
     i64,
 );
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Marks {
+    Count,
+    MeanNothing,
+}
+
 struct Checkpoint {
     position: i64,
     event: Option<Uuid>,
@@ -530,7 +537,7 @@ struct Checkpoint {
     stopped: bool,
     building: bool,
     replays: Option<Clear>,
-    ready: bool,
+    marks: Marks,
     newer: bool,
     clock: i64,
 }
@@ -822,10 +829,7 @@ async fn round(
         stop::unless_stopped()?;
         let mut seen = Seen::default();
         let opened = Instant::now();
-        let done = db::transaction(async |_| {
-            round_of(projector, tenant, limit, expected, lane, &mut seen).await
-        })
-        .await;
+        let done = committed(projector, tenant, limit, expected, lane, &mut seen).await;
         let ended = |end, wait, cause| Round::Ended {
             events: moved,
             end,
@@ -953,6 +957,28 @@ impl Failed {
     }
 }
 
+async fn committed(
+    projector: &Projector,
+    tenant: &str,
+    events: u64,
+    expected: Option<At>,
+    lane: Lane,
+    seen: &mut Seen,
+) -> laravel::Result<Batch> {
+    let done = db::transaction(async |_| {
+        Box::pin(round_of(projector, tenant, events, expected, lane, seen)).await
+    })
+    .await;
+    if !seen.clears {
+        return done;
+    }
+    db::transaction(async |_| {
+        gate::first_of_a_clearing().await?;
+        Box::pin(round_of(projector, tenant, events, expected, lane, seen)).await
+    })
+    .await
+}
+
 async fn round_of(
     projector: &Projector,
     tenant: &str,
@@ -997,20 +1023,8 @@ async fn round_of(
         seen.start = Some(at);
         seen.replays = replays;
         stop::at_checkpoint(start, checkpoint.attempts);
-        if (projector.sync || checkpoint.ready) && (replays || !checkpoint.ready) {
-            seen.failed = Some(0);
-            gate::close(tenant, projector.name).await?;
-            let mut prepared = values! { revision: READY + projector.revision };
-            if let Some(clear) = checkpoint.replays {
-                cleared_by(clear, projector, tenant).await?;
-                prepared = emptied(READY + projector.revision, checkpoint.clock);
-            }
-            change(tenant, projector, prepared, &mut seen.hold).await?;
-            return Ok(Batch::Handled {
-                events: 0,
-                position: start,
-                cut: true,
-            });
+        if let Some(prepared) = prepared(projector, tenant, &checkpoint, seen).await? {
+            return Ok(prepared);
         }
     }
     let Some(batch) = order::read_past(tenant, start, checkpoint.event, limit).await? else {
@@ -1053,16 +1067,8 @@ async fn round_of(
         seen.failed = None;
     }
     let from = (start, checkpoint.event);
-    let events: Vec<Uuid> = batch.iter().map(|ordered| ordered.id).collect();
-    let marked = if checkpoint.ready {
-        gate::marked(tenant, projector.name, events.iter().copied()).await?
-    } else {
-        HashSet::new()
-    };
-    let (last, handled, cut) = pass(projector, tenant, batch, from, &marked, seen).await?;
-    let passed = events.into_iter().take(usize::try_from(handled)?);
-    let passed = passed.filter(|event| marked.contains(event)).collect();
-    gate::unmark(tenant, projector.name, passed).await?;
+    let marks = checkpoint.marks;
+    let (last, handled, cut) = pass(projector, tenant, batch, from, marks, seen).await?;
     let goes_live = lane == Lane::Live || (short && !cut);
     move_to(tenant, projector, last, goes_live, replays).await?;
     seen.hold
@@ -1075,6 +1081,37 @@ async fn round_of(
     })
 }
 
+async fn prepared(
+    projector: &Projector,
+    tenant: &str,
+    checkpoint: &Checkpoint,
+    seen: &mut Seen,
+) -> laravel::Result<Option<Batch>> {
+    let is_ready = checkpoint.marks == Marks::Count;
+    if is_ready && checkpoint.replays.is_none() || !is_ready && !projector.sync {
+        return Ok(None);
+    }
+    if !seen.clears {
+        seen.clears = true;
+        return Ok(Some(Batch::Ended(Ended::Held)));
+    }
+    seen.failed = Some(0);
+    gate::close(tenant, projector.name).await?;
+    let revision = READY + projector.revision;
+    let mut prepared = values! { revision: revision };
+    if let Some(clear) = checkpoint.replays {
+        cleared_by(clear, projector, tenant).await?;
+        prepared = emptied(revision, checkpoint.clock);
+    }
+    gate::count(tenant).await?;
+    change(tenant, projector, prepared, &mut seen.hold).await?;
+    Ok(Some(Batch::Handled {
+        events: 0,
+        position: checkpoint.position,
+        cut: true,
+    }))
+}
+
 type Passed = ((i64, Option<Uuid>), u64, bool);
 
 async fn pass(
@@ -1082,9 +1119,17 @@ async fn pass(
     tenant: &str,
     batch: Vec<Ordered>,
     mut last: (i64, Option<Uuid>),
-    marked: &HashSet<Uuid>,
+    marks: Marks,
     seen: &mut Seen,
 ) -> laravel::Result<Passed> {
+    let marked = match marks {
+        Marks::Count => {
+            let events = batch.iter().map(|ordered| ordered.id);
+            gate::marked(tenant, projector.name, events).await?
+        }
+        Marks::MeanNothing => HashSet::new(),
+    };
+    let mut skipped = Vec::new();
     let mut reactions = match projector.reacts {
         Some(names) => Some(Reactions::of(projector, names).await?),
         None => None,
@@ -1100,7 +1145,10 @@ async fn pass(
         stop::at_event(ordered.position);
         let done = match &mut reactions {
             Some(reactions) => reactions.add(projector, tenant, &ordered),
-            None if marked.contains(&ordered.id) => Ok(()),
+            None if marked.contains(&ordered.id) => {
+                skipped.push(ordered.id);
+                Ok(())
+            }
             None => handle(projector, tenant, ordered).await,
         };
         if let Err(error) = done {
@@ -1113,6 +1161,7 @@ async fn pass(
     if let Some(reactions) = reactions {
         reactions.insert().await?;
     }
+    gate::unmark(tenant, projector.name, skipped).await?;
     Ok((last, handled, cut))
 }
 
@@ -1237,11 +1286,14 @@ pub(crate) async fn clean(
     person: &str,
 ) -> laravel::Result<()> {
     let clear = projector.clear.filter(|_| projector.erase.is_none());
+    if clear.is_some() {
+        gate::first_of_a_clearing().await?;
+    }
     let mut checkpoint = lock(tenant, projector, true).await?;
     let ready = projector.sync
         || checkpoint
             .as_ref()
-            .is_some_and(|checkpoint| checkpoint.ready);
+            .is_some_and(|checkpoint| checkpoint.marks == Marks::Count);
     if ready && clear.is_some() {
         gate::close(tenant, projector.name).await?;
         checkpoint = lock(tenant, projector, true).await?;
@@ -1262,6 +1314,9 @@ pub(crate) async fn clean(
         .await?;
     } else if let Some(clear) = clear {
         cleared_by(clear, projector, tenant).await?;
+        if ready {
+            gate::count(tenant).await?;
+        }
     }
     let Some(checkpoint) = checkpoint else {
         return Ok(());
@@ -1684,7 +1739,7 @@ async fn lock(
     };
     let (position, event, attempts, next_attempt_at, stopped, building_since, ..) = row;
     let (.., revision, failed_revision, clock) = row;
-    let (ready, revision) = readiness(revision);
+    let (marks, revision) = readiness(revision);
     let lower = revision < projector.revision;
     let clear = projector.clear.filter(|_| lower);
     let replays = clear.is_some();
@@ -1697,16 +1752,16 @@ async fn lock(
         stopped: stopped && failed,
         building: building_since.is_some(),
         replays: clear,
-        ready,
+        marks,
         newer: revision > projector.revision || lower && !replays,
         clock,
     }))
 }
 
-fn readiness(stored: Option<i32>) -> (bool, i32) {
+fn readiness(stored: Option<i32>) -> (Marks, i32) {
     match stored {
-        Some(stored @ READY..) => (true, stored - READY),
-        stored => (false, stored.unwrap_or(FIRST_REVISION)),
+        Some(stored @ READY..) => (Marks::Count, stored - READY),
+        stored => (Marks::MeanNothing, stored.unwrap_or(FIRST_REVISION)),
     }
 }
 
@@ -1906,6 +1961,15 @@ async fn decided(
 }
 
 pub(crate) async fn project(
+    tenant: &str,
+    projectors: Vec<&'static Projector>,
+    events: Vec<Ordered>,
+    handling: &AtomicBool,
+) -> laravel::Result<()> {
+    Box::pin(project_each(tenant, projectors, events, handling)).await
+}
+
+async fn project_each(
     tenant: &str,
     projectors: Vec<&'static Projector>,
     mut events: Vec<Ordered>,

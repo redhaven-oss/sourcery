@@ -122,7 +122,7 @@ impl Step<'_> {
         match self {
             Self::Close => close(tenant, person).await,
             Self::Redact(redaction, events) => redact(redaction, tenant, person, events).await,
-            Self::Clean(projector) => projector::clean(projector, tenant, person).await,
+            Self::Clean(projector) => Box::pin(projector::clean(projector, tenant, person)).await,
             Self::Delete => delete(tenant, person).await,
         }
     }

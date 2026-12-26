@@ -251,6 +251,14 @@ pub async fn stored(id: &str) -> laravel::Result<Vec<(i64, String)>> {
         .await
 }
 
+/// The number of events of the aggregate `aggregate`.
+pub async fn stored_of(aggregate: &str) -> laravel::Result<u64> {
+    db::table("sourcery_events")
+        .filter(col("aggregate").eq(aggregate))
+        .count()
+        .await
+}
+
 /// Writes a row of `sourcery_events` of no tenant by hand, as a writer that isn't Sourcery does.
 pub async fn write_row(
     aggregate: &str,
