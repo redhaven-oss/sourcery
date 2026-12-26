@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,13 +14,27 @@ use redhaven_sourcery::{Recorded, projector, stream};
 use redhaven_tenantry::{central, run, tenants};
 use tokio::sync::Notify;
 
+/// Whether the handler of the tenant `stuck` blocks its thread.
+static STUCK: AtomicBool = AtomicBool::new(false);
+
+/// Whether the handler of the tenant `stuck` may return.
+static FREED: AtomicBool = AtomicBool::new(false);
+
 /// Writes a row of `projected` for each placed order.
 #[projector(name = "sales", clear = clear_sales)]
 async fn sales(event: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
     let OrderEvent::Placed(placed) = event;
     match recorded.tenant.as_str() {
         "slow" => laravel::task::sleep(Duration::from_mins(1)).await,
-        "stuck" => std::thread::sleep(Duration::from_millis(1_500)),
+        "stuck" => {
+            STUCK.store(true, Ordering::SeqCst);
+            for _ in 0..1_000 {
+                if FREED.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         _ => {}
     }
     gate(&database().await?, &recorded.tenant, recorded.position).await;
@@ -622,36 +637,39 @@ async fn the_hard_stop_of_a_visit_records_it_in_the_tenant() {
             ticks.tick("sourcery:slot:0").await?;
             assert_eq!(checkpoint_of("slow").await?, (1, false));
 
-            central(async || db::table("sourcery_signals").delete().await).await?;
-            poller.use_times(|times| {
-                times.cancel = Duration::from_secs(20);
-                times.kill = Duration::from_millis(500);
-                times.hung = Duration::from_millis(300);
-            });
+            central(async || {
+                db::table("sourcery_signals").delete().await?;
+                db::table("sourcery_checkpoints")
+                    .update(values! { stopped: true })
+                    .await
+            })
+            .await?;
+            poller.use_times(|times| times.cancel = Duration::from_secs(20));
             append("stuck", "7", 1).await?;
             poller.lease_at(now(), Duration::ZERO).await?;
-            let watchdog = laravel::task::spawn({
-                let poller = poller.clone();
-                async move {
-                    loop {
-                        poller.watch_parts_at(now());
-                        laravel::task::sleep(Duration::from_millis(20)).await;
-                    }
-                }
-            });
-            let stopped = async {
-                while rows_of("stuck").await?.1.is_empty() {
+            let visit = async {
+                while !STUCK.load(Ordering::SeqCst) {
                     ticks.tick("sourcery:slot:0").await?;
-                }
-                while !checkpoint_of("stuck").await?.1 {
-                    laravel::task::sleep(Duration::from_millis(20)).await;
                 }
                 Ok::<_, laravel::Error>(())
             };
+            let watchdog = async {
+                while !STUCK.load(Ordering::SeqCst) {
+                    laravel::task::sleep(Duration::from_millis(5)).await;
+                }
+                poller.watch_parts_at(now() + Duration::from_mins(1));
+                poller.watch_parts_at(now() + Duration::from_mins(2));
+                FREED.store(true, Ordering::SeqCst);
+                while !checkpoint_of("stuck").await?.1 {
+                    poller.watch_parts_at(now());
+                    laravel::task::sleep(Duration::from_millis(20)).await;
+                }
+                Ok(())
+            };
+            let stopped = async { tokio::try_join!(visit, watchdog) };
             laravel::task::timeout(Duration::from_secs(15), stopped)
                 .await
                 .expect("the hung handler stops its projector")?;
-            watchdog.abort();
             assert_eq!(rows().await?.0, [], "neither round committed");
             Ok(())
         })
