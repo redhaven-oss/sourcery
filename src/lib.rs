@@ -459,6 +459,9 @@
 //!   the tenant show later. No append waits for the clearing.
 //! - An append of a program without the projector, as during a deploy, leaves its event to the
 //!   background. So do later appends to that stream, until the background passed the event.
+//! - During the first deploy with `sync`, a process of the older program can get to a tenant first. It
+//!   leaves the projector alone, and the tenant is visited again after 5 minutes at most, or at its
+//!   next event. So a change can show that much later, until no older process runs.
 //!
 //! `sourcery_projected` holds a mark for each event that an append projected. The background skips a
 //! marked event, deletes its mark, and handles each event without one. So the poller must run for a

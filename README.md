@@ -141,7 +141,7 @@ Use `sync` when users must see their own change on the next page, and the projec
 - The order holds within one stream only.
 - Two saves can run it at the same time. So change a row that streams share in one statement, such as `increment`. Never read it and then write it.
 - `recorded.position` is `None`. Use `recorded.id` or `recorded.version`.
-- A tenant that is there when you add `sync` shows its first change a moment later. During a build or a replay, old streams show their changes later.
+- A tenant that is there when you add `sync` shows its first change a moment later. While processes of the older program still run, that can take 5 minutes. During a build or a replay, old streams show their changes later.
 
 It needs one more migration, such as `database/migrations/2026_01_01_000004_add_sourcery_sync_projectors.rs`:
 
