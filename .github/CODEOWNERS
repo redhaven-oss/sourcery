@@ -24,6 +24,10 @@
 /.claude/                     @therecluse26
 
 # No owner, so a pull request that changes only these can merge without one. CI's `age` job then asks
-# that each new version is 3 days old. These lines stay last: the last line that matches a file counts.
+# that it changes only versions of other people's packages, and that each new one is 3 days old. These
+# lines stay last: the last line that matches a file counts.
 Cargo.lock
+Cargo.toml
+package-lock.json
+package.json
 rust-toolchain.toml
