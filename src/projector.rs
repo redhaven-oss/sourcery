@@ -571,6 +571,9 @@ struct Checkpoint {
 /// A checkpoint of a lower revision than the projector's replays. Its first round runs `clear`, then
 /// the handler on the first events of the order, and moves the checkpoint there with the new
 /// revision. When that round fails, none of it commits, and the failure counts for the new revision.
+/// For a [synchronous projector](crate#synchronous-projectors), the first round only runs `clear`.
+///
+/// It handles no event that an append projected already: a synchronous projector only passes it.
 ///
 /// # Errors
 ///

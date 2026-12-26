@@ -725,6 +725,10 @@ impl<A: Aggregate> Stream<A> {
     /// commit, `execute` can save the state that the command got, as the
     /// [crate docs](crate#snapshots) say.
     ///
+    /// Each [synchronous projector](crate#synchronous-projectors) runs on the events in the same
+    /// transaction. When its handler fails, `execute` appends nothing, and returns the handler's
+    /// error, with the names of the projector and the event.
+    ///
     /// Each event carries the values of [`metadata::add`](crate::metadata::add), as they are when it
     /// is appended.
     ///
@@ -745,8 +749,9 @@ impl<A: Aggregate> Stream<A> {
     ///
     /// # Errors
     ///
-    /// The command's own error, in a [`laravel::Error`] that keeps its type and its status. Else
-    /// [`Error::Conflict`], [`Error::TenantUnreachable`], [`Error::NoProvider`],
+    /// The command's own error, or the error of a synchronous projector's handler, in a
+    /// [`laravel::Error`] that keeps its type and its status. Else
+    /// [`Error::ExecuteInSyncProjector`], [`Error::Conflict`], [`Error::TenantUnreachable`], [`Error::NoProvider`],
     /// [`Error::InvalidName`], [`Error::InvalidId`],
     /// an error of the tenant, such as [`Error::Outside`] or [`Error::OtherConnection`],
     /// [`Error::UnknownEvent`], [`Error::NewerShape`], [`Error::InvalidEvent`],

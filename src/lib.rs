@@ -17,7 +17,8 @@
 //! creates Sourcery's tables with [`create_tables!`], on the database that the migration runs on. A
 //! second migration adds columns to them with [`add_event_details!`]. A third one creates the tables
 //! of the reactions and the snapshots with [`add_reactions_and_snapshots!`]. An application with
-//! [personal data](#personal-data) adds [`add_personal_values!`].
+//! [personal data](#personal-data) adds [`add_personal_values!`]. One with a
+//! [synchronous projector](#synchronous-projectors) adds [`add_sync_projectors!`].
 //! Add [`SourceryServiceProvider`] to the application's providers. Its own migration creates the
 //! tables of the poller, and it runs the step, the projectors, and the reactors in the background.
 //! [`stream`] names a stream. Its [`state`](Stream::state) reads the events, and
@@ -185,7 +186,9 @@
 //!
 //! A projector keeps tables of the application up to date with each tenant's order, such as a
 //! table of the sales of each day. Its handler is an `async fn` with [`projector`], and runs on
-//! the events of its tenant in the order of the positions:
+//! the events of its tenant in the order of the positions. It runs in the background, a moment
+//! after the append. With `sync`, it runs inside the append, as
+//! [Synchronous projectors](#synchronous-projectors) says:
 //!
 //! ```no_run
 //! # use redhaven_sourcery::Event;
@@ -391,6 +394,94 @@
 //! [`Error::CheckpointNotInOrder`] through `laravel::report`, once. A writer other than Sourcery
 //! that changes `sourcery_positions` leaves such a checkpoint. Replay the projector for the tenant.
 //!
+//! # Synchronous projectors
+//!
+//! A `sync` projector runs inside [`execute`](Stream::execute), in the transaction of the append.
+//! So its tables have the change when `execute` returns:
+//!
+//! ```no_run
+//! # use redhaven_sourcery::{Event, EventSet, Recorded, projector};
+//! # use serde::{Deserialize, Serialize};
+//! # #[derive(Event, Serialize, Deserialize)]
+//! # #[event(name = "order.placed")]
+//! # struct OrderPlaced { total: i64 }
+//! # #[derive(EventSet)]
+//! # enum OrderEvent { Placed(OrderPlaced) }
+//! use laravel::db::{self, values};
+//!
+//! #[projector(name = "orders", sync)]
+//! async fn orders(event: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
+//!     let OrderEvent::Placed(placed) = event;
+//!     db::table("orders")
+//!         .insert(values! {
+//!             tenant_id: recorded.tenant.as_str(),
+//!             id: recorded.stream_id.as_str(),
+//!             total: placed.total,
+//!         })
+//!         .await?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! Use `sync` when users must see their own change on the next page, and the projector is quick.
+//! Use the background for the rest. An application needs the migration of
+//! [`add_sync_projectors!`] before its first `sync` projector.
+//!
+//! - A broken one stops the appends. When the handler fails or panics, `execute` appends nothing and
+//!   returns the error, which names the projector and the event. So a command fails until you fix the
+//!   handler.
+//! - A slow one slows each append of its tenant. On SQLite, it slows each write of the database.
+//! - The order holds within one stream only. Events of two streams can come in another order than
+//!   their positions, and in another order in a replay.
+//! - Two appends can run it at the same time. So change a row that streams share in one statement,
+//!   such as `increment`. Never read it and then write it.
+//! - The handler can run more than once, because `execute` runs again after a conflict. A unique
+//!   violation, a deadlock, or a serialization failure of the handler runs it again too, 3 times in
+//!   all. Then `execute` returns the handler's error.
+//! - [`Recorded::position`] is always `None`, also when the background runs the handler. An event
+//!   gets its position after the append. Use [`Recorded::id`], or [`Recorded::stream_id`] with
+//!   [`Recorded::version`].
+//! - The handler never calls `execute`. That is [`Error::ExecuteInSyncProjector`], also in the
+//!   background.
+//! - The projectors of an append run event by event, and in the order of their names at each event.
+//! - An append sends 4 requests more at most, beside those of the handlers, whatever the number of
+//!   `sync` projectors. An append without a `sync` projector in the program sends none more.
+//!
+//! An append projects an event only when it is sure that the projector has each event before it in
+//! the stream. Else the background projects the event a moment later, and no event is missed or
+//! projected twice:
+//!
+//! - A new tenant is synchronous from its first event.
+//! - A tenant that is there when the projector becomes `sync` gets its first change a moment later.
+//!   The background first makes the projector ready for the tenant.
+//! - During a build or a replay, the old streams show a change later. A new stream shows it at once.
+//! - While a projector is cleared for a tenant, as at the start of a [replay](#replay), the changes of
+//!   the tenant show later. No append waits for the clearing.
+//! - An append of a program without the projector, as during a deploy, leaves its event to the
+//!   background. So do later appends to that stream, until the background passed the event.
+//!
+//! `sourcery_projected` holds a mark for each event that an append projected. The background skips a
+//! marked event, deletes its mark, and handles each event without one. So the poller must run for a
+//! `sync` projector too.
+//!
+//! Add or remove `sync` at any time, with no replay. When you delete the projector, delete its rows of
+//! `sourcery_projected` with those of `sourcery_checkpoints`.
+//!
+//! In a test, the tables are up to date after `execute`. [`testing::project`] still runs what an
+//! append left to the background.
+//!
+//! An update from Sourcery 0.4:
+//!
+//! - [`Recorded::position`] is an `Option`. It is always `Some` for a projector without `sync`.
+//! - A revision is 999,999,999 at most. Sourcery adds 1,000,000,000 to the stored revision of a
+//!   projector that is ready for `sync`. So a process of 0.4 sees a newer revision there, and leaves
+//!   the projector alone.
+//! - While a process of 0.4 runs, ask for no replay from it, neither with `laravel sourcery:replay`
+//!   nor in code. It clears the tables beside an open append, so they could hold an event twice.
+//! - After a rollback to 0.4, each such projector stands still, with a report of
+//!   [`Error::RoundStopped`] with [`Cause::NewerRevision`]. Once no process of 0.5 runs, replay it.
+//!   After the next update, Sourcery makes it ready again.
+//!
 //! # Replay
 //!
 //! A replay writes the tables of a projector again, from the first event. Fix the projector, then
@@ -426,6 +517,9 @@
 //! - The first round of a replay is one transaction. It runs `clear`, then the handler on the first
 //!   200 events at most, and moves the checkpoint there. So the readers of a tenant with 200 events
 //!   or fewer go straight from the old tables to the new ones.
+//! - For a [synchronous projector](#synchronous-projectors), and for one that was synchronous, the
+//!   first round only runs `clear`. The next rounds handle the events. So the tables are incomplete
+//!   from the first round until the build ends, for each tenant, also when the handler then fails.
 //! - A tenant with more events has incomplete tables from its first round until its build ends. So
 //!   does a tenant whose first round ran 10 seconds: the round commits the events that it handled.
 //! - Until its first round, a tenant keeps its old tables. A tenant with more than 200 events gets
@@ -777,7 +871,8 @@
 //! - The person's ID. It stays in the events, and in `sourcery_people`, which keeps the person
 //!   closed.
 //! - The tables and the checkpoint of a projector that isn't in the program any more, or that names
-//!   the event type no more. Drop its tables, and delete its rows of `sourcery_checkpoints`.
+//!   the event type no more. Drop its tables, and delete its rows of `sourcery_checkpoints` and
+//!   `sourcery_projected`.
 //! - An event with a plain value that is appended while the erasure runs. Erase the person again.
 //! - A value that a reactor, a request, or a job writes to a table. A projector's own tables are
 //!   cleaned by its `erase` or its `clear`, and only as far as that deletes the data.
@@ -839,7 +934,8 @@
 //! tenant's events, its order, its snapshots, and its personal values.
 //!
 //! The migrations of [`create_tables!`], [`add_event_details!`],
-//! [`add_reactions_and_snapshots!`], and [`add_personal_values!`] go where the tenants' tables go:
+//! [`add_reactions_and_snapshots!`], [`add_personal_values!`], and [`add_sync_projectors!`] go where
+//! the tenants' tables go:
 //!
 //! - With one database for all tenants, in the application's migrations.
 //! - With a database for each tenant, in the tenant migrations, such as the folder
@@ -887,7 +983,7 @@
 //!   tenant's connection, and the tenancy package checks each query of a tenant table.
 //! - The delete of a tenant can run beside a round of a projector in the tenant. Tenantry locks
 //!   the tenant's gate first. Then it deletes the tenant's rows of `sourcery_checkpoints`,
-//!   `sourcery_heads`, and `sourcery_people`, which Sourcery marks to be deleted first, and then
+//!   `sourcery_heads`, `sourcery_people`, and `sourcery_gates`, which Sourcery marks to be deleted first, and then
 //!   those of the other tables. A round that held before the lock commits, and the delete waits for
 //!   it, then deletes what it wrote. A round that holds after finds the gate locked: it rolls back
 //!   with what its handler wrote. So no row of the deleted tenant remains, from Sourcery or from a
