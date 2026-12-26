@@ -86,13 +86,15 @@ async fn statement() -> laravel::Result<()> {
 }
 
 /// The tables that a delete of a tenant empties of its rows: Sourcery's, and `projected`.
-const TABLES: [&str; 10] = [
+const TABLES: [&str; 12] = [
     "sourcery_checkpoints",
     "sourcery_events",
+    "sourcery_gates",
     "sourcery_heads",
     "sourcery_people",
     "sourcery_personal_values",
     "sourcery_positions",
+    "sourcery_projected",
     "sourcery_reactions",
     "sourcery_snapshots",
     "sourcery_unpositioned",

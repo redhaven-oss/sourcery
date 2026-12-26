@@ -59,6 +59,14 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
          reads or locks. The row of each append is new, so it waits on no other row.",
     ),
     (
+        "projector::project",
+        "It sends no statement in a program without a `sync` projector. Else it runs after the \
+         append's own inserts, in the append's transaction. It reads the head without a lock, \
+         locks the tenant's row of `sourcery_gates`, and inserts rows of `sourcery_checkpoints` \
+         and `sourcery_projected`. No statement of the step locks or writes those tables. A handler \
+         that fails rolls the append back, as a failed commit does.",
+    ),
+    (
         "snapshot::build",
         "It reads the program's own file, once in a process, before the append's transaction. It \
          sends no statement.",
@@ -334,7 +342,7 @@ const AWAITS: &[(&str, &[&str])] = &[
     ("order::rows_from", &["get"]),
     (
         "store::Stream::decide",
-        &["load", "admit", "insert", "add", "add", "signal"],
+        &["load", "admit", "insert", "add", "add", "signal", "project"],
     ),
     (
         "store::Stream::execute",

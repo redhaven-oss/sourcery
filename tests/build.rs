@@ -91,7 +91,7 @@ enum History {
 #[projector(name = "builds", clear = clear_built)]
 async fn builds(_: History, recorded: &Recorded) -> laravel::Result<()> {
     let tenant = recorded.tenant.as_str();
-    gate(tenant, recorded.position).await;
+    gate(tenant, recorded.position.unwrap()).await;
     if tenant.starts_with("slow") {
         laravel::task::sleep(Duration::from_millis(20)).await;
     }

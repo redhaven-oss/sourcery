@@ -43,6 +43,7 @@ const TAKES_NAME: &str = "`#[event]` takes the stored name of the event, as in \
                           a person in its stored events, as in `#[event(name = \"order.placed\", \
                           redact = redact_placed)]`";
 
+const HIGHEST_REVISION: i32 = 999_999_999;
 const LONGEST_NAME: usize = 128;
 
 /// Implements `redhaven_sourcery::Event` for the struct of an event.
@@ -82,9 +83,13 @@ pub fn derive_event_set(input: TokenStream) -> TokenStream {
 /// It may have lifetime parameters, and no other generic parameter. It is outside each `impl`:
 /// an `impl` holds no item that adds the projector to the program.
 ///
+/// `#[projector(name = "sales", sync)]` runs the handler inside each append, in the append's
+/// transaction. Without `sync`, the projector runs in the background. It goes with each of the
+/// arguments below.
+///
 /// `#[projector(name = "sales", revision = 2, clear = clear_sales)]` replays the projector for each
-/// tenant that has its tables from a lower revision. The revision is an integer from 1, and 1
-/// without the argument. `clear` is an `async fn(tenant: &str) -> laravel::Result<()>` that deletes
+/// tenant that has its tables from a lower revision. The revision is an integer from 1 to
+/// 999,999,999, and 1 without the argument. `clear` is an `async fn(tenant: &str) -> laravel::Result<()>` that deletes
 /// the tenant's rows of the projector's tables. A revision over 1 without `clear` doesn't compile.
 ///
 /// `#[projector(name = "sales", erase = forget_sales)]` cleans the projector's tables when a person
@@ -98,8 +103,8 @@ pub fn projector(attribute: TokenStream, item: TokenStream) -> TokenStream {
 /// Makes an `async fn` the handler of a reactor, and adds the reactor to the program.
 ///
 /// The reactor takes its stored name in `#[reactor(name = "order-mail")]`. The name is required,
-/// and it has 1 to 128 characters. The attribute takes nothing else: a reactor has no `revision`
-/// and no `clear`. The function has the shape of a projector's handler. It takes an event set of
+/// and it has 1 to 128 characters. The attribute takes nothing else: a reactor has no `sync`,
+/// no `revision` and no `clear`. The function has the shape of a projector's handler. It takes an event set of
 /// the events that the reactor handles, then a `&redhaven_sourcery::Recorded`, and returns
 /// `laravel::Result<()>`.
 #[proc_macro_attribute]
@@ -516,14 +521,16 @@ fn projector_attribute(attribute: Tokens, ident: &Ident) -> syn::Result<Attribut
     let takes = format!(
         "`#[projector]` takes the stored name of the projector, as in `#[projector(name = \
          \"sales\")]`. Sourcery stores the checkpoint of `{ident}` under that name. After the \
-         name, it takes `revision`, `clear` and `erase`, as in `#[projector(name = \"sales\", \
-         revision = 2, clear = clear_sales, erase = forget_sales)]`"
+         name, it takes `sync`, `revision`, `clear` and `erase`, as in `#[projector(name = \
+         \"sales\", sync, revision = 2, clear = clear_sales, erase = forget_sales)]`"
     );
     let span = attribute.span();
     let parsed = (|input: ParseStream| {
         let (mut name, mut revision, mut clear, mut erase) = (None, None, None, None);
+        let mut sync = false;
         for argument in Punctuated::<Argument, Token![,]>::parse_terminated(input)? {
             let twice = match argument {
+                Argument::Sync => std::mem::replace(&mut sync, true),
                 Argument::Name(value) => name.replace(value).is_some(),
                 Argument::Revision(value) => revision.replace(value).is_some(),
                 Argument::Clear(value) => clear.replace(value).is_some(),
@@ -533,10 +540,10 @@ fn projector_attribute(attribute: Tokens, ident: &Ident) -> syn::Result<Attribut
                 return Err(input.error("an argument is there twice"));
             }
         }
-        Ok((name, revision, clear, erase))
+        Ok((name, sync, revision, clear, erase))
     })
     .parse2(attribute);
-    let Ok((Some(name), revision, clear, erase)) = parsed else {
+    let Ok((Some(name), sync, revision, clear, erase)) = parsed else {
         return Err(syn::Error::new(span, takes));
     };
     let name = checked_name("projector", name, ident)?;
@@ -544,12 +551,12 @@ fn projector_attribute(attribute: Tokens, ident: &Ident) -> syn::Result<Attribut
         Some(revision) => revision
             .base10_parse::<i32>()
             .ok()
-            .filter(|number| *number > 0)
+            .filter(|number| (1..=HIGHEST_REVISION).contains(number))
             .ok_or_else(|| {
                 let message = format!(
-                    "the revision of the projector `{ident}` is an integer from 1 to {}. Raise it \
-                     by 1 to replay the projector, as in `revision = 2`",
-                    i32::MAX
+                    "the revision of the projector `{ident}` is an integer from 1 to \
+                     {HIGHEST_REVISION}. Raise it by 1 to replay the projector, as in \
+                     `revision = 2`"
                 );
                 syn::Error::new(revision.span(), message)
             })?,
@@ -593,7 +600,8 @@ fn projector_attribute(attribute: Tokens, ident: &Ident) -> syn::Result<Attribut
             })
         }
     });
-    let also = quote!(#replays #erases);
+    let synchronous = sync.then(|| quote!(.synchronous()));
+    let also = quote!(#synchronous #replays #erases);
 
     Ok(Attribute { name, also })
 }
@@ -614,8 +622,9 @@ fn reactor_attribute(attribute: Tokens, ident: &Ident) -> syn::Result<LitStr> {
         let message = format!(
             "`#[reactor]` takes the stored name of the reactor and nothing else, as in \
              `#[reactor(name = \"order-mail\")]`. Sourcery stores the checkpoint of `{ident}` under \
-             that name. A reactor has no `revision` and no `clear`: it never handles an old event \
-             again, because its effect would repeat"
+             that name. A reactor has no `sync`: it runs in a job after the append commits, and only \
+             a projector runs inside the append. A reactor has no `revision` and no `clear`: it \
+             never handles an old event again, because its effect would repeat"
         );
         syn::Error::new(span, message)
     })?;
@@ -623,6 +632,7 @@ fn reactor_attribute(attribute: Tokens, ident: &Ident) -> syn::Result<LitStr> {
 }
 
 enum Argument {
+    Sync,
     Name(LitStr),
     Revision(LitInt),
     Clear(Path),
@@ -632,6 +642,9 @@ enum Argument {
 impl Parse for Argument {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let key: Ident = input.parse()?;
+        if key == "sync" {
+            return Ok(Self::Sync);
+        }
         input.parse::<Token![=]>()?;
         match key.to_string().as_str() {
             "name" => input.parse().map(Self::Name),
@@ -1195,9 +1208,9 @@ mod tests {
         );
         let takes = "`#[projector]` takes the stored name of the projector, as in \
                      `#[projector(name = \"sales\")]`. Sourcery stores the checkpoint of `sales` \
-                     under that name. After the name, it takes `revision`, `clear` and `erase`, \
-                     as in `#[projector(name = \"sales\", revision = 2, clear = clear_sales, \
-                     erase = forget_sales)]`";
+                     under that name. After the name, it takes `sync`, `revision`, `clear` and \
+                     `erase`, as in `#[projector(name = \"sales\", sync, revision = 2, clear = \
+                     clear_sales, erase = forget_sales)]`";
         for wrong in [
             quote!(),
             quote!("sales"),
@@ -1209,6 +1222,9 @@ mod tests {
             quote!(name = "sales", clear = 1),
             quote!(name = "sales", erase = 1),
             quote!(name = "sales", erase = a, erase = b),
+            quote!(name = "sales", sync, sync),
+            quote!(name = "sales", sync = true),
+            quote!(name = "sales", clear),
             quote!(revision = 1),
         ] {
             let error = error(projector_of(wrong.clone(), handler.clone()));
@@ -1251,6 +1267,10 @@ mod tests {
                 quote!(clear = tables::clear, revision = 2, name = "sales"),
                 quote!(2i32),
             ),
+            (
+                quote!(name = "sales", revision = 999999999, clear = tables::clear),
+                quote!(999999999i32),
+            ),
         ] {
             let replays = quote! {
                 .replays(#revision, {
@@ -1266,12 +1286,12 @@ mod tests {
             assert!(found.contains(&replays.to_string()), "{found}");
         }
 
-        for wrong in [quote!(0), quote!(2147483648)] {
+        for wrong in [quote!(0), quote!(1000000000), quote!(2147483648)] {
             assert_eq!(
                 error(expanded(
                     quote!(name = "sales", revision = #wrong, clear = clear)
                 )),
-                "the revision of the projector `sales` is an integer from 1 to 2147483647. Raise \
+                "the revision of the projector `sales` is an integer from 1 to 999999999. Raise \
                  it by 1 to replay the projector, as in `revision = 2`"
             );
         }
@@ -1282,6 +1302,30 @@ mod tests {
              tenant's rows of the projector's tables, and name it, as in `#[projector(name = \
              \"daily\", revision = 2, clear = clear_sales)]`"
         );
+    }
+
+    #[test]
+    fn a_projector_takes_sync_with_each_other_argument_or_alone() {
+        let expanded = |attribute| {
+            text(projector_of(
+                attribute,
+                quote!(
+                    async fn sales(event: Sales, recorded: &Recorded) -> laravel::Result<()> {}
+                ),
+            ))
+        };
+        let synchronous = format!(" {}", quote!(.synchronous()));
+        for (with, without) in [
+            (quote!(name = "sales", sync), quote!(name = "sales")),
+            (
+                quote!(sync, name = "sales", revision = 2, clear = a, erase = b,),
+                quote!(name = "sales", revision = 2, clear = a, erase = b),
+            ),
+        ] {
+            let (with, without) = (expanded(with), expanded(without));
+            assert!(with.contains(&synchronous) && !without.contains(&synchronous));
+            assert_eq!(with.replace(&synchronous, ""), without);
+        }
     }
 
     #[test]
@@ -1452,13 +1496,16 @@ mod tests {
             quote!(name = "mail", clear = clear),
             quote!(name = "mail", erase = forget),
             quote!(name = "mail", tries = 3),
+            quote!(name = "mail", sync),
         ] {
             assert_eq!(
                 error(reactor_of(wrong.clone(), handler.clone())),
                 "`#[reactor]` takes the stored name of the reactor and nothing else, as in \
                  `#[reactor(name = \"order-mail\")]`. Sourcery stores the checkpoint of `mail` \
-                 under that name. A reactor has no `revision` and no `clear`: it never handles an \
-                 old event again, because its effect would repeat",
+                 under that name. A reactor has no `sync`: it runs in a job after the append \
+                 commits, and only a projector runs inside the append. A reactor has no `revision` \
+                 and no `clear`: it never handles an old event again, because its effect would \
+                 repeat",
                 "{wrong}"
             );
         }

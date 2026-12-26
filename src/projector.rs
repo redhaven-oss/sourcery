@@ -1,8 +1,10 @@
 pub use inventory;
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -13,15 +15,18 @@ use serde::de::DeserializeOwned;
 
 use crate::error::{Cause, Error, Work};
 use crate::event::{self, Event, EventSet};
+use crate::gate;
 use crate::metadata::Metadata;
 use crate::order::{self, Hold, LIMITS, Limits, Ordered};
 use crate::stop;
-use crate::tenant::{CHECKPOINTS, COLUMN, EVENTS, HEADS, POSITIONS, REACTIONS, Tenant};
+use crate::tenant::{
+    CHECKPOINTS, COLUMN, EVENTS, GATES, HEADS, POSITIONS, PROJECTED, REACTIONS, Tenant,
+};
 
 pub(crate) const REACTORS: &str = "sourcery_reactors";
 const FIRST_REVISION: i32 = 1;
 const NO_SHAPE: i32 = 0;
-const ASKED_TO_REPLAY: i32 = 0;
+const READY: i32 = 1_000_000_000;
 const FIRST_PAGE: i64 = 200;
 const MOST_ATTEMPTS: u32 = 10;
 const CLEAR_ATTEMPTS: u32 = 3;
@@ -37,6 +42,14 @@ const POSTGRES_LOCK_NOT_AVAILABLE: &str = "55P03";
 const MYSQL_LOCK_WAIT_TIMEOUT: u16 = 1205;
 const SQLITE_NOMEM_IOERR_FULL: [i32; 3] = [7, 10, 13];
 const SQLITE_PRIMARY_CODE: i32 = 0xff;
+
+tokio::task_local! {
+    static IN_A_HANDLER: Option<&'static str>;
+}
+
+pub(crate) fn synchronous_handler() -> Option<&'static str> {
+    IN_A_HANDLER.try_with(|projector| *projector).ok().flatten()
+}
 
 /// Where and when an event was recorded: what a read table needs beside the event itself. The
 /// handler of a projector or of a reactor gets it with each event.
@@ -56,7 +69,12 @@ pub struct Recorded {
     /// The event's version: its place in its stream, from 1.
     pub version: i64,
     /// The event's position: its place in its tenant's order, from 1.
-    pub position: i64,
+    ///
+    /// Always `None` for a [`sync`](macro@crate::projector) projector: an event has no position yet
+    /// in its append. It is `None` too when the projector runs in the background, so that a handler
+    /// never works in one place and fails in the other. Use [`id`](Self::id), or the stream and its
+    /// [`version`](Self::version).
+    pub position: Option<i64>,
     /// When the event was appended, from `laravel::now()` on the application's server. It doesn't
     /// follow the order of the positions: a later position can have an earlier time, as when the
     /// clocks of two servers differ.
@@ -120,6 +138,7 @@ pub struct Projector {
     clear: Option<Clear>,
     erase: Option<Erase>,
     reacts: Option<&'static [&'static str]>,
+    sync: bool,
 }
 
 impl Projector {
@@ -135,7 +154,15 @@ impl Projector {
             clear: None,
             erase: None,
             reacts: None,
+            sync: false,
         }
+    }
+
+    /// The projector whose handler runs inside each append.
+    #[must_use]
+    pub const fn synchronous(mut self) -> Self {
+        self.sync = true;
+        self
     }
 
     /// The reactor whose event set has the stored names `names`, as `#[reactor]` submits it. A
@@ -173,7 +200,7 @@ impl Projector {
             aggregate: String::new(),
             stream_id: String::new(),
             version: 0,
-            position: 0,
+            position: None,
             appended_at: laravel::now().timestamp(),
             metadata: Metadata(None),
         };
@@ -364,6 +391,18 @@ pub fn projectors() -> Result<Vec<&'static Projector>, Error> {
     Ok(all)
 }
 
+pub(crate) fn synchronous() -> Result<Vec<&'static Projector>, Error> {
+    if !inventory::iter::<Projector>
+        .into_iter()
+        .any(|projector| projector.sync)
+    {
+        return Ok(Vec::new());
+    }
+    let mut all = projectors()?;
+    all.retain(|projector| projector.sync);
+    Ok(all)
+}
+
 pub(crate) fn find(name: &str) -> Result<&'static Projector, Error> {
     projectors()?
         .into_iter()
@@ -376,8 +415,8 @@ pub(crate) fn find(name: &str) -> Result<&'static Projector, Error> {
 /// What one call of [`run`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ran {
-    /// How many events the checkpoint passed: each that the handler handled, and each that the
-    /// projector doesn't name.
+    /// How many events the checkpoint passed: each that the handler handled, each that the
+    /// projector doesn't name, and each that an append projected already.
     pub events: u64,
     /// Why the run ended.
     pub end: Ended,
@@ -491,6 +530,7 @@ struct Checkpoint {
     stopped: bool,
     building: bool,
     replays: Option<Clear>,
+    ready: bool,
     newer: bool,
     clock: i64,
 }
@@ -693,7 +733,10 @@ async fn cleared(
         let now = clock(db::default_connection()?.driver());
         let updated = if replays {
             let replays = without_a_failure()
-                .set("revision", ASKED_TO_REPLAY)
+                .set(
+                    "revision",
+                    db::raw!("CASE WHEN revision >= 1000000000 THEN 1000000000 ELSE 0 END"),
+                )
                 .set("building_since", now);
             order::migrated(checkpoint().update(replays).await)?
         } else {
@@ -954,6 +997,21 @@ async fn round_of(
         seen.start = Some(at);
         seen.replays = replays;
         stop::at_checkpoint(start, checkpoint.attempts);
+        if (projector.sync || checkpoint.ready) && (replays || !checkpoint.ready) {
+            seen.failed = Some(0);
+            gate::close(tenant, projector.name).await?;
+            let mut prepared = values! { revision: READY + projector.revision };
+            if let Some(clear) = checkpoint.replays {
+                cleared_by(clear, projector, tenant).await?;
+                prepared = emptied(READY + projector.revision, checkpoint.clock);
+            }
+            change(tenant, projector, prepared, &mut seen.hold).await?;
+            return Ok(Batch::Handled {
+                events: 0,
+                position: start,
+                cut: true,
+            });
+        }
     }
     let Some(batch) = order::read_past(tenant, start, checkpoint.event, limit).await? else {
         seen.start = None;
@@ -995,7 +1053,16 @@ async fn round_of(
         seen.failed = None;
     }
     let from = (start, checkpoint.event);
-    let (last, handled, cut) = pass(projector, tenant, batch, from, seen).await?;
+    let events: Vec<Uuid> = batch.iter().map(|ordered| ordered.id).collect();
+    let marked = if checkpoint.ready {
+        gate::marked(tenant, projector.name, events.iter().copied()).await?
+    } else {
+        HashSet::new()
+    };
+    let (last, handled, cut) = pass(projector, tenant, batch, from, &marked, seen).await?;
+    let passed = events.into_iter().take(usize::try_from(handled)?);
+    let passed = passed.filter(|event| marked.contains(event)).collect();
+    gate::unmark(tenant, projector.name, passed).await?;
     let goes_live = lane == Lane::Live || (short && !cut);
     move_to(tenant, projector, last, goes_live, replays).await?;
     seen.hold
@@ -1015,6 +1082,7 @@ async fn pass(
     tenant: &str,
     batch: Vec<Ordered>,
     mut last: (i64, Option<Uuid>),
+    marked: &HashSet<Uuid>,
     seen: &mut Seen,
 ) -> laravel::Result<Passed> {
     let mut reactions = match projector.reacts {
@@ -1032,6 +1100,7 @@ async fn pass(
         stop::at_event(ordered.position);
         let done = match &mut reactions {
             Some(reactions) => reactions.add(projector, tenant, &ordered),
+            None if marked.contains(&ordered.id) => Ok(()),
             None => handle(projector, tenant, ordered).await,
         };
         if let Err(error) = done {
@@ -1069,7 +1138,7 @@ impl Reactions {
         }
         let (aggregate, event) = (&ordered.aggregate, &ordered.event);
         if !event::of_the_aggregate(aggregate, event) {
-            return Err(of_no_aggregate(reactor, aggregate, event, ordered.position).into());
+            return Err(of_no_aggregate(reactor, aggregate, event, positioned(ordered)).into());
         }
         self.rows.push(values! {
             tenant_id: tenant,
@@ -1142,9 +1211,14 @@ async fn move_to(
     Ok(())
 }
 
+fn positioned(ordered: &Ordered) -> Option<i64> {
+    (ordered.position > 0).then_some(ordered.position)
+}
+
 async fn handle(projector: &Projector, tenant: &str, ordered: Ordered) -> laravel::Result<()> {
-    let (event, position) = (ordered.event.clone(), ordered.position);
-    let handling = Box::pin(handled_by(projector, tenant, ordered));
+    let (event, position) = (ordered.event.clone(), positioned(&ordered));
+    let handling = handled_by(projector, tenant, ordered);
+    let handling = Box::pin(IN_A_HANDLER.scope(projector.sync.then_some(projector.name), handling));
     unwound(handling, |message| {
         Error::ProjectorPanicked {
             projector: projector.name,
@@ -1162,7 +1236,16 @@ pub(crate) async fn clean(
     tenant: &str,
     person: &str,
 ) -> laravel::Result<()> {
-    let checkpoint = lock(tenant, projector, true).await?;
+    let clear = projector.clear.filter(|_| projector.erase.is_none());
+    let mut checkpoint = lock(tenant, projector, true).await?;
+    let ready = projector.sync
+        || checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| checkpoint.ready);
+    if ready && clear.is_some() {
+        gate::close(tenant, projector.name).await?;
+        checkpoint = lock(tenant, projector, true).await?;
+    }
     if checkpoint
         .as_ref()
         .is_some_and(|checkpoint| checkpoint.newer)
@@ -1172,7 +1255,6 @@ pub(crate) async fn clean(
         }
         .into());
     }
-    let clear = projector.clear.filter(|_| projector.erase.is_none());
     if let Some(erase) = projector.erase {
         unwound(erase(tenant, person), |message| {
             panicked("erase", projector, &message)
@@ -1192,18 +1274,22 @@ pub(crate) async fn clean(
         failed_revision: projector.revision,
     };
     if clear.is_some() {
-        cleaned = without_a_failure()
-            .set("position", 0_i64)
-            .set("event_id", None::<Uuid>)
-            .set("revision", projector.revision)
-            .set("failed_revision", projector.revision)
-            .set("building_since", checkpoint.clock);
+        let revision = if ready { READY } else { 0 } + projector.revision;
+        cleaned = emptied(revision, checkpoint.clock).set("failed_revision", projector.revision);
     }
     db::table(CHECKPOINTS)
         .filter(col(COLUMN).eq(tenant) & col("projector").eq(projector.name))
         .update(cleaned.set("next_attempt_at", unlike_a_round_before))
         .await?;
     Ok(())
+}
+
+fn emptied(revision: i32, clock: i64) -> Values {
+    without_a_failure()
+        .set("position", 0_i64)
+        .set("event_id", None::<Uuid>)
+        .set("revision", revision)
+        .set("building_since", clock)
 }
 
 fn panicked(what: &str, projector: &Projector, message: &str) -> laravel::Error {
@@ -1240,7 +1326,7 @@ pub(crate) async fn unwound(
 }
 
 async fn handled_by(projector: &Projector, tenant: &str, ordered: Ordered) -> laravel::Result<()> {
-    let (recorded, stored) = apart(tenant, ordered);
+    let (recorded, stored) = apart(projector, tenant, ordered);
     match started(projector, &recorded, stored)? {
         Some(handling) => handling.await,
         None => Ok(()),
@@ -1251,16 +1337,18 @@ pub(crate) struct Stored {
     event: String,
     shape: i32,
     payload: serde_json::Value,
+    position: Option<i64>,
 }
 
-pub(crate) fn apart(tenant: &str, ordered: Ordered) -> (Recorded, Stored) {
+pub(crate) fn apart(projector: &Projector, tenant: &str, ordered: Ordered) -> (Recorded, Stored) {
+    let position = positioned(&ordered);
     let recorded = Recorded {
         id: ordered.id,
         tenant: tenant.to_owned(),
         aggregate: ordered.aggregate,
         stream_id: ordered.stream_id,
         version: ordered.version,
-        position: ordered.position,
+        position: position.filter(|_| !projector.sync),
         appended_at: ordered.appended_at,
         metadata: Metadata(ordered.metadata),
     };
@@ -1268,6 +1356,7 @@ pub(crate) fn apart(tenant: &str, ordered: Ordered) -> (Recorded, Stored) {
         event: ordered.event,
         shape: event::stored_shape(ordered.shape),
         payload: ordered.payload,
+        position,
     };
     (recorded, stored)
 }
@@ -1281,6 +1370,7 @@ pub(crate) fn started<'a>(
         event,
         shape,
         payload,
+        position,
     } = stored;
     let aggregate = recorded.aggregate.as_str();
     match (projector.handle)(&event, shape, payload, recorded) {
@@ -1290,24 +1380,26 @@ pub(crate) fn started<'a>(
             event,
             shape,
         }),
-        Some(_) if !event::of_the_aggregate(aggregate, &event) => Err(of_no_aggregate(
-            projector,
-            aggregate,
-            &event,
-            recorded.position,
-        )),
+        Some(_) if !event::of_the_aggregate(aggregate, &event) => {
+            Err(of_no_aggregate(projector, aggregate, &event, position))
+        }
         Some(Ok(handling)) => Ok(Some(handling)),
         Some(Err(Unread::Payload(source))) => Err(Error::ProjectorPayload {
             projector: projector.name,
             event,
             shape,
-            position: recorded.position,
+            position,
             source,
         }),
     }
 }
 
-fn of_no_aggregate(projector: &Projector, aggregate: &str, event: &str, position: i64) -> Error {
+fn of_no_aggregate(
+    projector: &Projector,
+    aggregate: &str,
+    event: &str,
+    position: Option<i64>,
+) -> Error {
     Error::EventOfNoAggregate {
         projector: projector.name,
         aggregate: aggregate.to_owned(),
@@ -1551,7 +1643,8 @@ pub(crate) async fn stopped_at(projector: &'static str) -> laravel::Result<Error
         .first()
         .await?;
     let (position, attempts, error, revision) = row.unwrap_or_default();
-    let replays = revision.unwrap_or(FIRST_REVISION) < find(projector)?.revision;
+    let (_, revision) = readiness(revision);
+    let replays = revision < find(projector)?.revision;
     Ok(Error::ProjectorStopped {
         projector,
         tenant: tenant.as_str().to_owned(),
@@ -1591,7 +1684,7 @@ async fn lock(
     };
     let (position, event, attempts, next_attempt_at, stopped, building_since, ..) = row;
     let (.., revision, failed_revision, clock) = row;
-    let revision = revision.unwrap_or(FIRST_REVISION);
+    let (ready, revision) = readiness(revision);
     let lower = revision < projector.revision;
     let clear = projector.clear.filter(|_| lower);
     let replays = clear.is_some();
@@ -1604,9 +1697,17 @@ async fn lock(
         stopped: stopped && failed,
         building: building_since.is_some(),
         replays: clear,
+        ready,
         newer: revision > projector.revision || lower && !replays,
         clock,
     }))
+}
+
+fn readiness(stored: Option<i32>) -> (bool, i32) {
+    match stored {
+        Some(stored @ READY..) => (true, stored - READY),
+        stored => (false, stored.unwrap_or(FIRST_REVISION)),
+    }
 }
 
 pub(crate) fn clock(driver: Driver) -> Raw {
@@ -1742,6 +1843,139 @@ async fn appended_since(
         .use_write_connection()
         .exists()
         .await
+}
+
+type Decided = (
+    Timestamp,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    Option<i32>,
+    Option<i64>,
+    Option<Uuid>,
+    Option<i64>,
+);
+
+async fn decided(
+    tenant: &str,
+    first: &Ordered,
+    projectors: &[&'static Projector],
+) -> laravel::Result<Vec<Decided>> {
+    const PREVIOUS: &str = "previous";
+    let of = |table: &str, column: &str| col(format!("{table}.{column}"));
+    let in_tenant = |table: &str| of(table, COLUMN).eq(tenant);
+    let names = projectors.iter().map(|projector| projector.name);
+    let decided = db::table(EVENTS)
+        .left_join(
+            format!("{EVENTS} as {PREVIOUS}"),
+            in_tenant(PREVIOUS)
+                & of(PREVIOUS, "aggregate").eq(first.aggregate.as_str())
+                & of(PREVIOUS, "stream_id").eq(first.stream_id.as_str())
+                & of(PREVIOUS, "version").eq(first.version - 1),
+        )
+        .left_join(
+            POSITIONS,
+            in_tenant(POSITIONS) & of(POSITIONS, "event_id").eq(of(PREVIOUS, "id")),
+        )
+        .left_join(HEADS, in_tenant(HEADS))
+        .left_join(GATES, in_tenant(GATES))
+        .left_join(
+            CHECKPOINTS,
+            in_tenant(CHECKPOINTS) & of(CHECKPOINTS, "projector").is_in(names),
+        )
+        .left_join(
+            PROJECTED,
+            in_tenant(PROJECTED)
+                & of(PROJECTED, "projector").eq(of(CHECKPOINTS, "projector"))
+                & of(PROJECTED, "event_id").eq(of(PREVIOUS, "id")),
+        )
+        .select([
+            of(EVENTS, "appended_at"),
+            of(GATES, "cleared"),
+            of(HEADS, "position"),
+            of(CHECKPOINTS, "projector"),
+            of(CHECKPOINTS, "revision"),
+            of(CHECKPOINTS, "position"),
+            of(PROJECTED, "event_id"),
+            of(POSITIONS, "position"),
+        ])
+        .filter(of(EVENTS, "id").eq(first.id))
+        .get()
+        .await;
+    order::migrated(decided)
+}
+
+pub(crate) async fn project(
+    tenant: &str,
+    projectors: Vec<&'static Projector>,
+    mut events: Vec<Ordered>,
+    handling: &AtomicBool,
+) -> laravel::Result<()> {
+    let [first, ..] = events.as_slice() else {
+        return Ok(());
+    };
+    let decided = decided(tenant, first, &projectors).await?;
+    let Some(&(appended_at, cleared, head, ..)) = decided.first() else {
+        return Ok(());
+    };
+    let first_of_its_stream = first.version == 1;
+    let mut new = Vec::new();
+    let mut projecting = Vec::new();
+    for projector in projectors {
+        let checkpoint = decided
+            .iter()
+            .find(|(_, _, _, name, ..)| name.as_deref() == Some(projector.name));
+        let projects = if let Some((.., revision, passed, mark, previous)) = checkpoint {
+            let is_passed = previous
+                .zip(*passed)
+                .is_some_and(|(at, passed)| at <= passed);
+            *revision == Some(READY + projector.revision)
+                && (first_of_its_stream || mark.is_some() || is_passed)
+        } else {
+            let projects = first_of_its_stream && head.is_none();
+            if projects {
+                new.push(values! {
+                    tenant_id: tenant,
+                    projector: projector.name,
+                    position: 0_i64,
+                    attempts: 0_i32,
+                    stopped: false,
+                    revision: READY + projector.revision,
+                });
+            }
+            projects
+        };
+        if projects {
+            projecting.push(projector);
+        }
+    }
+    if projecting.is_empty() || !gate::enter(tenant, cleared).await? {
+        return Ok(());
+    }
+    db::table(CHECKPOINTS).insert(new).await?;
+    for event in &mut events {
+        event.appended_at = appended_at;
+    }
+    handling.store(true, Ordering::Relaxed);
+    let mut marks = Vec::new();
+    for event in events {
+        for projector in &projecting {
+            marks.push(values! {
+                tenant_id: tenant,
+                projector: projector.name,
+                event_id: event.id,
+            });
+            let handled = handle(projector, tenant, event.clone()).await;
+            handled.map_err(|error| {
+                error.context(format!(
+                    "the synchronous projector `{}` failed at the event `{}` ({}) of the stream \
+                     `{}`, version {}, so nothing was appended",
+                    projector.name, event.event, event.id, event.stream_id, event.version
+                ))
+            })?;
+        }
+    }
+    gate::mark(&marks).await
 }
 
 fn unknown_commit(projector: &Projector, tenant: &str, position: i64, error: String) {

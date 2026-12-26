@@ -73,7 +73,7 @@ enum Placed {
 #[projector(name = "daily", revision = 3, clear = clear_daily)]
 async fn daily(_: Placed, recorded: &Recorded) -> laravel::Result<()> {
     let tenant = recorded.tenant.as_str();
-    gate(tenant, recorded.position).await;
+    gate(tenant, recorded.position.unwrap()).await;
     db::table("daily")
         .insert(values! { tenant_id: tenant, position: recorded.position, revision: 3_i32 })
         .await?;
@@ -81,7 +81,7 @@ async fn daily(_: Placed, recorded: &Recorded) -> laravel::Result<()> {
         db::after_commit(|| async { Err(laravel::Error::msg("the test fails after the commit")) })
             .await?;
     }
-    if fails(tenant, Fault::Event(recorded.position)) {
+    if fails(tenant, Fault::Event(recorded.position.unwrap())) {
         return Err(laravel::Error::msg("the test fails the event"));
     }
     Ok(())

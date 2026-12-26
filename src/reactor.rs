@@ -148,7 +148,7 @@ impl React {
             .into());
         };
         let event = ordered.event.clone();
-        let (recorded, stored) = projector::apart(&self.tenant, ordered);
+        let (recorded, stored) = projector::apart(reactor, &self.tenant, ordered);
         let handling = match projector::started(reactor, &recorded, stored) {
             Ok(Some(handling)) => handling,
             Ok(None) => {

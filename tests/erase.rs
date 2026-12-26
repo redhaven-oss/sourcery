@@ -336,7 +336,7 @@ async fn clear(table: &str, tenant: &str) -> laravel::Result<()> {
 async fn guests(event: Contacts, recorded: &Recorded) -> laravel::Result<()> {
     insert("guests", event.value(), recorded).await?;
     gate(&recorded.tenant).await;
-    let at = (recorded.tenant.clone(), recorded.position);
+    let at = (recorded.tenant.clone(), recorded.position.unwrap());
     match event.value().get() {
         Some(value) if QUOTING.lock().unwrap().contains(&at) => {
             Err(laravel::Error::msg(format!("no guest has `{value}`")))

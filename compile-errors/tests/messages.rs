@@ -109,6 +109,11 @@ fn a_mistake_in_a_reactor_names_the_fix() {
         );
     }
     names_the_fix(
+        "reactor_sync",
+        "A reactor has no `sync`: it runs in a job after the append commits, and only a projector \
+         runs inside the append",
+    );
+    names_the_fix(
         "reactor_recorded_by_value",
         "a projector or a reactor takes where each event was recorded as `&Recorded`, and this one \
          takes `Recorded`",

@@ -914,6 +914,7 @@ mod build;
 mod erase;
 mod error;
 mod event;
+mod gate;
 mod lease;
 mod marker;
 pub mod metadata;

@@ -389,7 +389,7 @@ async fn missing(projector: &str, after: Option<String>) -> laravel::Result<Vec<
         col(of_the_checkpoint(COLUMN)).eq(col(of_the_head(COLUMN)))
             & col(of_the_checkpoint("projector")).eq(projector)
             & Condition::from(db::raw!(
-                "COALESCE(sourcery_checkpoints.revision, 1) >= {revision}"
+                "COALESCE(sourcery_checkpoints.revision, 1) % 1000000000 >= {revision}"
             )),
     );
     let tenants = db::table(HEADS)
