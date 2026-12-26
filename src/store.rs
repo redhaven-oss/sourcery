@@ -751,8 +751,8 @@ impl<A: Aggregate> Stream<A> {
     ///
     /// The command's own error, or the error of a synchronous projector's handler, in a
     /// [`laravel::Error`] that keeps its type and its status. Else
-    /// [`Error::ExecuteInSyncProjector`], [`Error::Conflict`], [`Error::TenantUnreachable`], [`Error::NoProvider`],
-    /// [`Error::InvalidName`], [`Error::InvalidId`],
+    /// [`Error::ExecuteInSyncProjector`], [`Error::Conflict`], [`Error::TenantUnreachable`],
+    /// [`Error::NoProvider`], [`Error::InvalidName`], [`Error::InvalidId`],
     /// an error of the tenant, such as [`Error::Outside`] or [`Error::OtherConnection`],
     /// [`Error::UnknownEvent`], [`Error::NewerShape`], [`Error::InvalidEvent`],
     /// [`Error::InvalidPayload`], [`Error::PersonErased`], [`Error::NotMigrated`], or the database's

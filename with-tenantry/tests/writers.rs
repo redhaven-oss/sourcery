@@ -813,7 +813,12 @@ async fn the_delete_waits_for_an_append_that_locked_its_person_before_it_holds_a
                             _ => "sourcery_people",
                         };
                         assert_eq!(waits, BTreeSet::from([of.to_owned()]));
-                        let first = ["sourcery_checkpoints", "sourcery_heads", "sourcery_people"];
+                        let first = [
+                            "sourcery_checkpoints",
+                            "sourcery_gates",
+                            "sourcery_heads",
+                            "sourcery_people",
+                        ];
                         let marked = |sql: &String| first.iter().any(|table| sql.contains(table));
                         assert!(deletes.iter().all(marked), "{deletes:?}");
                         assert!(

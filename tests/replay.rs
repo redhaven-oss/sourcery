@@ -460,16 +460,25 @@ async fn the_builder_replays_each_tenant_without_traffic_whatever_failure_its_ol
         set("twice", stop.set("failed_revision", 2_i32)).await?;
         old("current", 2, Some(3)).await?;
         old("newer", 2, Some(4)).await?;
+        // `daily` was synchronous for these: a stored revision over 1,000,000,000.
+        old("ready", 2, Some(1_000_000_002)).await?;
+        old("ready-current", 2, Some(1_000_000_003)).await?;
 
         poller(&app, |_| {}).await;
         slot_until(&app, "each tenant is replayed", async || {
-            Ok(is_replayed("first", 3).await?
+            Ok(checkpoint("ready").await? == live(2, 1_000_000_003)
+                && is_replayed("first", 3).await?
                 && is_replayed("large", 201).await?
                 && is_replayed("stopped", 2).await?
                 && is_replayed("twice", 2).await?)
         })
         .await;
-        for (tenant, revision) in [("current", 3), ("newer", 4)] {
+        assert_eq!(rows("ready").await?, all(2, 3));
+        for (tenant, revision) in [
+            ("current", 3),
+            ("newer", 4),
+            ("ready-current", 1_000_000_003),
+        ] {
             assert_eq!(checkpoint(tenant).await?, live(2, revision));
             assert_eq!(rows(tenant).await?, all(2, 1), "{tenant}");
         }
