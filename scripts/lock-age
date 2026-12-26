@@ -1,106 +1,216 @@
-#!/usr/bin/env bash
-# Decides whether a pull request may merge without the owner. `.github/CODEOWNERS` gives `Cargo.lock`
-# and `rust-toolchain.toml` no owner, so a pull request that changes only them needs no approval. It
-# passes here when each new version is at least 3 days old, so that a bad release has time to be
-# found, and no urgent issue is open in redhaven-oss/redhaven-maintenance. Else the owner approves it.
-# `.github/workflows/age.yml` runs it, with `PR` and `GH_TOKEN`.
-set -euo pipefail
-cd "$(dirname "$0")/.."
+#!/usr/bin/env python3
+"""Decides whether a pull request may merge without the owner.
 
-days=3
-export oldest=${OLDEST:-$(date -u -d "$days days ago" +%Y-%m-%dT%H:%M:%SZ)}
-base=$(git merge-base "origin/${GITHUB_BASE_REF:-main}" HEAD)
-files=$(git diff --name-only "$base" HEAD)
+`.github/CODEOWNERS` gives lock files, `rust-toolchain.toml`, `Cargo.toml` and `package.json` no owner,
+so a pull request that changes only them needs no approval. It passes here when it changes nothing but
+the versions of other people's packages, each new version is at least 3 days old, so that a bad release
+has time to be found, and no urgent issue is open in redhaven-oss/redhaven-maintenance. A breaking
+version of a crate that our users get needs the owner too, because its types can be in our public API.
+Else the owner approves it, or opened it. `.github/workflows/age.yml` runs it, with `PR` and `GH_TOKEN`."""
 
-if [ -z "$files" ] || grep -qvE '(^|/)Cargo\.lock$|^rust-toolchain\.toml$' <<<"$files"; then
-  echo "This pull request changes a file that has an owner, so the owner approves it."
-  exit 0
-fi
+import concurrent.futures
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+import urllib.parse
+import urllib.request
 
-# Each package of the lock file on standard input: name, version, source.
-packages() {
-  awk -F'"' '
-    /^\[\[package\]\]/ { if (name) print name, version, source; name = version = ""; source = "-" }
-    /^name = /    { name = $2 }
-    /^version = / { if (name) version = $2 }
-    /^source = /  { source = $2 }
-    END { if (name) print name, version, source }' | sort -u
-}
+HOME = "redhaven-oss/redhaven-maintenance"
+DAYS = 3
+OLDEST = os.environ.get("OLDEST") or (
+    datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+OURS = ("laravel-rust", "redhaven-", "spatie-")
+UNOWNED = re.compile(r"(^|/)(Cargo\.(lock|toml)|package(-lock)?\.json)$|^rust-toolchain\.toml$")
+CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 
-# shellcheck disable=SC2329 # xargs runs it.
-# Says why a new version needs the owner. Says nothing when it doesn't.
-judge() {
-  local name=$1 version=$2 source=$3 path published
-  case "$name" in
-    laravel-rust* | redhaven-* | spatie-*)
-      echo "- $name $version needs the owner whatever its age."
-      return ;;
-  esac
-  if [ "$source" = - ]; then
-    return # A package of this repository.
-  fi
-  if [ "$source" != "registry+https://github.com/rust-lang/crates.io-index" ]; then
-    echo "- $name $version comes from $source, not from crates.io."
-    return
-  fi
-  case ${#name} in
-    1) path=1/$name ;;
-    2) path=2/$name ;;
-    3) path=3/${name:0:1}/$name ;;
-    *) path=${name:0:2}/${name:2:2}/$name ;;
-  esac
-  published=$(curl -sSf --retry 3 "https://index.crates.io/${path,,}" |
-    jq -r --arg version "$version" 'select(.vers == $version) | .pubtime // empty') || true
-  if [ -z "$published" ]; then
-    echo "- The age of $name $version is unknown."
-  elif [[ "$published" > "$oldest" ]]; then
-    echo "- $name $version is from $published."
-  fi
-}
-export -f judge
 
-reasons=$(
-  while read -r file; do
-    if [ "$file" = rust-toolchain.toml ]; then
-      changed=$(git diff -U0 "$base" HEAD -- "$file" | grep -E '^[-+][^-+]' || true)
-      version=$(sed -nE 's/^\+channel = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' <<<"$changed")
-      if [ -z "$version" ] || [ "$(wc -l <<<"$changed")" -ne 2 ]; then
-        echo "- $file changes more than the version of Rust."
-        continue
-      fi
-      published=$(curl -sSf --retry 3 "https://static.rust-lang.org/dist/channel-rust-$version.toml" |
-        sed -nE '1,5s/^date = "(.*)"$/\1/p') || true
-      if [ -z "$published" ] || [[ "$published" > "$oldest" ]]; then
-        echo "- Rust $version is from ${published:-an unknown date}."
-      fi
-    else
-      comm -13 <(git show "$base:$file" 2>/dev/null | packages) <(git show "HEAD:$file" 2>/dev/null | packages) |
-        xargs -r -P 16 -L 1 bash -c 'judge "$@"' judge
-    fi
-  done <<<"$files"
-)
+def run(*command):
+    return subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE).stdout
 
-if ! urgent=$(gh api "repos/redhaven-oss/redhaven-maintenance/issues?labels=urgent&state=open" --jq length); then
-  reasons+=$'\n'"- The open issues of redhaven-oss/redhaven-maintenance can't be read."
-elif [ "$urgent" -gt 0 ]; then
-  reasons+=$'\n'"- An urgent issue is open in redhaven-oss/redhaven-maintenance."
-fi
-reasons=$(sed '/^$/d' <<<"$reasons" | sort -u)
 
-if [ -z "$reasons" ]; then
-  echo "Each new version is at least $days days old, so this pull request needs no approval."
-  exit 0
-fi
+def fetch(url):
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "lock-age"}), timeout=30) as answer:
+        return answer.read().decode()
 
-echo "This pull request needs the owner:"
-echo "$reasons"
-head=$(git rev-parse "${HEAD_SHA:-HEAD}")
-code_owner=$(awk '$1 == "*" { sub("@", "", $2); print $2; exit }' .github/CODEOWNERS)
-reviews=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" \
-  --jq '.[] | "\(.state) \(.user.login) \(.commit_id)"')
-if grep -qxF "APPROVED $code_owner $head" <<<"$reviews"; then
-  echo "$code_owner approved this commit, so it passes."
-  exit 0
-fi
-echo "Approve it to merge it now. Or run this job again once each version is $days days old." >&2
-exit 1
+
+def number(version):
+    """`1.2` as (1, 2, 0), and None for anything but a plain version."""
+    if not isinstance(version, str) or not re.fullmatch(r"\d+(\.\d+){0,2}", version):
+        return None
+    return tuple([*map(int, version.split(".")), 0, 0][:3])
+
+
+def line(version):
+    """The part that a breaking version changes: (0, 6) of 0.6.1, and (1,) of 1.2.3."""
+    return version[:1] if version[0] else version[:2] if version[1] else version
+
+
+# Each function below takes a file before and after, and yields a reason, or a new version to look up.
+
+def cargo_lock(path, before, after):
+    def packages(text):
+        return {(p["name"], p["version"], p.get("source"), p.get("checksum")) for p in tomllib.loads(text).get("package", [])}
+
+    for name, version, source, _ in sorted(packages(after) - packages(before), key=str):
+        if name.startswith(OURS):
+            yield f"{name} {version} needs the owner whatever its age."
+        elif source is None:
+            continue  # A package of this repository.
+        elif source != CRATES_IO:
+            yield f"{name} {version} comes from {source}, not from crates.io."
+        else:
+            yield "crate", name, version
+
+
+def cargo_toml(path, before, after):
+    def split(text):
+        """The manifest without the versions of its dependencies, and those versions."""
+        manifest, versions = tomllib.loads(text), {}
+
+        def take(table, kind, place):
+            for key, value in table.get(kind, {}).items():
+                whole = value if isinstance(value, dict) else {"version": value}
+                if "version" in whole:
+                    versions[(*place, kind, key)] = whole.get("package", key), whole["version"]
+                    table[kind][key] = {**whole, "version": None}
+
+        kinds = ("dependencies", "dev-dependencies", "build-dependencies")
+        for kind in kinds:
+            take(manifest, kind, ())
+            for target, table in manifest.get("target", {}).items():
+                take(table, kind, (target,))
+        take(manifest.get("workspace", {}), "dependencies", ("workspace",))
+        return manifest, versions
+
+    (rest, old), (new_rest, new) = split(before), split(after)
+    if rest != new_rest or old.keys() != new.keys():
+        yield f"{path} changes more than the versions of its dependencies."
+        return
+    # A macro crate, and a crate that isn't published, have no types that our users see.
+    unseen = rest.get("package", {}).get("publish") in (False, []) or rest.get("lib", {}).get("proc-macro", False)
+    for place in sorted(place for place in new if new[place] != old[place]):
+        name, version = new[place]
+        was, now = number(old[place][1]), number(version)
+        if name.startswith(OURS):
+            yield f"{name} {version} needs the owner whatever its age."
+        elif not was or not now or now < was:
+            yield f"{path} asks for {name} {version} instead of {old[place][1]}, which isn't a plain raise."
+        elif line(was) != line(now) and place[-2] == "dependencies" and not unseen:
+            yield f"{name} {version} is a breaking version of a crate that our users get. Check that our public API has none of its types."
+
+
+def package_json(path, before, after):
+    def split(text):
+        package = json.loads(text)
+        versions = {(kind, name): version for kind in ("dependencies", "devDependencies")
+                    for name, version in package.pop(kind, {}).items()}
+        return package, versions
+
+    (rest, old), (new_rest, new) = split(before), split(after)
+    if rest != new_rest or old.keys() != new.keys():
+        yield f"{path} changes more than the versions of its dependencies."
+        return
+    for kind, name in sorted(key for key in new if new[key] != old[key]):
+        if not re.fullmatch(r"[~^]?\d+(\.\d+){0,2}", new[kind, name]):
+            yield f"{path} asks for {name} {new[kind, name]}, which isn't a plain version."
+
+
+def package_lock(path, before, after):
+    def packages(text):
+        return {(entry.get("name") or place.split("node_modules/")[-1], entry.get("version"), entry.get("resolved"), entry.get("integrity"))
+                for place, entry in json.loads(text).get("packages", {}).items() if place}
+
+    for name, version, source, integrity in sorted(packages(after) - packages(before), key=str):
+        if not integrity or not (source or "").startswith(f"https://registry.npmjs.org/{name}/-/"):
+            yield f"{name} {version} comes from {source}, not from npm."
+        else:
+            yield "npm", name, version
+
+
+def rust_toolchain(path, before, after):
+    channel = re.compile(r'^channel = "(\d+\.\d+\.\d+)"$', re.M)
+    new = channel.search(after)
+    if not new or channel.sub("", before) != channel.sub("", after):
+        yield f"{path} changes more than the version of Rust."
+    else:
+        yield "rust", "Rust", new[1]
+
+
+READERS = {"Cargo.lock": cargo_lock, "Cargo.toml": cargo_toml, "package.json": package_json,
+           "package-lock.json": package_lock, "rust-toolchain.toml": rust_toolchain}
+
+
+def published(kind, name, version):
+    if kind == "rust":
+        head = fetch(f"https://static.rust-lang.org/dist/channel-rust-{version}.toml")[:200]
+        return re.search(r'^date = "(.*)"$', head, re.M)[1]
+    if kind == "npm":
+        return json.loads(fetch(f"https://registry.npmjs.org/{urllib.parse.quote(name, safe='@')}"))["time"][version]
+    low = name.lower()
+    folder = {1: "1", 2: "2", 3: f"3/{low[0]}"}.get(len(low), f"{low[:2]}/{low[2:4]}")
+    entries = map(json.loads, fetch(f"https://index.crates.io/{folder}/{low}").splitlines())
+    return next(entry["pubtime"] for entry in entries if entry["vers"] == version)
+
+
+def judge(found):
+    """Why a new version needs the owner, or None."""
+    if isinstance(found, str):
+        return found
+    try:
+        when = published(*found)
+    except Exception:  # A version whose age nobody can tell isn't old enough, whatever the cause.
+        return f"The age of {found[1]} {found[2]} is unknown."
+    return f"{found[1]} {found[2]} is from {when}." if when > OLDEST else None
+
+
+def main():
+    os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    base = run("git", "merge-base", f"origin/{os.environ.get('GITHUB_BASE_REF') or 'main'}", "HEAD").strip()
+    files = [entry.split("\t") for entry in run("git", "diff", "--no-renames", "--name-status", base, "HEAD").splitlines()]
+    if not files or not all(UNOWNED.search(path) for _, path in files):
+        print("This pull request changes a file that has an owner, so the owner approves it.")
+        return
+    reasons, found = set(), set()
+    for status, path in files:
+        if status != "M":
+            reasons.add(f"{path} is new or gone.")
+            continue
+        read = READERS[os.path.basename(path)]
+        try:
+            found.update(read(path, run("git", "show", f"{base}:{path}"), run("git", "show", f"HEAD:{path}")))
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            reasons.add(f"{path} can't be read: {error}")
+    with concurrent.futures.ThreadPoolExecutor(16) as pool:
+        reasons.update(filter(None, pool.map(judge, found)))
+    try:
+        if int(run("gh", "api", f"repos/{HOME}/issues?labels=urgent&state=open", "--jq", "length")):
+            reasons.add(f"An urgent issue is open in {HOME}.")
+    except (ValueError, subprocess.CalledProcessError):
+        reasons.add(f"The open issues of {HOME} can't be read.")
+    if not reasons:
+        print(f"Each new version is at least {DAYS} days old, so this pull request needs no approval.")
+        return
+
+    print("This pull request needs the owner:")
+    print("\n".join(f"- {reason}" for reason in sorted(reasons)))
+    with open(".github/CODEOWNERS") as lines:
+        owner = next(words[1].lstrip("@") for words in map(str.split, lines) if words[:1] == ["*"])
+    pull = f"repos/{os.environ['GITHUB_REPOSITORY']}/pulls/{os.environ['PR']}"
+    if run("gh", "api", pull, "--jq", ".user.login").strip() == owner:
+        # GitHub doesn't let authors approve their own pull request.
+        print(f"{owner} opened it, so it passes.")
+        return
+    head = run("git", "rev-parse", os.environ.get("HEAD_SHA") or "HEAD").strip()
+    reviews = run("gh", "api", "--paginate", f"{pull}/reviews", "--jq", r'.[] | "\(.state) \(.user.login) \(.commit_id)"')
+    if f"APPROVED {owner} {head}" in reviews.splitlines():
+        print(f"{owner} approved this commit, so it passes.")
+        return
+    sys.exit(f"Approve it to merge it now. Or run this job again once each version is {DAYS} days old.")
+
+
+if __name__ == "__main__":
+    main()

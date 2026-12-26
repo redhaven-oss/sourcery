@@ -1,6 +1,6 @@
 name: Age
 
-# Whether a pull request that changes only lock files or the version of Rust may merge without the
+# Whether a pull request that changes only the versions of packages or of Rust may merge without the
 # owner. See `scripts/lock-age`. An approval runs it again.
 on:
   pull_request:
