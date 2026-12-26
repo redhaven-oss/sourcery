@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Decides whether a pull request may merge without the owner. `.github/CODEOWNERS` gives `Cargo.lock`
+# and `rust-toolchain.toml` no owner, so a pull request that changes only them needs no approval. It
+# passes here when each new version is at least 3 days old, so that a bad release has time to be
+# found, and no urgent issue is open in redhaven-oss/redhaven-maintenance. Else the owner approves it.
+# `.github/workflows/age.yml` runs it, with `PR` and `GH_TOKEN`.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+days=3
+export oldest=${OLDEST:-$(date -u -d "$days days ago" +%Y-%m-%dT%H:%M:%SZ)}
+base=$(git merge-base "origin/${GITHUB_BASE_REF:-main}" HEAD)
+files=$(git diff --name-only "$base" HEAD)
+
+if [ -z "$files" ] || grep -qvE '(^|/)Cargo\.lock$|^rust-toolchain\.toml$' <<<"$files"; then
+  echo "This pull request changes a file that has an owner, so the owner approves it."
+  exit 0
+fi
+
+# Each package of the lock file on standard input: name, version, source.
+packages() {
+  awk -F'"' '
+    /^\[\[package\]\]/ { if (name) print name, version, source; name = version = ""; source = "-" }
+    /^name = /    { name = $2 }
+    /^version = / { if (name) version = $2 }
+    /^source = /  { source = $2 }
+    END { if (name) print name, version, source }' | sort -u
+}
+
+# shellcheck disable=SC2329 # xargs runs it.
+# Says why a new version needs the owner. Says nothing when it doesn't.
+judge() {
+  local name=$1 version=$2 source=$3 path published
+  case "$name" in
+    laravel-rust* | redhaven-* | spatie-*)
+      echo "- $name $version needs the owner whatever its age."
+      return ;;
+  esac
+  if [ "$source" = - ]; then
+    return # A package of this repository.
+  fi
+  if [ "$source" != "registry+https://github.com/rust-lang/crates.io-index" ]; then
+    echo "- $name $version comes from $source, not from crates.io."
+    return
+  fi
+  case ${#name} in
+    1) path=1/$name ;;
+    2) path=2/$name ;;
+    3) path=3/${name:0:1}/$name ;;
+    *) path=${name:0:2}/${name:2:2}/$name ;;
+  esac
+  published=$(curl -sSf --retry 3 "https://index.crates.io/${path,,}" |
+    jq -r --arg version "$version" 'select(.vers == $version) | .pubtime // empty') || true
+  if [ -z "$published" ]; then
+    echo "- The age of $name $version is unknown."
+  elif [[ "$published" > "$oldest" ]]; then
+    echo "- $name $version is from $published."
+  fi
+}
+export -f judge
+
+reasons=$(
+  while read -r file; do
+    if [ "$file" = rust-toolchain.toml ]; then
+      changed=$(git diff -U0 "$base" HEAD -- "$file" | grep -E '^[-+][^-+]' || true)
+      version=$(sed -nE 's/^\+channel = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' <<<"$changed")
+      if [ -z "$version" ] || [ "$(wc -l <<<"$changed")" -ne 2 ]; then
+        echo "- $file changes more than the version of Rust."
+        continue
+      fi
+      published=$(curl -sSf --retry 3 "https://static.rust-lang.org/dist/channel-rust-$version.toml" |
+        sed -nE '1,5s/^date = "(.*)"$/\1/p') || true
+      if [ -z "$published" ] || [[ "$published" > "$oldest" ]]; then
+        echo "- Rust $version is from ${published:-an unknown date}."
+      fi
+    else
+      comm -13 <(git show "$base:$file" 2>/dev/null | packages) <(git show "HEAD:$file" 2>/dev/null | packages) |
+        xargs -r -P 16 -L 1 bash -c 'judge "$@"' judge
+    fi
+  done <<<"$files"
+)
+
+if ! urgent=$(gh api "repos/redhaven-oss/redhaven-maintenance/issues?labels=urgent&state=open" --jq length); then
+  reasons+=$'\n'"- The open issues of redhaven-oss/redhaven-maintenance can't be read."
+elif [ "$urgent" -gt 0 ]; then
+  reasons+=$'\n'"- An urgent issue is open in redhaven-oss/redhaven-maintenance."
+fi
+reasons=$(sed '/^$/d' <<<"$reasons" | sort -u)
+
+if [ -z "$reasons" ]; then
+  echo "Each new version is at least $days days old, so this pull request needs no approval."
+  exit 0
+fi
+
+echo "This pull request needs the owner:"
+echo "$reasons"
+head=$(git rev-parse "${HEAD_SHA:-HEAD}")
+code_owner=$(awk '$1 == "*" { sub("@", "", $2); print $2; exit }' .github/CODEOWNERS)
+reviews=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" \
+  --jq '.[] | "\(.state) \(.user.login) \(.commit_id)"')
+if grep -qxF "APPROVED $code_owner $head" <<<"$reviews"; then
+  echo "$code_owner approved this commit, so it passes."
+  exit 0
+fi
+echo "Approve it to merge it now. Or run this job again once each version is $days days old." >&2
+exit 1

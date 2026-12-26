@@ -1,50 +1,59 @@
 name: Release
 
-# Publishes `redhaven-sourcery` and its macros to crates.io when main gets a version in `Cargo.toml` that
-# crates.io doesn't have, then tags the commit with `v` and the version. So a pull request that
-# raises the version releases it when it merges, and no one tags by hand. A push to main whose
-# version crates.io has publishes nothing, so a run that stopped can run again. The org secret
-# `CARGO_REGISTRY_TOKEN` holds a crates.io token that may publish each crate. Give only the
-# repositories that publish access to it.
+# Publishes `redhaven-sourcery` to crates.io when main gets a version in `Cargo.toml` that crates.io
+# doesn't have, then tags the commit with `v` and the version. So a pull request that raises the
+# version releases it when it merges, and no one tags by hand. A push to main whose version crates.io
+# has publishes nothing, so a run that stopped can run again.
+#
+# `check` builds and tests, and has no key. `publish` has the key, and builds nothing, so no build
+# script runs beside the key. crates.io gives the key to this file in the environment `release` for 30
+# minutes, which only main can use. The first release of a new crate needs a token of the maintainer
+# instead, in the environment's secret `CARGO_REGISTRY_TOKEN`.
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  publish:
+  check:
     runs-on: ubuntu-latest
+    outputs:
+      new: ${{ steps.version.outputs.new }}
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+          persist-credentials: false
+      - run: rustup toolchain install
       - name: The version in Cargo.toml, and whether crates.io has it
         id: version
         run: |
-          version=$(cargo metadata --no-deps --format-version 1 |
-            jq -r '.packages[] | select(.name == "redhaven-sourcery") | .version')
+          package=$(cargo metadata --no-deps --format-version 1 |
+            jq -c '.packages[] | select(.name == "redhaven-sourcery")')
+          version=$(jq -r .version <<<"$package")
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          if cargo info --color never "redhaven-sourcery@$version" --registry crates-io 2>&1 |
-            grep -qE "^version: $version( |$)"; then
+          if jq -e '.publish == []' <<<"$package" >/dev/null; then
+            echo "Cargo.toml has \`publish = false\`, so this run publishes nothing."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          elif grep -qE "^version: $version( |$)" <<<"$(cargo info --color never \
+            "redhaven-sourcery@$version" --registry crates-io 2>&1)"; then
             echo "crates.io has redhaven-sourcery $version, so this run publishes nothing."
             echo "new=false" >> "$GITHUB_OUTPUT"
           else
             echo "new=true" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.version.outputs.new == 'true'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - if: steps.version.outputs.new == 'true'
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-semver-checks
       - name: Checks, and the tests on SQLite
@@ -53,18 +62,38 @@ jobs:
       - name: The public API against crates.io
         if: steps.version.outputs.new == 'true'
         run: scripts/semver
-      - name: Publish
+      - name: Build each crate as crates.io gets it
         if: steps.version.outputs.new == 'true'
-        run: scripts/publish
+        run: scripts/publish --dry-run
+
+  publish:
+    needs: check
+    if: needs.check.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Ask crates.io for a key
+        id: key
+        continue-on-error: true
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish, without a build
+        run: scripts/publish --no-verify
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-      - name: Tag the release
-        if: steps.version.outputs.new == 'true'
+          CARGO_REGISTRY_TOKEN: ${{ steps.key.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+      - name: Tag the release, unless the tag exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.check.outputs.version }}
         run: |
-          tag="v${{ steps.version.outputs.version }}"
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
-            echo "The tag $tag exists already."
+          if git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY" "refs/tags/$TAG" >/dev/null; then
+            echo "The tag $TAG exists already."
           else
-            git tag "$tag" "$GITHUB_SHA"
-            git push origin "$tag"
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
           fi

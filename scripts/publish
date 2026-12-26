@@ -2,13 +2,18 @@
 # Publishes the crates of the workspace to crates.io, each before the crates that depend on it. A
 # crate with `publish = false` holds tests or tools, and stays out. A crate whose version crates.io
 # has already stays out too: each crate that a run before this one uploaded before it stopped. A run where
-# crates.io has each crate publishes nothing. `.github/workflows/release.yml` runs it on each push to
+# crates.io has each crate publishes nothing, and so does a run where each crate has
+# `publish = false`. `.github/workflows/release.yml` runs it on each push to
 # main. The arguments go to `cargo publish`: `scripts/publish --dry-run` uploads nothing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 packages=$(cargo metadata --no-deps --format-version 1 |
   jq -r '.packages[] | select(.publish != []) | "\(.name) \(.version)"')
+if [ -z "$packages" ]; then
+  echo "Each crate of the workspace has \`publish = false\`, so this run publishes nothing."
+  exit 0
+fi
 exclude=()
 features=()
 left=0
