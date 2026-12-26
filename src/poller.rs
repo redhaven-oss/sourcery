@@ -31,7 +31,7 @@ use crate::tenant::{self, Reached, in_central, in_tenant};
 
 laravel::db::migrations!(fn migrations = "migrations");
 
-const VISITS: usize = 4;
+const VISITS: usize = 8;
 const BUILD: &str = "sourcery::build";
 const LEASE: &str = "sourcery:lease";
 const WORK: &str = "sourcery:work";
@@ -91,7 +91,7 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// that is due waits a minute for its visit, the holder reports [`Error::VisitsLagging`], again
 /// each hour while it lasts.
 ///
-/// `SOURCERY_VISITS` sets how many visits run at once, in slots: 4 by default. On SQLite, one runs
+/// `SOURCERY_VISITS` sets how many visits run at once, in slots: 8 by default. On SQLite, one runs
 /// at a time, on the application's connection. Elsewhere, each slot has a connection of its own,
 /// `sourcery_visit_<n>_<k>`, with lock waits of 10 seconds at most. On MySQL and MariaDB it runs at
 /// READ COMMITTED, unless the binary log is in statement format: then it keeps REPEATABLE READ. Each round on MySQL and MariaDB reads its session's lock wait first: a value other than 10
@@ -106,8 +106,8 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// - When a process takes the lease, the builder looks for each tenant with events that has no
 ///   checkpoint of a projector, or one of a lower revision, and builds it, also when it has few
 ///   events or no new ones.
-/// - A quarter of the slots, rounded up, build first, and visit when no build is ready. So a build
-///   of 4 slots runs on 1, and the other 3 only visit. With one slot, as on SQLite, a build and a
+/// - A quarter of the slots, rounded up, build first, and visit when no build is ready. So of 8
+///   slots, 2 build, and the other 6 only visit. With one slot, as on SQLite, a build and a
 ///   visit take turns.
 /// - A build runs one projector for one tenant at a time, for 2 seconds at most, and then the next.
 ///   It has the retries and the hard stop of a visit.
@@ -1817,7 +1817,7 @@ mod tests {
 
     #[test]
     fn sourcery_visits_sets_the_slots_and_has_one_at_least() {
-        assert_eq!(visits(None), 4);
+        assert_eq!(visits(None), 8);
         assert_eq!(visits(Some(9)), 9);
         assert_eq!(visits(Some(0)), 1);
     }

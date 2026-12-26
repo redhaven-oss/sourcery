@@ -852,7 +852,7 @@ async fn a_new_reactor_starts_at_the_first_new_event_of_an_old_tenant_and_reads_
 }
 
 /// SQLite has one slot, whose first turn builds the first projector, `mail`. The visit is its second.
-/// Elsewhere, slot 1 only visits.
+/// Elsewhere, slots 0 and 1 of the 8 build first, and slot 2 only visits.
 #[laravel::test]
 async fn a_visit_of_an_old_tenant_starts_a_new_reactor_and_leaves_nothing_to_the_builder() {
     deployed("reactor_visit", async |app| {
@@ -863,7 +863,7 @@ async fn a_visit_of_an_old_tenant_starts_a_new_reactor_and_leaves_nothing_to_the
             slot(&app, 0).await;
             slot(&app, 0).await;
         } else {
-            slot(&app, 1).await;
+            slot(&app, 2).await;
         }
         let checkpoint: Option<(i64, Option<i64>)> = db::table("sourcery_checkpoints")
             .select(["position", "building_since"])
