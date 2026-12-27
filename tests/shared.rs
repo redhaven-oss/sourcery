@@ -16,6 +16,7 @@ use laravel::foundation::Application;
 use redhaven_sourcery::__private::{LIMITS, Poller, Times};
 use redhaven_sourcery::{Error, EventSet, Recorded, projector, stream};
 use redhaven_tenant_contract::{Current, Id, Listing, Reach, Reaching, Tenancy};
+use tokio::sync::Notify;
 
 const MS: fn(u64) -> Duration = Duration::from_millis;
 const MINUTE: Duration = Duration::from_mins(1);
@@ -813,30 +814,34 @@ async fn a_checkpoint_that_another_transaction_holds_stays_out_and_stops_no_othe
                 return Ok(());
             }
             append(tenant, 1).await?;
-            db::transaction(async |_| {
-                db::table("sourcery_checkpoints")
-                    .select(["position"])
-                    .filter(of(tenant, "c_three"))
-                    .lock_for_update()
-                    .first::<i64>()
-                    .await?;
-                let visits = laravel::task::spawn(async move {
-                    let moves = visits.moves().await;
-                    (visits, moves)
-                });
-                let (visits, moves) = visits.await.expect("the visit doesn't panic");
-                assert_eq!(moves, [4]);
-                let waits = signals(tenant).await?;
-                assert!(matches!(waits[..], [(1.., 0)]), "{waits:?}");
-                Ok(visits)
-            })
-            .await
-            .map(async |visits: Visits| {
-                time_passes(tenant).await?;
-                assert_eq!(visits.moves().await, [1]);
-                assert_done(tenant, 2, "each event once").await
-            })?
-            .await
+            let (locked, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            let other = laravel::task::spawn({
+                let (locked, release) = (Arc::clone(&locked), Arc::clone(&release));
+                async move {
+                    db::transaction(async |_| {
+                        db::table("sourcery_checkpoints")
+                            .select(["position"])
+                            .filter(of(tenant, "c_three"))
+                            .lock_for_update()
+                            .first::<i64>()
+                            .await?;
+                        locked.notify_one();
+                        release.notified().await;
+                        Ok(())
+                    })
+                    .await
+                }
+            });
+            locked.notified().await;
+            assert_eq!(visits.moves().await, [4]);
+            let waits = signals(tenant).await?;
+            assert!(matches!(waits[..], [(1.., 0)]), "{waits:?}");
+            release.notify_one();
+            other.await.expect("the other transaction doesn't panic")?;
+
+            time_passes(tenant).await?;
+            assert_eq!(visits.moves().await, [1]);
+            assert_done(tenant, 2, "each event once").await
         },
     )
     .await;
@@ -1027,9 +1032,9 @@ async fn beside_older_processes_replays_and_restarts_each_event_is_handled_once_
                 .await?;
             let done = Arc::new(AtomicBool::new(false));
             let appends = async move {
-                for _ in 0..40 {
+                for _ in 0..120 {
                     append(tenant, 1).await?;
-                    laravel::task::sleep(MS(5)).await;
+                    laravel::task::sleep(MS(15)).await;
                 }
                 Ok::<_, laravel::Error>(())
             };
@@ -1038,13 +1043,13 @@ async fn beside_older_processes_replays_and_restarts_each_event_is_handled_once_
                     for projector in projectors {
                         scoped::run(projector, tenant, LIMITS).await?;
                     }
-                    laravel::task::sleep(MS(3)).await;
+                    laravel::task::sleep(MS(40)).await;
                 }
                 Ok::<_, laravel::Error>(())
             };
             let asks = async move {
-                for _ in 0..8 {
-                    laravel::task::sleep(MS(30)).await;
+                for _ in 0..20 {
+                    laravel::task::sleep(MS(90)).await;
                     scoped::replay("c_three", tenant).await?;
                     scoped::restart("d_four", tenant).await?;
                 }
@@ -1072,6 +1077,11 @@ async fn beside_older_processes_replays_and_restarts_each_event_is_handled_once_
             });
             let mut shared = 0;
             while !done.load(Ordering::Relaxed) && !beside.is_finished() {
+                // A visit without a signal waits for the next poll.
+                if signals(tenant).await?.is_empty() {
+                    laravel::task::sleep(MS(1)).await;
+                    continue;
+                }
                 time_passes(tenant).await?;
                 shared += visits.moves().await.iter().filter(|of| **of > 1).count();
             }
@@ -1079,7 +1089,7 @@ async fn beside_older_processes_replays_and_restarts_each_event_is_handled_once_
                 ended?;
             }
             for _ in 0..200 {
-                if checkpoints(tenant).await? == [(41, 0, false); 5] {
+                if checkpoints(tenant).await? == [(121, 0, false); 5] {
                     break;
                 }
                 time_passes(tenant).await?;
@@ -1087,7 +1097,8 @@ async fn beside_older_processes_replays_and_restarts_each_event_is_handled_once_
                 visits.visit().await;
             }
             println!("{shared} shared moves");
-            assert_done(tenant, 41, "each event once").await
+            assert!(shared > 0, "no round was shared");
+            assert_done(tenant, 121, "each event once").await
         },
     )
     .await;
