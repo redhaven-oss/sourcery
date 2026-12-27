@@ -1,7 +1,7 @@
 name: Age
 
-# Whether a pull request that changes only the versions of packages or of Rust may merge without the
-# owner. See `scripts/lock-age`. An approval runs it again.
+# Whether a pull request that changes no file with an owner may merge without the owner. See
+# `scripts/lock-age`. An approval runs it again.
 on:
   pull_request:
   pull_request_review:
@@ -14,6 +14,7 @@ permissions:
 jobs:
   age:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:

@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 """Decides whether a pull request may merge without the owner.
 
-`.github/CODEOWNERS` gives lock files, `rust-toolchain.toml`, `Cargo.toml` and `package.json` no owner,
-so a pull request that changes only them needs no approval. It passes here when it changes nothing but
-the versions of other people's packages, each new version is at least 3 days old, so that a bad release
-has time to be found, and no urgent issue is open in redhaven-oss/redhaven-maintenance. A breaking
-version of a crate that our users get needs the owner too, because its types can be in our public API.
+`.github/CODEOWNERS` gives an owner to each file that holds rules, and to every file that isn't named
+here. A pull request that changes one of them passes, because GitHub then asks for the owner's approval.
+The others have no owner, so this decides:
+
+- Lock files, `rust-toolchain.toml`, `Cargo.toml` and `package.json` may change only the versions of
+  other people's packages. Each new version is at least 3 days old, so that a bad release has time to
+  be found. A breaking version of a crate that our users get has no types in our public API.
+- Rust and Markdown files may change only in a pull request of Renovate, where the daily run of
+  redhaven-oss/redhaven-maintenance repairs what an update broke. `scripts/patch-check` looks at it.
+- No urgent issue is open in redhaven-oss/redhaven-maintenance.
+
 Else the owner approves it, or opened it. `.github/workflows/age.yml` runs it, with `PR` and `GH_TOKEN`."""
 
 import concurrent.futures
@@ -25,11 +31,12 @@ OLDEST = os.environ.get("OLDEST") or (
     datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
 OURS = ("laravel-rust", "redhaven-", "spatie-")
 UNOWNED = re.compile(r"(^|/)(Cargo\.(lock|toml)|package(-lock)?\.json)$|^rust-toolchain\.toml$")
+CODE = re.compile(r"\.(rs|md)$")
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 
 
-def run(*command):
-    return subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE).stdout
+def run(*command, **options):
+    return subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE, **options).stdout
 
 
 def fetch(url):
@@ -100,13 +107,13 @@ def cargo_toml(path, before, after):
         elif not was or not now or now < was:
             yield f"{path} asks for {name} {version} instead of {old[place][1]}, which isn't a plain raise."
         elif line(was) != line(now) and place[-2] == "dependencies" and not unseen:
-            yield f"{name} {version} is a breaking version of a crate that our users get. Check that our public API has none of its types."
+            yield "breaking", name, version
 
 
 def package_json(path, before, after):
     def split(text):
         package = json.loads(text)
-        versions = {(kind, name): version for kind in ("dependencies", "devDependencies")
+        versions = {(kind, name): version for kind in ("dependencies", "devDependencies", "overrides")
                     for name, version in package.pop(kind, {}).items()}
         return package, versions
 
@@ -114,8 +121,11 @@ def package_json(path, before, after):
     if rest != new_rest or old.keys() != new.keys():
         yield f"{path} changes more than the versions of its dependencies."
         return
+    # A version, or one of a package under another name, as in `npm:@scope/other@1.2.3`.
+    plain = re.compile(r"(npm:@?[\w./-]+@)?[~^]?\d+(\.\d+){0,2}")
     for kind, name in sorted(key for key in new if new[key] != old[key]):
-        if not re.fullmatch(r"[~^]?\d+(\.\d+){0,2}", new[kind, name]):
+        was, now = plain.fullmatch(old[kind, name]), plain.fullmatch(new[kind, name])
+        if not now or now[1] != (was and was[1]):
             yield f"{path} asks for {name} {new[kind, name]}, which isn't a plain version."
 
 
@@ -142,6 +152,54 @@ def rust_toolchain(path, before, after):
 
 READERS = {"Cargo.lock": cargo_lock, "Cargo.toml": cargo_toml, "package.json": package_json,
            "package-lock.json": package_lock, "rust-toolchain.toml": rust_toolchain}
+
+
+def exposed(base):
+    """Why the breaking versions since `base` need the owner: our public API has types of theirs."""
+    def major(version):
+        return line(number(version)) if number(version) else version
+
+    # What a dependency runs in its build needs no token.
+    clean = {key: value for key, value in os.environ.items() if key != "GH_TOKEN"}
+    old = {(p["name"], major(p["version"])) for p in tomllib.loads(run("git", "show", f"{base}:Cargo.lock"))["package"]}
+    run("rustup", "toolchain", "install", env=clean)
+    metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1", env=clean))
+    libraries = [(package, target["name"].replace("-", "_")) for package in metadata["packages"] for target in package["targets"]
+                 if {"lib", "rlib", "proc-macro"} & set(target["kind"])]
+    broken = {library: f"{p['name']} {p['version']}" for p, library in libraries
+              if p["source"] and (p["name"], major(p["version"])) not in old}
+
+    def crates(node, docs):
+        """The crate of each item of another crate that a part of the documentation names."""
+        if isinstance(node, dict):
+            if "id" in node:
+                item = docs["paths"].get(str(node["id"])) or docs["index"][str(node["id"])]
+                if item["crate_id"]:
+                    yield docs["external_crates"][str(item["crate_id"])]["name"]
+            node = node.values()
+        elif not isinstance(node, list):
+            return
+        for part in node:
+            yield from crates(part, docs)
+
+    for package, library in libraries:
+        if package["source"] or package["publish"] == [] or any("proc-macro" in target["kind"] for target in package["targets"]):
+            continue
+        # Only an unstable option writes the documentation as JSON, and this variable allows it.
+        run("cargo", "rustdoc", "--locked", "--quiet", "--package", package["name"], "--lib", "--all-features", "--",
+            "-Z", "unstable-options", "--output-format", "json", "--document-hidden-items", env={**clean, "RUSTC_BOOTSTRAP": "1"})
+        with open(f"{metadata['target_directory']}/doc/{library}.json") as text:
+            docs = json.load(text)
+        seen = set()
+        for item in docs["index"].values():
+            kind = item["inner"].get("impl", {})
+            # The compiler writes these for each type, and they say nothing about ours.
+            if not item["crate_id"] and not kind.get("blanket_impl") and not kind.get("is_synthetic"):
+                seen.update(crates(item["inner"], docs))
+        if not seen:
+            raise ValueError(f"the documentation of {package['name']} names no other crate, not even `core`")
+        for name in sorted(seen & broken.keys()):
+            yield f"{broken[name]} is a breaking version, and the public API of {package['name']} has its types."
 
 
 def published(kind, name, version):
@@ -171,36 +229,20 @@ def main():
     os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
     base = run("git", "merge-base", f"origin/{os.environ.get('GITHUB_BASE_REF') or 'main'}", "HEAD").strip()
     files = [entry.split("\t") for entry in run("git", "diff", "--no-renames", "--name-status", base, "HEAD").splitlines()]
-    if not files or not all(UNOWNED.search(path) for _, path in files):
+    with open(".github/CODEOWNERS") as lines:
+        owners = [words for words in map(str.split, lines) if words]
+    owner = next(words[1].lstrip("@") for words in owners if words[0] == "*")
+    rules = [words[0][1:] for words in owners if words[0].startswith("/")]
+
+    def ruled(path):
+        return any(path == rule or rule.endswith("/") and path.startswith(rule) for rule in rules)
+
+    if not files or not all(UNOWNED.search(path) or CODE.search(path) and not ruled(path) for _, path in files):
         print("This pull request changes a file that has an owner, so the owner approves it.")
         return
-    reasons, found = set(), set()
-    for status, path in files:
-        if status != "M":
-            reasons.add(f"{path} is new or gone.")
-            continue
-        read = READERS[os.path.basename(path)]
-        try:
-            found.update(read(path, run("git", "show", f"{base}:{path}"), run("git", "show", f"HEAD:{path}")))
-        except (ValueError, KeyError, TypeError, AttributeError) as error:
-            reasons.add(f"{path} can't be read: {error}")
-    with concurrent.futures.ThreadPoolExecutor(16) as pool:
-        reasons.update(filter(None, pool.map(judge, found)))
-    try:
-        if int(run("gh", "api", f"repos/{HOME}/issues?labels=urgent&state=open", "--jq", "length")):
-            reasons.add(f"An urgent issue is open in {HOME}.")
-    except (ValueError, subprocess.CalledProcessError):
-        reasons.add(f"The open issues of {HOME} can't be read.")
-    if not reasons:
-        print(f"Each new version is at least {DAYS} days old, so this pull request needs no approval.")
-        return
-
-    print("This pull request needs the owner:")
-    print("\n".join(f"- {reason}" for reason in sorted(reasons)))
-    with open(".github/CODEOWNERS") as lines:
-        owner = next(words[1].lstrip("@") for words in map(str.split, lines) if words[:1] == ["*"])
     pull = f"repos/{os.environ['GITHUB_REPOSITORY']}/pulls/{os.environ['PR']}"
-    if run("gh", "api", pull, "--jq", ".user.login").strip() == owner:
+    author = run("gh", "api", pull, "--jq", ".user.login").strip()
+    if author == owner:
         # GitHub doesn't let authors approve their own pull request.
         print(f"{owner} opened it, so it passes.")
         return
@@ -209,7 +251,44 @@ def main():
     if f"APPROVED {owner} {head}" in reviews.splitlines():
         print(f"{owner} approved this commit, so it passes.")
         return
-    sys.exit(f"Approve it to merge it now. Or run this job again once each version is {DAYS} days old.")
+
+    reasons, found = set(), set()
+    if any(CODE.search(path) for _, path in files):
+        if author != "renovate[bot]":
+            reasons.add(f"It changes code, and {author} opened it.")
+        patch = subprocess.run(["scripts/patch-check", base, "HEAD", "*.rs", "*.md"], text=True, capture_output=True)
+        if patch.returncode:
+            reasons.add(f"Its repair of the code breaks a rule:\n{patch.stdout}{patch.stderr}")
+    for status, path in files:
+        if CODE.search(path):
+            continue
+        if status != "M":
+            reasons.add(f"{path} is new or gone.")
+            continue
+        read = READERS[os.path.basename(path)]
+        try:
+            found.update(read(path, run("git", "show", f"{base}:{path}"), run("git", "show", f"HEAD:{path}")))
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            reasons.add(f"{path} can't be read: {error}")
+    breaking = {entry for entry in found if entry[0] == "breaking"}
+    with concurrent.futures.ThreadPoolExecutor(16) as pool:
+        reasons.update(filter(None, pool.map(judge, found - breaking)))
+    try:
+        if int(run("gh", "api", f"repos/{HOME}/issues?labels=urgent&state=open", "--jq", "length")):
+            reasons.add(f"An urgent issue is open in {HOME}.")
+    except (ValueError, subprocess.CalledProcessError):
+        reasons.add(f"The open issues of {HOME} can't be read.")
+    if breaking and not reasons:  # Last, because it builds the documentation.
+        try:
+            reasons.update(exposed(base))
+        except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.CalledProcessError) as error:
+            names = ", ".join(sorted(f"{name} {version}" for _, name, version in breaking))
+            reasons.add(f"{names} is breaking, and nobody can tell whether our public API has its types: {error!r}")
+    if not reasons:
+        print("Nothing here needs the owner.")
+        return
+    sys.exit("\n".join(["This pull request needs the owner's approval:", *(f"- {reason}" for reason in sorted(reasons)),
+                       f"A version that is too new needs none once it is {DAYS} days old. Run this job again then."]))
 
 
 if __name__ == "__main__":
