@@ -121,7 +121,7 @@ Run a command from a controller, a job, or anywhere else in the application:
 redhaven_sourcery::stream::<Order>(id).execute(|order| order.place(2500)).await?;
 ```
 
-A handler writes through `laravel::db`, and does nothing outside the database: no mail, no queued job, no request to another service. A round that fails rolls back, and runs the handler again.
+A handler writes through `laravel::db`, and does nothing outside the database: no mail, no queued job, no request to another service. A round that fails rolls back, and runs the handler again. The projectors of a tenant can commit together, so a failure of one can run the handlers of the others again.
 
 ## A synchronous projector
 
@@ -311,7 +311,7 @@ assert_eq!(db::table("orders").count().await?, 1);
 
 - The web server and the queue workers run the projectors. One process at a time leads, and another takes over when it stops. An application with neither runs `laravel sourcery:work`.
 - The reactors run on the queue workers, so run `laravel queue:work`. Restart the workers when you deploy a new reactor.
-- `SOURCERY_VISITS` sets how many tenants run at once: 8 by default. On SQLite, one runs at a time.
+- `SOURCERY_VISITS` sets how many tenants run at once: 8 by default. On SQLite, one runs at a time. Keep 8 when the database is near. When it is in another zone or region, try 16 to 32. Each visit uses a database connection, and too many near the database slow the saves. More visits do nothing for one tenant.
 - Sourcery reports what needs you through `laravel::report`, and each report names its fix: a projector that failed 10 times and stopped, a handler that runs too long, projections that fall behind, no process that runs the projectors, and no queue worker that runs the reactors.
 - `laravel sourcery:restart` starts a stopped projector again.
 - After a fix of a projector, raise its revision, as in `#[projector(name = "orders", revision = 2, clear = clear_orders)]`. Sourcery then writes its tables again for each tenant, in the background. `clear_orders` deletes the tenant's rows. `laravel sourcery:replay` does the same without a change of the code. Each process must run Sourcery 0.2 before you raise the first revision.

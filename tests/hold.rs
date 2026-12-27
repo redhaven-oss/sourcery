@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::deployment::{Deployment, driver, settled};
-use common::{Order, OrderEvent, bounded, slot, sourcery};
+use common::{Order, OrderEvent, bounded, slot, sourcery, statements};
 use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::foundation::Application;
 use redhaven_sourcery::__private::{
@@ -832,6 +832,33 @@ async fn visit(app: &Application) {
         .await
         .unwrap();
     slot(app, 0).await;
+}
+
+#[laravel::test]
+async fn a_visit_of_a_program_with_one_projector_sends_no_request_for_a_shared_round() {
+    let deployment = Deployment::new("hold_one");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            execute("visit_one", 1).await?;
+            visit(&app).await;
+            execute("visit_one", 1).await?;
+            in_tenant("visit_one", position(LIMITS)).await?;
+            let sent = statements();
+            visit(&app).await;
+            let sent = std::mem::take(&mut *sent.lock().unwrap());
+            let sent: Vec<_> = sent
+                .iter()
+                .map(|sql| sql.to_ascii_lowercase().replace(['`', '"'], ""))
+                .collect();
+            assert_eq!(checkpoint("visit_one").await?, Some((2, 0, false)));
+            let of_the_checkpoints = "from sourcery_checkpoints where tenant_id";
+            let locks = sent.iter().filter(|sql| sql.contains(of_the_checkpoints));
+            assert_eq!(locks.count(), 1, "{sent:#?}");
+            assert!(!sent.iter().any(|sql| sql.contains("projector in (")));
+            Ok(())
+        })
+        .await;
 }
 
 #[laravel::test]

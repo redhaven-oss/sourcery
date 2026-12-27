@@ -7,16 +7,16 @@ mod common;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::deployment::{
     Deployment, driver, levels, on_another_thread, runs_again, signalled, together,
     until_a_lock_waits_or,
 };
-use common::{NONE, bounded, server_error, sourcery, statements, unique_violation};
+use common::{NONE, bounded, server_error, slot, sourcery, statements, unique_violation};
 use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::foundation::Application;
-use redhaven_sourcery::__private::{Ended, LIMITS, Limits, position, replay, run};
+use redhaven_sourcery::__private::{Ended, LIMITS, Limits, Poller, position, replay, run};
 use redhaven_sourcery::testing::project;
 use redhaven_sourcery::{
     Aggregate, Error, Event, EventSet, Personal, Recorded, metadata, personal, projector, stream,
@@ -339,8 +339,17 @@ async fn deployed(
         app.create()
     };
     let other = create();
+    deployed_with(&deployment, create(), async || test(other).await).await;
+}
+
+/// Runs `test` in `app`, with the tables of the projectors.
+async fn deployed_with(
+    deployment: &Deployment,
+    app: Application,
+    test: impl AsyncFnOnce() -> laravel::Result<()>,
+) {
     deployment
-        .run(create(), async || {
+        .run(app, async || {
             let id = match driver() {
                 Driver::Postgres | Driver::MariaDb => "UUID",
                 Driver::Sqlite => "BLOB",
@@ -364,7 +373,7 @@ async fn deployed(
                     .statement()
                     .await?;
             }
-            bounded("the test", "an append or a round never ends", test(other)).await
+            bounded("the test", "an append or a round never ends", test()).await
         })
         .await;
 }
@@ -617,6 +626,74 @@ async fn a_projector_that_went_to_the_background_skips_the_marks_and_stays_ready
         assert_eq!(found, [1, 2, 3, 4]);
         assert_eq!(checkpoint("later").await?, Some((4, READY + 1, false)));
         assert_eq!(cleared().await?, Some(1));
+        Ok(())
+    })
+    .await;
+}
+
+/// How many projectors each update of a checkpoint moved in one visit, in order.
+async fn moves(app: &Application) -> laravel::Result<Vec<usize>> {
+    let poller = Poller::clone(&*app.resolve::<Poller>().await);
+    poller.lease_at(Instant::now(), Duration::ZERO).await?;
+    let sent = statements();
+    slot(app, 0).await;
+    let sent = std::mem::take(&mut *sent.lock().unwrap());
+    let sent = sent
+        .iter()
+        .map(|sql| sql.to_ascii_lowercase().replace(['`', '"'], ""));
+    Ok(sent
+        .filter(|sql| sql.starts_with("update sourcery_checkpoints set position"))
+        .map(|sql| match sql.split_once("projector in (") {
+            Some((_, names)) => names.split(')').next().unwrap().split(',').count(),
+            None => 1,
+        })
+        .collect())
+}
+
+/// Its handler writes what an append writes too, so a shared round could deadlock with a save.
+#[laravel::test]
+async fn a_synchronous_projector_shares_a_round_only_when_each_event_has_its_mark() {
+    let deployment = Deployment::new("sync_shared");
+    let app = deployment.configure().create();
+    let ticks = app.clone();
+    deployed_with(&deployment, app, async || {
+        write("a", &["1"]).await?;
+        assert_eq!(
+            moves(&ticks).await?,
+            [5, 1],
+            "`later` has no checkpoint yet"
+        );
+        assert_eq!(marks("notes").await?, 0);
+
+        write("a", &["2", "3"]).await?;
+        assert_eq!(marks("notes").await?, 2);
+        assert_eq!(moves(&ticks).await?, [6]);
+        assert_eq!(marks("notes").await?, 0);
+
+        write("a", &["4"]).await?;
+        write_by_an_older_program("b", 1, "5").await?;
+        assert_eq!(
+            moves(&ticks).await?,
+            [1; 6],
+            "only `later` is left to share"
+        );
+        for projector in ["also", "fourth", "later", "names", "notes", "third"] {
+            let position = checkpoint(projector).await?.map(|(position, ..)| position);
+            assert_eq!(position, Some(5), "{projector}");
+        }
+        let each = [
+            row("a", 1, "1"),
+            row("a", 2, "2"),
+            row("a", 3, "3"),
+            row("a", 4, "4"),
+            row("b", 1, "5"),
+        ];
+        assert_eq!(rows().await?, each);
+        let later: Vec<i64> = db::table("later")
+            .order_by("position")
+            .pluck("position")
+            .await?;
+        assert_eq!(later, [1, 2, 3, 4, 5]);
         Ok(())
     })
     .await;
