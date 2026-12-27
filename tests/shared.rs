@@ -590,6 +590,24 @@ async fn a_projector_whose_handler_is_slow_runs_alone_for_a_minute() {
 }
 
 #[laravel::test]
+async fn two_projectors_are_enough_to_share_a_round() {
+    let tenant = "shared_two";
+    let change = |times: &mut Times| times.shared = MS(400);
+    visited(tenant, change, async |visits| {
+        for projector in ["a_one", "c_three", "e_five"] {
+            does(tenant, projector, Does::Sleeps(410));
+        }
+        assert_eq!(visits.moves_of_an_event(tenant).await, [5]);
+        for projector in ["a_one", "c_three", "e_five"] {
+            heals(tenant, projector);
+        }
+        assert_eq!(visits.moves_of_an_event(tenant).await, [2, 1, 1, 1]);
+        assert_done(tenant, 3, "each event once").await
+    })
+    .await;
+}
+
+#[laravel::test]
 async fn a_shared_round_takes_no_more_events_after_its_time_and_the_next_goes_on() {
     let tenant = "shared_cut";
     let change = |times: &mut Times| times.shared = MS(500);

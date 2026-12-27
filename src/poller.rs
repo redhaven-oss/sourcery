@@ -680,7 +680,8 @@ impl Poller {
     /// stops the projector of each part that hangs, and reports the rounds that were stopped. And
     /// it lets each projector whose time alone ended share its rounds again.
     pub fn watch_parts_at(&self, now: Instant) {
-        self.apart().retain(|_, until| *until > now);
+        self.apart()
+            .retain(|_, until| !until.saturating_duration_since(now).is_zero());
         for slot in self.slots() {
             match slot.act(now) {
                 Act::Nothing => {}
