@@ -1,9 +1,11 @@
 name: Age
 
 # Whether a pull request that changes no file with an owner may merge without the owner. See
-# `scripts/lock-age`. An approval runs it again.
+# `scripts/lock-age`. An approval runs it again. So does a new text of the pull request, which
+# the daily run of redhaven-maintenance writes each day until this passes.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   pull_request_review:
     types: [submitted, dismissed]
 

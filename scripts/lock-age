@@ -7,9 +7,12 @@ The others have no owner, so this decides:
 
 - Lock files, `rust-toolchain.toml`, `Cargo.toml` and `package.json` may change only the versions of
   other people's packages. Each new version is at least 3 days old, so that a bad release has time to
-  be found. A breaking version of a crate that our users get has no types in our public API.
-- Rust and Markdown files may change only in a pull request of Renovate, where the daily run of
-  redhaven-oss/redhaven-maintenance repairs what an update broke. `scripts/patch-check` looks at it.
+  be found, unless it fixes a known fault. A breaking version of a crate that our users get has no types
+  in our public API. `compose.yaml` may change only the versions of Docker's official images.
+- The daily run of redhaven-oss/redhaven-maintenance also moves the framework, and raises the versions of
+  our own crates for it. Merging that publishes them. Renovate also moves Spatie's crates.
+- Rust and Markdown files may change only in a pull request of these two, where the daily run repairs
+  what an update broke. `scripts/patch-check` looks at it.
 - No urgent issue is open in redhaven-oss/redhaven-maintenance.
 
 Else the owner approves it, or opened it. `.github/workflows/age.yml` runs it, with `PR` and `GH_TOKEN`."""
@@ -30,7 +33,12 @@ DAYS = 3
 OLDEST = os.environ.get("OLDEST") or (
     datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
 OURS = ("laravel-rust", "redhaven-", "spatie-")
-UNOWNED = re.compile(r"(^|/)(Cargo\.(lock|toml)|package(-lock)?\.json)$|^rust-toolchain\.toml$")
+BOT = "redhaven-maintenance[bot]"
+RENOVATE = "renovate[bot]"
+VITE = "laravel-vite-rust"  # The framework's own crate, which a new framework can need on its first day.
+MAY_MOVE = {BOT: OURS, RENOVATE: ("spatie-",)}
+author = ""  # Of the pull request. `main` reads it.
+UNOWNED = re.compile(r"(^|/)(Cargo\.(lock|toml)|package(-lock)?\.json|compose\.yaml)$|^rust-toolchain\.toml$")
 CODE = re.compile(r"\.(rs|md)$")
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 
@@ -56,6 +64,11 @@ def line(version):
     return version[:1] if version[0] else version[:2] if version[1] else version
 
 
+def held(name):
+    """Whether only the owner may move this crate."""
+    return name.startswith(OURS) and not name.startswith(MAY_MOVE.get(author, ()))
+
+
 # Each function below takes a file before and after, and yields a reason, or a new version to look up.
 
 def cargo_lock(path, before, after):
@@ -63,13 +76,13 @@ def cargo_lock(path, before, after):
         return {(p["name"], p["version"], p.get("source"), p.get("checksum")) for p in tomllib.loads(text).get("package", [])}
 
     for name, version, source, _ in sorted(packages(after) - packages(before), key=str):
-        if name.startswith(OURS):
+        if held(name):
             yield f"{name} {version} needs the owner whatever its age."
         elif source is None:
             continue  # A package of this repository.
         elif source != CRATES_IO:
             yield f"{name} {version} comes from {source}, not from crates.io."
-        else:
+        elif not name.startswith(OURS) and not (author == BOT and name == VITE):
             yield "crate", name, version
 
 
@@ -91,6 +104,10 @@ def cargo_toml(path, before, after):
             for target, table in manifest.get("target", {}).items():
                 take(table, kind, (target,))
         take(manifest.get("workspace", {}), "dependencies", ("workspace",))
+        if author == BOT:
+            for place in (manifest, manifest.get("workspace", {})):
+                if isinstance(place.get("package", {}).get("version"), str):
+                    versions[("workspace" if place is not manifest else "", "package", "version")] = "redhaven-", place["package"].pop("version")
         return manifest, versions
 
     (rest, old), (new_rest, new) = split(before), split(after)
@@ -101,11 +118,14 @@ def cargo_toml(path, before, after):
     unseen = rest.get("package", {}).get("publish") in (False, []) or rest.get("lib", {}).get("proc-macro", False)
     for place in sorted(place for place in new if new[place] != old[place]):
         name, version = new[place]
-        was, now = number(old[place][1]), number(version)
-        if name.startswith(OURS):
+        # The lower end of a range, such as `>=0.4, <0.6`.
+        was, now = number(re.sub(r"^>=\s*([\d.]+)\s*,.*", r"\1", str(old[place][1]))), number(version)
+        if held(name):
             yield f"{name} {version} needs the owner whatever its age."
         elif not was or not now or now < was:
             yield f"{path} asks for {name} {version} instead of {old[place][1]}, which isn't a plain raise."
+        elif author == BOT and name.startswith(OURS):
+            continue  # The daily run gives a crate with a new framework a breaking version of its own.
         elif line(was) != line(now) and place[-2] == "dependencies" and not unseen:
             yield "breaking", name, version
 
@@ -150,7 +170,15 @@ def rust_toolchain(path, before, after):
         yield "rust", "Rust", new[1]
 
 
-READERS = {"Cargo.lock": cargo_lock, "Cargo.toml": cargo_toml, "package.json": package_json,
+def compose(path, before, after):
+    # A name without a slash is an official image. Only a developer's computer starts them.
+    image = re.compile(r"^( *image: [\w.-]+):(\d+(?:\.\d+){0,2})$", re.M)
+    versions = zip(image.findall(before), image.findall(after))
+    if image.sub(r"\1", before) != image.sub(r"\1", after) or any(number(new) < number(old) for (_, old), (_, new) in versions):
+        yield f"{path} changes more than the versions of official images."
+
+
+READERS = {"compose.yaml": compose, "Cargo.lock": cargo_lock, "Cargo.toml": cargo_toml, "package.json": package_json,
            "package-lock.json": package_lock, "rust-toolchain.toml": rust_toolchain}
 
 
@@ -226,6 +254,7 @@ def judge(found):
 
 
 def main():
+    global author, OLDEST
     os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
     base = run("git", "merge-base", f"origin/{os.environ.get('GITHUB_BASE_REF') or 'main'}", "HEAD").strip()
     files = [entry.split("\t") for entry in run("git", "diff", "--no-renames", "--name-status", base, "HEAD").splitlines()]
@@ -241,7 +270,7 @@ def main():
         print("This pull request changes a file that has an owner, so the owner approves it.")
         return
     pull = f"repos/{os.environ['GITHUB_REPOSITORY']}/pulls/{os.environ['PR']}"
-    author = run("gh", "api", pull, "--jq", ".user.login").strip()
+    author, branch = run("gh", "api", pull, "--jq", r'"\(.user.login) \(.head.ref)"').split()
     if author == owner:
         # GitHub doesn't let authors approve their own pull request.
         print(f"{owner} opened it, so it passes.")
@@ -252,9 +281,11 @@ def main():
         print(f"{owner} approved this commit, so it passes.")
         return
 
+    if author == RENOVATE and branch.endswith("-vulnerability"):
+        OLDEST = "9999"  # A fix of a known fault doesn't wait.
     reasons, found = set(), set()
     if any(CODE.search(path) for _, path in files):
-        if author != "renovate[bot]":
+        if author not in MAY_MOVE:
             reasons.add(f"It changes code, and {author} opened it.")
         patch = subprocess.run(["scripts/patch-check", base, "HEAD", "*.rs", "*.md"], text=True, capture_output=True)
         if patch.returncode:
