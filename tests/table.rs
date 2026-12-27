@@ -1,5 +1,5 @@
-//! The tables of `create_tables!`, `add_event_details!`, `add_reactions_and_snapshots!`, and
-//! `add_personal_values!`, and what an append writes.
+//! The tables of `create_tables!`, `add_event_details!`, `add_reactions_and_snapshots!`,
+//! `add_personal_values!`, and `add_sync_projectors!`, and what an append writes.
 
 mod common;
 
@@ -524,6 +524,57 @@ async fn the_tables_of_the_personal_values_have_their_columns_and_keys() -> lara
         for name in names {
             let found = db::table(table).filter(col(column).eq(name));
             assert_eq!(found.count().await?, rows, "{table}.{column}: {name:?}");
+        }
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn the_tables_of_the_synchronous_projectors_have_their_columns_and_keys()
+-> laravel::Result<()> {
+    let events = columns("sourcery_events").await?;
+    let typed = |columns: &[(&str, &str)]| -> Vec<(String, String)> {
+        let typed = |&(name, like): &(&str, &str)| {
+            let found = events.iter().find(|(column, _)| column == like).unwrap();
+            (name.to_owned(), found.1.clone())
+        };
+        columns.iter().map(typed).collect()
+    };
+    let projected = [
+        ("event_id", "id"),
+        ("projector", "aggregate"),
+        ("tenant_id", "tenant_id"),
+    ];
+    assert_eq!(columns("sourcery_projected").await?, typed(&projected));
+    let gates = [("cleared", "version"), ("tenant_id", "tenant_id")];
+    assert_eq!(columns("sourcery_gates").await?, typed(&gates));
+    for table in ["sourcery_projected", "sourcery_gates"] {
+        assert_eq!(nullable(table).await?, [""; 0], "{table}");
+    }
+    let of_a_mark = key(true, &["tenant_id", "projector", "event_id"]);
+    assert_eq!(keys("sourcery_projected").await?, [of_a_mark]);
+    assert_eq!(keys("sourcery_gates").await?, [key(true, &["tenant_id"])]);
+
+    let names = ["sales", "Sales", "sales ", "sälés"];
+    let event = laravel::str::uuid7();
+    for name in names {
+        for (tenant, projector) in [("acme", name), (name, "acme")] {
+            db::table("sourcery_projected")
+                .insert(values! { tenant_id: tenant, projector: projector, event_id: event })
+                .await?;
+        }
+        db::table("sourcery_gates")
+            .insert(values! { tenant_id: name, cleared: 0_i64 })
+            .await?;
+    }
+    for (table, column) in [
+        ("sourcery_projected", "tenant_id"),
+        ("sourcery_projected", "projector"),
+        ("sourcery_gates", "tenant_id"),
+    ] {
+        for name in names {
+            let found = db::table(table).filter(col(column).eq(name));
+            assert_eq!(found.count().await?, 1, "{table}.{column}: {name:?}");
         }
     }
     Ok(())

@@ -126,7 +126,7 @@ pub enum Round {
 }
 
 /// An event of a tenant's order, from [`read`].
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Ordered {
     /// Its place in the tenant's order, from 1.
     pub position: i64,

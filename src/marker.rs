@@ -330,18 +330,22 @@ pub(crate) async fn put_back(
         let list = serde_json::from_str(&data)?;
         values.entry(event).or_default().insert(person, list);
     }
+    let none = Values::new();
     for (event, json) in json {
-        let values = values.get(&event);
-        each_marker(json, &mut |marker| {
-            let at = marker
-                .remove(AT)
-                .and_then(|at| at.as_u64()?.try_into().ok());
-            let list = person_of(marker).and_then(|person| values?.get(person));
-            let value = list.zip(at).and_then(|(list, at): (_, usize)| list.get(at));
-            if let Some(value) = value {
-                marker.insert(VALUE.to_owned(), value.clone());
-            }
-        });
+        put_in(json, values.get(&event).unwrap_or(&none));
     }
     Ok(())
+}
+
+pub(crate) fn put_in(json: &mut Value, values: &Values) {
+    each_marker(json, &mut |marker| {
+        let at = marker
+            .remove(AT)
+            .and_then(|at| at.as_u64()?.try_into().ok());
+        let list = person_of(marker).and_then(|person| values.get(person));
+        let value = list.zip(at).and_then(|(list, at): (_, usize)| list.get(at));
+        if let Some(value) = value {
+            marker.insert(VALUE.to_owned(), value.clone());
+        }
+    });
 }

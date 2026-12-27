@@ -60,9 +60,12 @@ async fn ran(projector: &'static str, recorded: &Recorded) -> laravel::Result<()
         lock_timeout,
     ));
     let memo = laravel::once(|| async { fastrand_u64() }).await;
-    RAN.lock()
-        .unwrap()
-        .push((projector, recorded.tenant.clone(), recorded.position, memo));
+    RAN.lock().unwrap().push((
+        projector,
+        recorded.tenant.clone(),
+        recorded.position.unwrap(),
+        memo,
+    ));
     Ok(())
 }
 

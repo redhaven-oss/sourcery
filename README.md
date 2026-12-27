@@ -4,6 +4,7 @@ Event sourcing for [Laravel for Rust](https://github.com/laravel/rust).
 
 - **Aggregates.** A command reads the state of one stream, and returns new events. Two writers of one stream never overwrite each other.
 - **Projectors.** An `async fn` keeps your tables up to date with the events, in order. Its writes commit once for each event. It runs in the background, in the processes that you already have.
+- **Projectors that show a change at once.** With `sync`, a projector runs inside the save of the events, so the next page shows the change.
 - **Reactors.** An `async fn` does the work outside the database that an event asks for, such as a mail. It runs in a job on your queue, and no event is lost.
 - **Events that change.** Give an event a new struct, and write a `From` of the old one. The stored events stay as they are, and your code sees today's struct alone.
 - **A new projector builds its history** in the background, while the others go on.
@@ -20,7 +21,7 @@ It needs `laravel-rust` 0.5 and Rust 1.99. Its tests run on SQLite, PostgreSQL, 
 ```toml
 [dependencies]
 laravel-rust = { version = "0.5", features = ["database-postgres"] }
-redhaven-sourcery = "0.4"
+redhaven-sourcery = "0.5"
 serde = { version = "1", features = ["derive"] }
 ```
 
@@ -121,6 +122,34 @@ redhaven_sourcery::stream::<Order>(id).execute(|order| order.place(2500)).await?
 ```
 
 A handler writes through `laravel::db`, and does nothing outside the database: no mail, no queued job, no request to another service. A round that fails rolls back, and runs the handler again.
+
+## A synchronous projector
+
+A projector runs in the background, a moment after the command. With `sync`, it runs inside `execute`, in the same transaction:
+
+```rust,ignore
+#[projector(name = "orders", sync)]
+async fn orders(event: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
+    // ...
+}
+```
+
+Use `sync` when users must see their own change on the next page, and the projector is quick. Use the background for the rest.
+
+- A broken one stops the saves: `execute` returns its error, and appends nothing.
+- A slow one slows each save. On SQLite, it slows each write of the database.
+- The order holds within one stream only.
+- Two saves can run it at the same time. So change a row that streams share in one statement, such as `increment`. Never read it and then write it.
+- `recorded.position` is `None`. Use `recorded.id` or `recorded.version`.
+- A tenant that is there when you add `sync` shows its first change a moment later. While processes of the older program still run, that can take 5 minutes. During a build or a replay, old streams show their changes later.
+
+It needs one more migration, such as `database/migrations/2026_01_01_000004_add_sourcery_sync_projectors.rs`:
+
+```rust,ignore
+redhaven_sourcery::add_sync_projectors!();
+```
+
+You can add or remove `sync` at any time, with no replay. From Sourcery 0.4, `recorded.position` is now an `Option`. While a process of 0.4 runs, ask it for no replay. After a rollback to 0.4, such a projector stands still, with a report, until you replay it.
 
 ## A reactor
 
@@ -268,7 +297,7 @@ Sourcery then saves the state each 1,000 events, and loads only the events after
 
 ## Tests
 
-No projector and no reactor runs in the background of a test. Call `project` after the commands:
+No projector and no reactor runs in the background of a test. A `sync` projector is up to date after the command. For the others, call `project` after the commands:
 
 ```rust,ignore
 stream::<Order>("7").execute(|order| order.place(2500)).await?;

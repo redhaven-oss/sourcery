@@ -192,13 +192,15 @@ pub fn placed<A: Places>(total: u64) -> impl Fn(&A) -> Result<Vec<A::Event>, Ord
 }
 
 /// Each table of Sourcery that holds rows of tenants, by name.
-pub const TABLES: [&str; 9] = [
+pub const TABLES: [&str; 11] = [
     "sourcery_checkpoints",
     "sourcery_events",
+    "sourcery_gates",
     "sourcery_heads",
     "sourcery_people",
     "sourcery_personal_values",
     "sourcery_positions",
+    "sourcery_projected",
     "sourcery_reactions",
     "sourcery_snapshots",
     "sourcery_unpositioned",
@@ -246,6 +248,14 @@ pub async fn stored(id: &str) -> laravel::Result<Vec<(i64, String)>> {
         .filter(col("aggregate").eq("order") & col("stream_id").eq(id))
         .order_by("version")
         .get()
+        .await
+}
+
+/// The number of events of the aggregate `aggregate`.
+pub async fn stored_of(aggregate: &str) -> laravel::Result<u64> {
+    db::table("sourcery_events")
+        .filter(col("aggregate").eq(aggregate))
+        .count()
         .await
 }
 

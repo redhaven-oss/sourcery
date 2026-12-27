@@ -1,6 +1,6 @@
 use std::fmt::Display;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use laravel::db::{self, DatabaseError, ErrorKind, col, values};
@@ -13,7 +13,8 @@ use crate::error::{Error, Work};
 use crate::event::{self, EventSet};
 use crate::marker::{self, Values};
 use crate::metadata::{self, Metadata};
-use crate::order::{self, Hold, still_open};
+use crate::order::{self, Hold, Ordered, still_open};
+use crate::projector;
 use crate::snapshot::{self, Found, Unsaved};
 use crate::tenant::{COLUMN, EVENTS, Tenant};
 use crate::{lease, queue};
@@ -105,7 +106,9 @@ const EVENTS_OF_ONE_READ_OF_VALUES: usize = 500;
 /// never changes what it means. [`add_event_details!`](crate::add_event_details) and
 /// [`add_reactions_and_snapshots!`](crate::add_reactions_and_snapshots) are such macros, and each
 /// application runs them too. [`add_personal_values!`](crate::add_personal_values) is one for an
-/// application with [personal data](crate#personal-data).
+/// application with [personal data](crate#personal-data), and
+/// [`add_sync_projectors!`](crate::add_sync_projectors) for one with a
+/// [synchronous projector](crate#synchronous-projectors).
 #[macro_export]
 macro_rules! create_tables {
     () => {
@@ -229,7 +232,7 @@ macro_rules! create_tables {
 ///
 /// | Column | Holds |
 /// | --- | --- |
-/// | `revision` | The projector's revision that wrote its tables, from 1. None counts as 1, and 0 asks for a replay |
+/// | `revision` | The projector's revision that wrote its tables, from 1. None counts as 1, and 0 asks for a replay. It has 1,000,000,000 added when the checkpoint is ready for a [synchronous projector](crate#synchronous-projectors) |
 /// | `failed_revision` | The projector's revision whose failure `attempts`, `last_error`, `next_attempt_at`, and `stopped` hold. None counts as `revision` |
 ///
 /// The rows that the tables already hold get none in each column. On MySQL and MariaDB, the
@@ -452,6 +455,82 @@ macro_rules! add_personal_values {
     };
 }
 
+/// Defines a migration's `migrate` function that creates the tables of the synchronous projectors.
+///
+/// An application needs it before its first [`sync`](crate#synchronous-projectors) projector. Put
+/// the macro alone in a migration file of the application, beside the ones of
+/// [`create_tables!`](crate::create_tables), [`add_event_details!`](crate::add_event_details) and
+/// [`add_reactions_and_snapshots!`](crate::add_reactions_and_snapshots), with a later date in its
+/// name:
+///
+/// ```no_run
+/// // database/migrations/2026_12_27_000000_add_sourcery_sync_projectors.rs
+/// redhaven_sourcery::add_sync_projectors!();
+/// ```
+///
+/// An application without a `sync` projector works without the tables. With one, an append returns
+/// [`Error::NotMigrated`](crate::Error::NotMigrated) until the migration ran. The migration changes
+/// no table that is there.
+///
+/// `sourcery_projected` holds a mark for each event that an append projected, until the background
+/// passes the event. The background handles each event without a mark:
+///
+/// | Column | Holds |
+/// | --- | --- |
+/// | `tenant_id` | The ID of the event's tenant |
+/// | `projector` | The projector's stored name, of 128 characters at most |
+/// | `event_id` | The event's ID |
+///
+/// Its primary key is the three columns. `sourcery_gates` holds the gate of each tenant. An append
+/// that projects shares it, and the clearing of a projector's tables has it alone:
+///
+/// | Column | Holds |
+/// | --- | --- |
+/// | `tenant_id` | The ID of the tenant |
+/// | `cleared` | How many times a projector was cleared for the tenant, or became ready for `sync` |
+///
+/// Its primary key is `tenant_id`.
+///
+/// Each `tenant_id` has 63 characters at most, and is empty for no tenant. Each text column
+/// compares each character exactly. Sourcery names both tables to the tenancy package, which
+/// deletes the rows of a tenant that it deletes.
+#[macro_export]
+macro_rules! add_sync_projectors {
+    () => {
+        pub async fn migrate(tx: &mut ::laravel::db::Transaction<'_>) -> ::laravel::Result<()> {
+            let exact = match tx.driver() {
+                ::laravel::db::Driver::MySql => ::core::option::Option::Some("utf8mb4_0900_bin"),
+                ::laravel::db::Driver::MariaDb => ::core::option::Option::Some("utf8mb4_nopad_bin"),
+                _ => ::core::option::Option::None,
+            };
+            let exactly = |column: &mut ::laravel::db::schema::ColumnDefinition| {
+                if let ::core::option::Option::Some(collation) = exact {
+                    column.collation(collation);
+                }
+            };
+            tx.schema()
+                .create("sourcery_projected", |table| {
+                    table.charset("utf8mb4");
+                    exactly(table.string("tenant_id").length(63));
+                    exactly(table.string("projector").length(128));
+                    table.uuid("event_id");
+
+                    table.primary(["tenant_id", "projector", "event_id"]);
+                })
+                .await?;
+            tx.schema()
+                .create("sourcery_gates", |table| {
+                    table.charset("utf8mb4");
+                    exactly(table.string("tenant_id").length(63));
+                    table.big_integer("cleared");
+
+                    table.primary(["tenant_id"]);
+                })
+                .await
+        }
+    };
+}
+
 /// The stream of the aggregate `A` whose ID is `id`, as in `stream::<Order>(id)`.
 ///
 /// The ID is the text of `id`'s `Display`, so a string, a `laravel::str::Uuid`, a
@@ -646,6 +725,10 @@ impl<A: Aggregate> Stream<A> {
     /// commit, `execute` can save the state that the command got, as the
     /// [crate docs](crate#snapshots) say.
     ///
+    /// Each [synchronous projector](crate#synchronous-projectors) runs on the events in the same
+    /// transaction. When its handler fails, `execute` appends nothing, and returns the handler's
+    /// error, with the names of the projector and the event.
+    ///
     /// Each event carries the values of [`metadata::add`](crate::metadata::add), as they are when it
     /// is appended.
     ///
@@ -666,9 +749,10 @@ impl<A: Aggregate> Stream<A> {
     ///
     /// # Errors
     ///
-    /// The command's own error, in a [`laravel::Error`] that keeps its type and its status. Else
-    /// [`Error::Conflict`], [`Error::TenantUnreachable`], [`Error::NoProvider`],
-    /// [`Error::InvalidName`], [`Error::InvalidId`],
+    /// The command's own error, or the error of a synchronous projector's handler, in a
+    /// [`laravel::Error`] that keeps its type and its status. Else
+    /// [`Error::ExecuteInSyncProjector`], [`Error::Conflict`], [`Error::TenantUnreachable`],
+    /// [`Error::NoProvider`], [`Error::InvalidName`], [`Error::InvalidId`],
     /// an error of the tenant, such as [`Error::Outside`] or [`Error::OtherConnection`],
     /// [`Error::UnknownEvent`], [`Error::NewerShape`], [`Error::InvalidEvent`],
     /// [`Error::InvalidPayload`], [`Error::PersonErased`], [`Error::NotMigrated`], or the database's
@@ -681,6 +765,9 @@ impl<A: Aggregate> Stream<A> {
         E: Into<laravel::Error>,
     {
         let tenant = self.check()?;
+        if let Some(projector) = projector::synchronous_handler() {
+            return Err(Error::ExecuteInSyncProjector { projector }.into());
+        }
         if let Some((found, expected)) = queue::other_connection()? {
             return Err(Error::OtherConnection {
                 tenant: tenant.as_str().to_owned(),
@@ -696,11 +783,18 @@ impl<A: Aggregate> Stream<A> {
         let mut attempt = 1;
         loop {
             let added = AtomicBool::new(false);
+            let handling = AtomicBool::new(false);
             let mut hold = Hold::default();
             let mut unsaved = None;
             let done = db::transaction(async |_| {
                 if self
-                    .decide(&command, &tenant, build.as_deref(), &added, &mut unsaved)
+                    .decide(
+                        &command,
+                        &tenant,
+                        build.as_deref(),
+                        [&added, &handling],
+                        &mut unsaved,
+                    )
                     .await?
                 {
                     hold.last(tenant.as_str(), Work::Stream(A::NAME), !owned)
@@ -710,7 +804,14 @@ impl<A: Aggregate> Stream<A> {
             })
             .await;
             match hold.after(done) {
-                Err(error) if added.load(Ordering::Relaxed) && db::is_unique_violation(&error) => {
+                Err(error) if added.load(Relaxed) && db::is_unique_violation(&error) => {
+                    return Err(error);
+                }
+                Err(error)
+                    if handling.load(Relaxed)
+                        && !(owned && attempt < ATTEMPTS)
+                        && db::is_unique_violation(&error) =>
+                {
                     return Err(error);
                 }
                 Err(error) if !owned && hold.conflict() => return Err(error),
@@ -956,7 +1057,7 @@ impl<A: Aggregate> Stream<A> {
         command: &impl Fn(&A) -> Result<Vec<A::Event>, E>,
         tenant: &Tenant,
         build: Option<&str>,
-        added: &AtomicBool,
+        [added, handling]: [&AtomicBool; 2],
         unsaved: &mut Option<Unsaved>,
     ) -> laravel::Result<bool>
     where
@@ -987,12 +1088,32 @@ impl<A: Aggregate> Stream<A> {
         let admitted =
             marker::admit(tenant.as_str(), &mut metadata, &of_metadata, &mut of_events).await;
         order::migrated(admitted)?;
+        let synchronous = projector::synchronous()?;
+        let mut appended = Vec::new();
         let mut rows = Vec::with_capacity(events.len());
         let mut ids = Vec::with_capacity(events.len());
         let versions = loaded.version + 1..;
-        for ((version, event), payload) in versions.zip(&events).zip(payloads) {
+        let written = payloads.into_iter().zip(&of_events);
+        for ((version, event), (payload, values)) in versions.zip(&events).zip(written) {
             let id = laravel::str::uuid7();
             ids.push(id);
+            if !synchronous.is_empty() {
+                let (mut payload, mut metadata) = (payload.clone(), metadata.clone());
+                marker::put_in(&mut payload, values);
+                marker::put_in(&mut metadata, values);
+                appended.push(Ordered {
+                    position: 0,
+                    id,
+                    aggregate: A::NAME.to_owned(),
+                    stream_id: self.id.clone(),
+                    version,
+                    event: event.name().to_owned(),
+                    payload,
+                    metadata: Some(metadata),
+                    shape: Some(event.shape()),
+                    appended_at,
+                });
+            }
             rows.push(values! {
                 id: id,
                 tenant_id: tenant.as_str(),
@@ -1009,10 +1130,11 @@ impl<A: Aggregate> Stream<A> {
         db::table(EVENTS).insert(rows).await?;
         let values = ids.iter().copied().zip(of_events);
         order::migrated(marker::add(tenant.as_str(), values).await)?;
-        added.store(true, Ordering::Relaxed);
+        added.store(true, Relaxed);
         order::add(tenant, &ids).await?;
-        added.store(false, Ordering::Relaxed);
+        added.store(false, Relaxed);
         queue::signal(tenant.as_str()).await?;
+        projector::project(tenant.as_str(), synchronous, appended, handling).await?;
 
         Ok(true)
     }

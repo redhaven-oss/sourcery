@@ -105,7 +105,7 @@ async fn mail(_: Placed, recorded: &Recorded) -> laravel::Result<()> {
     MAILS
         .lock()
         .unwrap()
-        .push((recorded.tenant.clone(), recorded.position));
+        .push((recorded.tenant.clone(), recorded.position.unwrap()));
     Ok(())
 }
 
