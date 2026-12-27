@@ -1413,8 +1413,7 @@ async fn largest_group(
             group.push((*projector, marks));
         }
     }
-    let largest = groups.into_iter().max_by_key(|(_, group)| group.len());
-    Ok(largest.filter(|(_, group)| group.len() > 1))
+    Ok(groups.into_iter().max_by_key(|(_, group)| group.len()))
 }
 
 fn names_of(group: &[(&'static Projector, Marks)]) -> Vec<&'static str> {

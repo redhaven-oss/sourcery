@@ -50,6 +50,8 @@ enum Does {
     Hangs,
     /// The commit of its round succeeds, and returns an error, once.
     LosesTheAnswerOnce,
+    /// The commit of its round succeeds, and its answer takes a minute, once.
+    WaitsForTheAnswerOnce,
 }
 
 /// What the handler of a projector does for a tenant.
@@ -118,6 +120,14 @@ async fn work(projector: &'static str, recorded: &Recorded) -> laravel::Result<(
         Some(Does::LosesTheAnswerOnce) => {
             heals(tenant, projector);
             db::after_commit(|| async { Err(laravel::Error::msg("the answer is lost")) }).await?;
+        }
+        Some(Does::WaitsForTheAnswerOnce) => {
+            heals(tenant, projector);
+            db::after_commit(|| async {
+                laravel::task::sleep(MINUTE).await;
+                Ok(())
+            })
+            .await?;
         }
     }
     Ok(())
@@ -935,6 +945,24 @@ async fn the_hard_stop_sets_the_projector_at_work_apart_for_an_hour_and_counts_i
         visits.poller.watch_parts_at(Instant::now() + HOUR);
         assert_eq!(visits.moves_of_an_event(tenant).await, [5]);
         assert_done(tenant, 4, "each event once").await
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn a_hard_stop_after_the_handlers_sets_no_projector_apart_for_an_hour() {
+    let tenant = "shared_stop_late";
+    let change = |times: &mut Times| {
+        times.cancel = MS(700);
+        times.answer = MS(200);
+    };
+    visited(tenant, change, async |visits| {
+        does(tenant, "e_five", Does::WaitsForTheAnswerOnce);
+        assert_eq!(visits.moves_of_an_event(tenant).await, [5]);
+        assert_done(tenant, 2, "the round committed").await?;
+        visits.poller.watch_parts_at(Instant::now() + 2 * MINUTE);
+        assert_eq!(visits.moves_of_an_event(tenant).await, [5]);
+        assert_done(tenant, 3, "each event once").await
     })
     .await;
 }
