@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Checks that a change of code silences no check: `scripts/patch-check before after [file...]` compares
+# two commits, or only the files that the patterns name. It names each rule that the change breaks.
+# `scripts/lock-age` runs it on the repairs of the model, which can merge without the owner. The daily
+# run of redhaven-maintenance runs it before it offers one.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+before=$(git rev-parse --verify "${1:?name the commit before}^{commit}")
+after=$(git rev-parse --verify "${2:?name the commit after}^{commit}")
+shift 2
+broken=0
+temp=$(mktemp -d)
+trap 'rm -rf "$temp"' EXIT
+
+breaks() {
+  broken=$((broken + 1))
+  echo "- $*"
+}
+
+while read -r mode file; do
+  case "$file" in
+    *.rs | *.md) ;;
+    *) breaks "It changes $file. A repair may change only Rust and Markdown files." ;;
+  esac
+  case "$mode" in
+    000000 | 100644 | 100755) ;;
+    *) breaks "It makes $file a link or a submodule." ;;
+  esac
+done < <(git diff --no-renames --raw "$before" "$after" -- "$@" | sed -E 's/^:[0-9]+ ([0-9]+) [^\t]*\t/\1 /')
+
+for side in before after; do
+  GIT_INDEX_FILE=$temp/index git read-tree "${!side}"
+  GIT_INDEX_FILE=$temp/index git checkout-index --all --prefix="$temp/$side/"
+done
+rust() { find "$temp/$1" -name '*.rs' -type f -print0; }
+
+# The attributes of each Rust file that silence a check, one on each line. An attribute can span lines,
+# and can stand inside another, as in `cfg_attr(test, allow(...))`.
+silenced() {
+  rust "$1" | xargs -0 -r perl -0777 -ne '
+    while (/#!?\s*(\[(?:[^\[\]]++|(?1))*\])/g) {
+      my $attribute = $1 =~ s/\s+//gr;
+      next if $attribute eq "[cfg(test)]";
+      print "$attribute\n" if $attribute =~ /\b(allow|expect|ignore|skip|cfg|cfg_attr|should_panic|coverage)\b/;
+    }' | sort
+}
+new=$(comm -13 <(silenced before) <(silenced after))
+[ -z "$new" ] || breaks "It adds attributes that can silence a check: $(paste -sd ' ' <<<"$new")"
+
+# The name of each test: the function after an attribute whose path ends in `test`, outside a comment.
+tests() {
+  rust "$1" | xargs -0 -r perl -0777 -ne '
+    s{^\s*//[^\n]*}{}gm;
+    s{/\*.*?\*/}{}gs;
+    while (/#\s*\[\s*(?:\w+\s*::\s*)*test\b[^\]]*\]\s*(?:#\s*(\[(?:[^\[\]]++|(?1))*\])\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)/g) {
+      print "$2\n";
+    }' | sort
+}
+gone=$(comm -23 <(tests before) <(tests after))
+[ -z "$gone" ] || breaks "These tests disappear: $(paste -sd ' ' <<<"$gone")"
+
+if [ "$broken" -eq 0 ]; then echo "It silences no check."; fi
+[ "$broken" -eq 0 ]

@@ -1,5 +1,11 @@
 *                             @therecluse26
 
+# No owner, so Claude's repair of an update that broke our code can merge without one. CI's `age` job
+# then asks that the pull request is Renovate's, and that no test is gone or silenced. The files below
+# that hold rules get their owner back.
+*.rs
+*.md
+
 # The files that hold the rules of the crate, and the checks that run them. The `rules` job of CI
 # names each one that a pull request changes, so a rule doesn't loosen in the change that breaks it.
 # Where GitHub has code owners, the pull request asks the owner for a review too.
