@@ -1229,7 +1229,12 @@ async fn a_take_that_read_a_beat_that_moved_before_its_update_takes_nothing() {
                     (Arc::clone(&at_take), Arc::clone(&go), Arc::clone(&armed));
                 move |query| {
                     let sql = query.sql.to_ascii_lowercase().replace(['`', '"'], "");
-                    if sql.starts_with("update sourcery_poller set holder")
+                    // On MySQL and MariaDB, the framework writes the expression of `beat` first.
+                    let takes = [
+                        "update sourcery_poller set holder",
+                        "update sourcery_poller set beat = beat + 1, holder",
+                    ];
+                    if takes.iter().any(|take| sql.starts_with(take))
                         && armed.swap(0, Ordering::Relaxed) == 1
                     {
                         at_take.notify_one();

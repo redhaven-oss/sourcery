@@ -14,14 +14,14 @@ Event sourcing for [Laravel for Rust](https://github.com/laravel/rust).
 - **Snapshots.** One line lets a stream of thousands of events load from its saved state. A deploy never meets an old state.
 - **Tenants.** With [Tenantry](https://crates.io/crates/redhaven-tenantry), each tenant has its own streams, order, and projections.
 
-It needs `laravel-rust` 0.5 and Rust 1.99. Its tests run on SQLite, PostgreSQL, MySQL, and MariaDB.
+It needs `laravel-rust` 0.7 and Rust 1.99. Its tests run on SQLite, PostgreSQL, MySQL, and MariaDB.
 
 ## Installation
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.5", features = ["database-postgres"] }
-redhaven-sourcery = "0.5"
+laravel-rust = { version = "0.7", features = ["database-postgres"] }
+redhaven-sourcery = "0.6"
 serde = { version = "1", features = ["derive"] }
 ```
 
