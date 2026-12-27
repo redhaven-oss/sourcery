@@ -37,7 +37,12 @@ async fn sales(event: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
         }
         _ => {}
     }
-    gate(&database().await?, &recorded.tenant, recorded.position).await;
+    gate(
+        &database().await?,
+        &recorded.tenant,
+        recorded.position.unwrap(),
+    )
+    .await;
     db::table("projected")
         .insert(values! {
             tenant_id: recorded.tenant.as_str(),

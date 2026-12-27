@@ -211,17 +211,19 @@ async fn rows(tenant: &str) -> laravel::Result<Vec<(&'static str, u64)>> {
 }
 
 /// The rows of `rows` for these counts: checkpoints, events, heads, positions, unpositioned. The
-/// tenant has no person, no personal value, no reaction, and no snapshot.
+/// tenant has no gate, no person, no personal value, no mark, no reaction, and no snapshot.
 fn counted(
     [checkpoints, events, heads, positions, unpositioned]: [u64; 5],
 ) -> Vec<(&'static str, u64)> {
     let counts = [
         checkpoints,
         events,
+        0,
         heads,
         0,
         0,
         positions,
+        0,
         0,
         0,
         unpositioned,

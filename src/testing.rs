@@ -24,7 +24,8 @@ const PASSES: u32 = 100;
 ///
 /// A test calls it after its appends, and then reads the projections:
 /// `redhaven_sourcery::testing::project().await?`. No poller runs in a test, so nothing else
-/// projects the events.
+/// projects the events. A [synchronous projector](crate#synchronous-projectors) projected them in
+/// the append.
 ///
 /// A projector whose revision is higher than its checkpoint's replays: it runs `clear`, then handles
 /// each event from the first.

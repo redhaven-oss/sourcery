@@ -109,7 +109,7 @@ async fn counts(event: Sales, recorded: &Recorded) -> laravel::Result<()> {
     let Sales::Placed(placed) = event else {
         return Ok(());
     };
-    gate(&recorded.tenant, recorded.position).await?;
+    gate(&recorded.tenant, recorded.position.unwrap()).await?;
     let total = i64::try_from(placed.total)?;
     db::table("counters")
         .filter(col("tenant_id").eq(recorded.tenant.as_str()))
@@ -131,7 +131,7 @@ async fn saved(event: Sales, recorded: &Recorded) -> laravel::Result<()> {
 /// Writes the row of the event of `recorded` in `projected`, then fails when the test fails the
 /// event. So a failing event has writes that its round rolls back.
 async fn project(projector: &'static str, recorded: &Recorded, total: u64) -> laravel::Result<()> {
-    gate(&recorded.tenant, recorded.position).await?;
+    gate(&recorded.tenant, recorded.position.unwrap()).await?;
     db::table("projected")
         .insert(values! {
             tenant_id: recorded.tenant.as_str(),
@@ -163,7 +163,10 @@ fn fail(tenant: &str, projector: &'static str, position: i64, times: u32) {
 fn fault(projector: &str, recorded: &Recorded) -> laravel::Result<()> {
     let mut faults = FAULTS.lock().unwrap();
     let found = faults.iter_mut().find(|(tenant, of, at, times)| {
-        *tenant == recorded.tenant && *of == projector && *at == recorded.position && *times > 0
+        *tenant == recorded.tenant
+            && *of == projector
+            && *at == recorded.position.unwrap()
+            && *times > 0
     });
     let Some((_, _, _, times)) = found else {
         return Ok(());
@@ -171,7 +174,7 @@ fn fault(projector: &str, recorded: &Recorded) -> laravel::Result<()> {
     *times -= 1;
     Err(laravel::Error::msg(format!(
         "the test fails `{projector}` at position {}",
-        recorded.position
+        recorded.position.unwrap()
     )))
 }
 
@@ -1901,7 +1904,7 @@ async fn decodes(_: Sales, recorded: &Recorded) -> laravel::Result<()> {
 /// Inserts the tenant's row of `counters` twice, and ignores the error of the second insert.
 #[projector(name = "swallows")]
 async fn swallows(_: Sales, recorded: &Recorded) -> laravel::Result<()> {
-    let row = || values! { tenant_id: recorded.tenant.as_str(), total: recorded.position };
+    let row = || values! { tenant_id: recorded.tenant.as_str(), total: recorded.position.unwrap() };
     let _ = db::table("counters").insert(row()).await;
     let _ = db::table("counters").insert(row()).await;
     Ok(())
@@ -1913,8 +1916,8 @@ async fn swallows(_: Sales, recorded: &Recorded) -> laravel::Result<()> {
 #[projector(name = "deferred")]
 async fn deferred(_: Sales, recorded: &Recorded) -> laravel::Result<()> {
     let k = match driver() {
-        Driver::Postgres => recorded.position % 2,
-        _ => recorded.position,
+        Driver::Postgres => recorded.position.unwrap() % 2,
+        _ => recorded.position.unwrap(),
     };
     db::table("checked").insert(values! { k: k }).await?;
     Ok(())
@@ -1925,7 +1928,11 @@ async fn deferred(_: Sales, recorded: &Recorded) -> laravel::Result<()> {
 #[projector(name = "panics")]
 async fn panics(_: Sales, recorded: &Recorded) -> laravel::Result<()> {
     project("panics", recorded, 0).await?;
-    assert_ne!(recorded.position, 2, "the handler panics at position 2");
+    assert_ne!(
+        recorded.position.unwrap(),
+        2,
+        "the handler panics at position 2"
+    );
     Ok(())
 }
 

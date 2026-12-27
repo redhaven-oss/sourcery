@@ -43,11 +43,11 @@ fn started(projector: &'static str, recorded: &Recorded) -> laravel::Result<usiz
     started.push((
         projector,
         recorded.tenant.clone(),
-        recorded.position,
+        recorded.position.unwrap(),
         connection,
     ));
     let times = started.iter().filter(|(of, tenant, position, _)| {
-        (*of, tenant, *position) == (projector, &recorded.tenant, recorded.position)
+        (*of, tenant, *position) == (projector, &recorded.tenant, recorded.position.unwrap())
     });
     Ok(times.count())
 }
@@ -56,7 +56,7 @@ fn started(projector: &'static str, recorded: &Recorded) -> laravel::Result<usiz
 async fn work(_: Placed, recorded: &Recorded) -> laravel::Result<()> {
     let first_time = started("a_work", recorded)? == 1;
     let connection = db::default_connection()?;
-    match (recorded.tenant.as_str(), recorded.position) {
+    match (recorded.tenant.as_str(), recorded.position.unwrap()) {
         ("stop_long", 2) => {
             let sql = match connection.driver() {
                 Driver::Postgres => "SELECT CAST(pg_sleep(60) AS TEXT)",

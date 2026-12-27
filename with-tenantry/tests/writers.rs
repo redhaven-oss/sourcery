@@ -86,13 +86,15 @@ async fn statement() -> laravel::Result<()> {
 }
 
 /// The tables that a delete of a tenant empties of its rows: Sourcery's, and `projected`.
-const TABLES: [&str; 10] = [
+const TABLES: [&str; 12] = [
     "sourcery_checkpoints",
     "sourcery_events",
+    "sourcery_gates",
     "sourcery_heads",
     "sourcery_people",
     "sourcery_personal_values",
     "sourcery_positions",
+    "sourcery_projected",
     "sourcery_reactions",
     "sourcery_snapshots",
     "sourcery_unpositioned",
@@ -811,7 +813,12 @@ async fn the_delete_waits_for_an_append_that_locked_its_person_before_it_holds_a
                             _ => "sourcery_people",
                         };
                         assert_eq!(waits, BTreeSet::from([of.to_owned()]));
-                        let first = ["sourcery_checkpoints", "sourcery_heads", "sourcery_people"];
+                        let first = [
+                            "sourcery_checkpoints",
+                            "sourcery_gates",
+                            "sourcery_heads",
+                            "sourcery_people",
+                        ];
                         let marked = |sql: &String| first.iter().any(|table| sql.contains(table));
                         assert!(deletes.iter().all(marked), "{deletes:?}");
                         assert!(

@@ -3024,7 +3024,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-sourcery"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "inventory",
  "laravel-rust",
@@ -3042,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-sourcery-compile-errors"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "laravel-rust",
  "redhaven-sourcery",
@@ -3051,7 +3051,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-sourcery-macros"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3060,7 +3060,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-sourcery-with-tenantry"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "laravel-rust",
  "redhaven-sourcery",
@@ -3073,6 +3073,8 @@ dependencies = [
 [[package]]
 name = "redhaven-tenant-contract"
 version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5cc4b44982101a4f121dad42c88a54415301ad752e036a1303c68acb4070232a"
 dependencies = [
  "inventory",
  "tokio",
@@ -3081,6 +3083,8 @@ dependencies = [
 [[package]]
 name = "redhaven-tenantry"
 version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87df127592f4e64e6e0c863f549808a87d91ecd46bc9cc6531f23a680d3d9567"
 dependencies = [
  "form_urlencoded",
  "inventory",
@@ -3100,10 +3104,14 @@ dependencies = [
 [[package]]
 name = "redhaven-tenantry-database-url"
 version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "258a403058508a59925db7a6834797701d8cf26d738b61916a0e5ab6ea0cc120"
 
 [[package]]
 name = "redhaven-tenantry-guard"
 version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b10337c6158680cd68b27e3ec61c0eea0662e6612f8a50f6bc1ac287fa8e4f3d"
 dependencies = [
  "sqlparser",
 ]
@@ -3111,14 +3119,18 @@ dependencies = [
 [[package]]
 name = "redhaven-tenantry-host"
 version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0642f2774708539a89313f6d39b7d4bd185ef98cebb82a81c66a153be0a346bf"
 
 [[package]]
 name = "redhaven-tenantry-macros"
 version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "007ad159bfce20e14ed84ca3810c6989d03eef79da19d05d8ab7567bd4c7de8d"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -4747,23 +4759,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[patch.unused]]
-name = "redhaven-tenant-spatie-activitylog"
-version = "0.2.0"
-
-[[patch.unused]]
-name = "redhaven-tenant-spatie-medialibrary"
-version = "0.2.0"
-
-[[patch.unused]]
-name = "redhaven-tenant-spatie-permission"
-version = "0.2.0"
-
-[[patch.unused]]
-name = "redhaven-tenant-spatie-tags"
-version = "0.2.0"
-
-[[patch.unused]]
-name = "redhaven-tenant-spatie-webhook-client"
-version = "0.2.0"

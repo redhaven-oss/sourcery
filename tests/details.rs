@@ -158,7 +158,9 @@ async fn before_the_migration_each_error_names_it_and_no_projector_counts_an_att
              `redhaven_sourcery::add_reactions_and_snapshots!();`, such as \
              `database/migrations/2026_12_25_000000_add_sourcery_reactions_and_snapshots.rs`, and, \
              for events with a `Personal`, `redhaven_sourcery::add_personal_values!();`, such as \
-             `database/migrations/2026_12_26_000000_add_sourcery_personal_values.rs`"
+             `database/migrations/2026_12_26_000000_add_sourcery_personal_values.rs`, and, for \
+             a `sync` projector, `redhaven_sourcery::add_sync_projectors!();`, such as \
+             `database/migrations/2026_12_27_000000_add_sourcery_sync_projectors.rs`"
         );
         assert_eq!(stored("7").await?, [(1, "order.placed".to_owned())]);
 

@@ -69,6 +69,12 @@ async fn reactor_clear(_: Sales, _: &Recorded) -> laravel::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "reactor_sync")]
+#[redhaven_sourcery::reactor(name = "reactor_sync", sync)]
+async fn reactor_sync(_: Sales, _: &Recorded) -> laravel::Result<()> {
+    Ok(())
+}
+
 #[cfg(feature = "reactor_recorded_by_value")]
 #[redhaven_sourcery::reactor(name = "reactor_recorded_by_value")]
 async fn reactor_recorded_by_value(_: Sales, _: Recorded) -> laravel::Result<()> {

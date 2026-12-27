@@ -127,7 +127,7 @@ async fn load(_: Placed, recorded: &Recorded) -> laravel::Result<()> {
 #[projector(name = "hot")]
 async fn hot(_: Placed, recorded: &Recorded) -> laravel::Result<()> {
     apply("hot", recorded).await?;
-    let keys = if recorded.position % 2 == 0 {
+    let keys = if recorded.position.unwrap() % 2 == 0 {
         ["a", "b"]
     } else {
         ["b", "a"]

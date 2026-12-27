@@ -216,7 +216,8 @@ pub enum Error {
     /// The database lacks the columns of [`add_event_details!`](crate::add_event_details), the
     /// tables of [`add_reactions_and_snapshots!`](crate::add_reactions_and_snapshots), or, for an
     /// event with a [`Personal`](crate::Personal), the tables of
-    /// [`add_personal_values!`](crate::add_personal_values). It counts no attempt of a projector or
+    /// [`add_personal_values!`](crate::add_personal_values), or, for a `sync` projector, the tables
+    /// of [`add_sync_projectors!`](crate::add_sync_projectors). It counts no attempt of a projector or
     /// of a reactor.
     #[error(
         "the database lacks columns or tables that this version of Sourcery needs; add the one of \
@@ -226,7 +227,9 @@ pub enum Error {
          `redhaven_sourcery::add_reactions_and_snapshots!();`, such as \
          `database/migrations/2026_12_25_000000_add_sourcery_reactions_and_snapshots.rs`, and, for \
          events with a `Personal`, `redhaven_sourcery::add_personal_values!();`, such as \
-         `database/migrations/2026_12_26_000000_add_sourcery_personal_values.rs`"
+         `database/migrations/2026_12_26_000000_add_sourcery_personal_values.rs`, and, for a `sync` \
+         projector, `redhaven_sourcery::add_sync_projectors!();`, such as \
+         `database/migrations/2026_12_27_000000_add_sourcery_sync_projectors.rs`"
     )]
     NotMigrated,
     /// The state of an aggregate isn't the same after it is written as JSON and read back, so
@@ -460,12 +463,25 @@ pub enum Error {
          its rounds is a transaction of its own"
     )]
     ProjectorInTransaction,
+    /// The handler of a `sync` projector called [`execute`](crate::Stream::execute). The handler
+    /// runs inside an append, so its own append would run it again. It is the same when the handler
+    /// runs in the background.
+    #[error(
+        "the handler of the synchronous projector `{projector}` called `execute`, and that append \
+         would run the handler again; append the events in the command, or in a reactor, which \
+         runs after the commit"
+    )]
+    ExecuteInSyncProjector {
+        /// The stored name of the projector.
+        projector: &'static str,
+    },
     /// A projector names an event, and the payload of an event of that stored name doesn't
     /// deserialize into its struct. It is a failure of the projector at the event.
     #[error(
-        "the projector `{projector}` reads the event `{event}` at position {position}, and its \
+        "the projector `{projector}` reads the event `{event}` {}, and its \
          payload of shape {shape} doesn't deserialize into the struct of that shape: {source}; \
-         give the struct a `Deserialize` that reads each payload it stored"
+         give the struct a `Deserialize` that reads each payload it stored",
+        place(*position)
     )]
     ProjectorPayload {
         /// The stored name of the projector.
@@ -474,8 +490,8 @@ pub enum Error {
         event: String,
         /// The shape of the event's payload.
         shape: i32,
-        /// The position of the event.
-        position: i64,
+        /// The position of the event. None in the append of the event, before it has one.
+        position: Option<i64>,
         /// The error of the deserialization.
         source: serde_json::Error,
     },
@@ -535,10 +551,11 @@ pub enum Error {
     /// stops for the tenant at once, and Sourcery reports
     /// [`ProjectorStopped`](Self::ProjectorStopped).
     #[error(
-        "the projector `{projector}` reads the event `{event}` of the aggregate `{aggregate}` at \
-         position {position}, and the stored name of an event of `{aggregate}` starts with \
+        "the projector `{projector}` reads the event `{event}` of the aggregate `{aggregate}` \
+         {}, and the stored name of an event of `{aggregate}` starts with \
          `{aggregate}.`; a writer other than Sourcery wrote it, so give the row of \
-         `sourcery_events` the stored name that Sourcery gives the event"
+         `sourcery_events` the stored name that Sourcery gives the event",
+        place(*position)
     )]
     EventOfNoAggregate {
         /// The stored name of the projector.
@@ -547,8 +564,8 @@ pub enum Error {
         aggregate: String,
         /// The stored name of the event.
         event: String,
-        /// The position of the event.
-        position: i64,
+        /// The position of the event. None in the append of the event, before it has one.
+        position: Option<i64>,
     },
     /// A round of a projector failed after its handler ran on each of its events, as at its
     /// commit. Then another transaction held the checkpoint, or the checkpoint had moved. So the
@@ -576,16 +593,17 @@ pub enum Error {
     /// The handler of a projector panicked at an event. The run counts it as a failure of the
     /// event, and rolls the round back.
     #[error(
-        "the handler of the projector `{projector}` panicked at the event `{event}` at position \
-         {position}: {message}; fix the handler, and return an error from it where it can fail"
+        "the handler of the projector `{projector}` panicked at the event `{event}` {}: {message}; \
+         fix the handler, and return an error from it where it can fail",
+        place(*position)
     )]
     ProjectorPanicked {
         /// The stored name of the projector.
         projector: &'static str,
         /// The stored name of the event.
         event: String,
-        /// The position of the event.
-        position: i64,
+        /// The position of the event. None in the append of the event, before it has one.
+        position: Option<i64>,
         /// The message of the panic.
         message: String,
     },
@@ -807,6 +825,13 @@ fn round_stopped(
     format!(
         "rounds of the projector `{projector}` {what}, and rolled back: {rounds} of {tenants}, as {}; {fix}",
         examples.join(", ")
+    )
+}
+
+fn place(position: Option<i64>) -> String {
+    position.map_or_else(
+        || "in its append".to_owned(),
+        |position| format!("at position {position}"),
     )
 }
 

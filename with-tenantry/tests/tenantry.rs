@@ -314,9 +314,9 @@ async fn the_delete_of_a_tenant_deletes_its_events_and_keeps_the_others() {
     }
 }
 
-/// The tenants of the rows of `sourcery_reactions`, `sourcery_snapshots`, `sourcery_people`, and
-/// `sourcery_personal_values`.
-async fn tenants_of_the_later_tables() -> laravel::Result<[Vec<String>; 4]> {
+/// The tenants of the rows of `sourcery_reactions`, `sourcery_snapshots`, `sourcery_people`,
+/// `sourcery_personal_values`, `sourcery_projected`, and `sourcery_gates`.
+async fn tenants_of_the_later_tables() -> laravel::Result<[Vec<String>; 6]> {
     let tenants = async |table: &str| {
         db::table(table)
             .select(["tenant_id"])
@@ -329,6 +329,8 @@ async fn tenants_of_the_later_tables() -> laravel::Result<[Vec<String>; 4]> {
         tenants("sourcery_snapshots").await?,
         tenants("sourcery_people").await?,
         tenants("sourcery_personal_values").await?,
+        tenants("sourcery_projected").await?,
+        tenants("sourcery_gates").await?,
     ])
 }
 
@@ -370,6 +372,16 @@ async fn the_delete_of_a_tenant_deletes_its_rows_of_the_later_tables_and_needs_n
                             data: "[]",
                         })
                         .await?;
+                    db::table("sourcery_projected")
+                        .insert(values! {
+                            tenant_id: tenant,
+                            projector: "sales",
+                            event_id: laravel::str::uuid7(),
+                        })
+                        .await?;
+                    db::table("sourcery_gates")
+                        .insert(values! { tenant_id: tenant, cleared: 0_i64 })
+                        .await?;
                 }
                 Ok::<_, laravel::Error>(())
             })
@@ -377,7 +389,7 @@ async fn the_delete_of_a_tenant_deletes_its_rows_of_the_later_tables_and_needs_n
 
             tenants::delete(tenant_id("acme")).await?;
             let left = central(tenants_of_the_later_tables).await?;
-            assert_eq!(left, [["globex"]; 4]);
+            assert_eq!(left, [["globex"]; 6]);
 
             central(|| async {
                 let later = [
@@ -386,6 +398,8 @@ async fn the_delete_of_a_tenant_deletes_its_rows_of_the_later_tables_and_needs_n
                     "snapshots",
                     "people",
                     "personal_values",
+                    "projected",
+                    "gates",
                 ];
                 for table in later {
                     let table = format!("sourcery_{table}");
