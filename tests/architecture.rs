@@ -1168,7 +1168,7 @@ impl Visit<'_> for Unmutated {
         let default = item
             .trait_
             .as_ref()
-            .is_some_and(|(_, path, _)| last(path) == "Default");
+            .is_some_and(|(path, _)| last(path) == "Default");
         let outer_type = std::mem::replace(&mut self.of_type, of_type);
         let outer_default = std::mem::replace(&mut self.in_default, default);
         visit::visit_item_impl(self, item);
@@ -1210,11 +1210,14 @@ impl Visit<'_> for Unmutated {
     }
 
     fn visit_expr_match(&mut self, expr: &syn::ExprMatch) {
-        let wild = |arm: &syn::Arm| matches!(arm.pat, syn::Pat::Wild(_));
+        let wild = |arm: &syn::Arm| match &arm.pat {
+            syn::Pat::Guard(guarded) => matches!(*guarded.pat, syn::Pat::Wild(_)),
+            pat => matches!(pat, syn::Pat::Wild(_)),
+        };
         let has_wild = expr.arms.iter().any(wild);
         for arm in &expr.arms {
-            if let Some((if_token, _)) = &arm.guard {
-                self.add(if_token.span, "a match guard".to_owned());
+            if let syn::Pat::Guard(guarded) = &arm.pat {
+                self.add(guarded.if_token.span, "a match guard".to_owned());
             } else if has_wild && !wild(arm) {
                 self.add(arm.pat.span(), "an arm of a `match` with `_`".to_owned());
             }
