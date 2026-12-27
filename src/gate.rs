@@ -42,10 +42,11 @@ async fn closed(tenant: &str, projector: &str) -> laravel::Result<()> {
     if !locked(tenant).await? {
         let first = values! { tenant_id: tenant, cleared: 0_i64 };
         let inserted = db::transaction(async |_| db::table(GATES).insert(first).await).await;
-        if let Err(error) = inserted
-            && (!db::is_unique_violation(&error) || !locked(tenant).await?)
-        {
-            return Err(error);
+        if let Err(error) = inserted {
+            if !db::is_unique_violation(&error) {
+                return Err(error);
+            }
+            locked(tenant).await?;
         }
     }
     marks(tenant, projector).delete().await?;

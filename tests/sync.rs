@@ -963,6 +963,53 @@ async fn a_clearing_waits_for_an_open_append() {
 }
 
 #[laravel::test]
+async fn a_clearing_goes_on_when_another_writer_creates_the_gate_at_the_same_moment() {
+    for (name, level) in levels_of_plain_reads() {
+        deployed("sync_gate_race", Some(level), async |_| {
+            if driver() == Driver::Sqlite {
+                return Ok(());
+            }
+            write("a", &["1"]).await?;
+            project().await?;
+            db::table("sourcery_gates").delete().await?;
+            set_revision("notes", 2).await?;
+            let (open, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            let mut writer = laravel::task::spawn({
+                let (open, release) = (Arc::clone(&open), Arc::clone(&release));
+                async move {
+                    db::transaction(async |_| {
+                        let first = values! { tenant_id: "", cleared: 0_i64 };
+                        db::table("sourcery_gates").insert(first).await?;
+                        open.notify_one();
+                        release.notified().await;
+                        Ok(())
+                    })
+                    .await
+                }
+            });
+            signalled(&open, &mut writer).await;
+            let clearing = laravel::task::spawn(async { one_round("notes").await });
+            until_a_lock_waits_or(|| clearing.is_finished()).await?;
+            assert!(!clearing.is_finished(), "{name}: the gate isn't committed");
+            release.notify_one();
+            writer.await??;
+            clearing.await??;
+            for _ in 0..3 {
+                if cleared().await? == Some(1) {
+                    break;
+                }
+                one_round("notes").await?;
+            }
+            assert_eq!(cleared().await?, Some(1), "{name}: no round failed");
+            let ready = checkpoint("notes").await?.map(|(_, revision, _)| revision);
+            assert_eq!(ready, Some(READY + 2), "{name}");
+            Ok(())
+        })
+        .await;
+    }
+}
+
+#[laravel::test]
 async fn an_append_beside_an_open_clearing_waits_for_nothing_and_leaves_its_event_unmarked() {
     let _one = ONE.lock().await;
     for (name, level) in levels_of_plain_reads() {
