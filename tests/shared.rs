@@ -13,6 +13,7 @@ use common::deployment::{Deployment, driver, together};
 use common::{Order, OrderPlaced, bounded, scoped, slot, statements};
 use laravel::db::{self, Driver, col, values};
 use laravel::foundation::Application;
+use laravel::str::Uuid;
 use redhaven_sourcery::__private::{LIMITS, Poller, Times};
 use redhaven_sourcery::{Error, EventSet, Recorded, projector, stream};
 use redhaven_tenant_contract::{Current, Id, Listing, Reach, Reaching, Tenancy};
@@ -826,6 +827,27 @@ async fn the_largest_group_at_one_position_shares() {
             }
             assert_eq!(visits.moves().await, [1, 1], "the group of 3 has no event");
             assert_done(tenant, 3, "each event once").await
+        },
+    )
+    .await;
+}
+
+#[laravel::test]
+async fn a_shared_round_leaves_the_checkpoints_of_another_tenant_alone() {
+    let tenant = "shared_tenants";
+    visited(
+        tenant,
+        |_| {},
+        async |visits| {
+            // The other tenant's rows are the older ones, so a read of both finds them first.
+            let other = values! { tenant_id: "another", position: 0_i64, event_id: None::<Uuid> };
+            db::table("sourcery_checkpoints").update(other).await?;
+            db::table("handled").delete().await?;
+            assert_eq!(visits.moves_of_an_event(tenant).await, [1; 5]);
+            assert_eq!(visits.moves_of_an_event(tenant).await, [5]);
+            assert_done(tenant, 3, "each event once").await?;
+            assert_eq!(checkpoints("another").await?, [(0, 0, false); 5]);
+            Ok(())
         },
     )
     .await;

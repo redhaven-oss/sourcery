@@ -1349,7 +1349,7 @@ async fn round_together(
     let mut skipped = Vec::new();
     let first = Instant::now();
     for ordered in events {
-        if last > position && first.elapsed() >= quick {
+        if first.elapsed() >= quick {
             goes_on = true;
             break;
         }
