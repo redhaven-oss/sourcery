@@ -80,6 +80,22 @@ pub(crate) async fn marked(
     Ok(order::migrated(marked)?.into_iter().collect())
 }
 
+pub(crate) async fn marked_of_each(
+    tenant: &str,
+    projectors: &[&str],
+    events: impl IntoIterator<Item = Uuid>,
+) -> laravel::Result<HashSet<(String, Uuid)>> {
+    if projectors.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let marked: Vec<(String, Uuid)> = marks_of_each(tenant, projectors, events)
+        .select(["projector", "event_id"])
+        .use_write_connection()
+        .get()
+        .await?;
+    Ok(marked.into_iter().collect())
+}
+
 pub(crate) async fn mark(rows: &[Values]) -> laravel::Result<()> {
     for rows in rows.chunks(MARKS_OF_ONE_INSERT) {
         db::table(PROJECTED).insert(rows.to_vec()).await?;
@@ -101,10 +117,33 @@ pub(crate) async fn unmark(
     Ok(())
 }
 
+pub(crate) async fn unmark_of_each(
+    tenant: &str,
+    projectors: &[&str],
+    events: Vec<Uuid>,
+) -> laravel::Result<()> {
+    if !events.is_empty() {
+        marks_of_each(tenant, projectors, events).delete().await?;
+    }
+    Ok(())
+}
+
 fn of(tenant: &str) -> Builder {
     db::table(GATES).filter(col(COLUMN).eq(tenant))
 }
 
 fn marks(tenant: &str, projector: &str) -> Builder {
     db::table(PROJECTED).filter(col(COLUMN).eq(tenant) & col("projector").eq(projector))
+}
+
+fn marks_of_each(
+    tenant: &str,
+    projectors: &[&str],
+    events: impl IntoIterator<Item = Uuid>,
+) -> Builder {
+    db::table(PROJECTED).filter(
+        col(COLUMN).eq(tenant)
+            & col("projector").is_in(projectors.iter().copied())
+            & col("event_id").is_in(events),
+    )
 }

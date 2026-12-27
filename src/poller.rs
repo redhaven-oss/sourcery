@@ -23,7 +23,9 @@ use crate::erase::erase;
 use crate::error::{Error, Reach};
 use crate::lease::{self, Lease, Plan, Step, Watch};
 use crate::order::{self, End, LIMITS, Limits, Positioned, SLOT};
-use crate::projector::{self, Ended, Lane, Part, Projector, Ran, of_the_environment, wait};
+use crate::projector::{
+    self, Ended, Lane, Part, Projector, Ran, Together, of_the_environment, wait,
+};
 use crate::queue::{self, Claimed, Due, Next, PAGE, Settings};
 use crate::reactor;
 use crate::stop::{self, Act, CONTROL, Slot, TIMES, Tally, Times, Verdict, Watched};
@@ -87,7 +89,9 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// The holder visits each tenant whose signal is due, one visit at a time for each tenant. A visit
 /// runs the step that gives the tenant's new events their positions, then each projector, in the
 /// order of their stored names, for 2 seconds at most. Each part gets its share of the 2 seconds,
-/// and 100 milliseconds at least. A visit that leaves work signals the tenant again. When a signal
+/// and 100 milliseconds at least. The projectors of a tenant that are at the same event share one
+/// round and one commit. When that round fails, the visit runs each of them in a round of its own.
+/// A visit that leaves work signals the tenant again. When a signal
 /// that is due waits a minute for its visit, the holder reports [`Error::VisitsLagging`], again
 /// each hour while it lasts.
 ///
@@ -99,6 +103,10 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// runs its visits on a thread of its own, on the application's runtime. The same thread waits for
 /// the slot's connection, so an answer of the database wakes no other thread. Each visit
 /// runs in a new context of the application, so a `laravel::once` of a handler lasts one visit.
+///
+/// Keep the 8 visits when the database is near. When it is in another zone or region, try 16 to 32.
+/// Each visit uses a database connection. Too many visits near the database slow the appends. More
+/// visits do nothing for a program with one tenant.
 ///
 /// A projector that is more than 200 events behind when it is new for a tenant, or replays, is
 /// building there. A visit of the tenant leaves it out, and the builder of the holder runs it:
@@ -131,6 +139,8 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 ///   Sourcery reports [`Error::ProjectorStopped`], again each hour. While its thread lives, the
 ///   process runs the projector for no tenant, and holds no lease. So another process polls. Rust
 ///   can't end a thread: restart the process to free it.
+/// - A hard stop of a round that projectors share counts no attempt. The projector whose handler ran
+///   gets rounds of its own for an hour, and its next stop counts.
 /// - A cancel or a kill that can't reach the database counts nothing.
 /// - SQLite has no session to cancel or to kill, so only the handler ends. A statement in progress
 ///   runs to its end. A hung round holds the write lock of the file, so its stop is recorded, and
@@ -514,6 +524,7 @@ struct Shared {
     times: Mutex<Times>,
     tally: Mutex<Tally>,
     owed: Mutex<Vec<Owed>>,
+    apart: Mutex<HashMap<(String, &'static str), Instant>>,
     started: Timestamp,
     reactions: Mutex<Reactions>,
 }
@@ -593,6 +604,7 @@ impl Poller {
             times: Mutex::new(TIMES),
             tally: Mutex::new(Tally::default()),
             owed: Mutex::new(Vec::new()),
+            apart: Mutex::new(HashMap::new()),
             started: Timestamp::now(),
             reactions: Mutex::new(Reactions::default()),
         }))
@@ -633,6 +645,27 @@ impl Poller {
         self.0.owed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn apart(&self) -> std::sync::MutexGuard<'_, HashMap<(String, &'static str), Instant>> {
+        self.0.apart.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_apart(
+        &self,
+        tenant: &str,
+        projectors: impl IntoIterator<Item = &'static str>,
+        lasts: Duration,
+    ) {
+        let until = Instant::now() + lasts;
+        let mut apart = self.apart();
+        for projector in projectors {
+            apart.entry((tenant.to_owned(), projector)).or_insert(until);
+        }
+    }
+
+    fn is_apart(&self, tenant: &str, projector: &'static str) -> bool {
+        self.apart().contains_key(&(tenant.to_owned(), projector))
+    }
+
     fn times(&self) -> Times {
         *self.0.times.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -644,8 +677,10 @@ impl Poller {
     }
 
     /// Runs the watchdog tick at `now`: it kills the session of each part that runs too long,
-    /// stops the projector of each part that hangs, and reports the rounds that were stopped.
+    /// stops the projector of each part that hangs, and reports the rounds that were stopped. And
+    /// it lets each projector whose time alone ended share its rounds again.
     pub fn watch_parts_at(&self, now: Instant) {
+        self.apart().retain(|_, until| *until > now);
         for slot in self.slots() {
             match slot.act(now) {
                 Act::Nothing => {}
@@ -1391,7 +1426,11 @@ fn hung_report(part: &Watched, error: String) -> Error {
         },
         (projector, _) => Error::VisitFailing {
             tenant: part.tenant.clone(),
-            part: projector.map_or_else(|| THE_STEP.to_owned(), the_projector),
+            part: match (projector, part.position) {
+                (Some(projector), _) => the_projector(projector),
+                (None, Some(_)) => THE_VISIT.to_owned(),
+                (None, None) => THE_STEP.to_owned(),
+            },
             attempts: part.attempts,
             error,
         },
@@ -1494,6 +1533,18 @@ impl Outcome {
         }
     }
 
+    fn share_of_the_next(&mut self, started: Instant, parts: usize) -> Option<Duration> {
+        if self.ended {
+            return None;
+        }
+        let remaining = BUDGET.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            self.add(Want::Now);
+            return None;
+        }
+        Some(share(remaining, parts))
+    }
+
     fn moved(&self) -> bool {
         self.ran
             .is_some_and(|ran| ran.events > 0 || ran.end == Ended::Done)
@@ -1594,6 +1645,38 @@ impl Visit {
         outcome.after(&self.slot, &ended);
     }
 
+    async fn together(
+        &self,
+        projectors: &[&'static Projector],
+        each: Duration,
+        outcome: &mut Outcome,
+    ) -> Result<Vec<&'static str>, Vec<&'static str>> {
+        let (poller, tenant) = (&self.poller, self.tenant.as_str());
+        let mut projectors = projectors.to_vec();
+        projectors.retain(|projector| {
+            let name = projector.name();
+            !poller.skips(name) && !poller.is_apart(tenant, name)
+        });
+        let mut together = Together::default();
+        let part = projector::run_together(projectors, each, self.times.shared, &mut together);
+        let (ran, ended) = self.slot.run(self.watched(None), part).await;
+        if ended.verdict(matches!(ran, Some(Ok(_)))) != Verdict::Ran {
+            poller.set_apart(tenant, ended.projector, self.times.hour);
+        }
+        poller.set_apart(tenant, together.slow, self.times.minute);
+        outcome.after(&self.slot, &ended);
+        if outcome.ended {
+            outcome.add(Want::Outage);
+        }
+        let Some(Ok(end)) = ran else {
+            return Err(together.group);
+        };
+        if end == Ended::Limits {
+            outcome.add(Want::Now);
+        }
+        Ok(together.group)
+    }
+
     async fn project(&self, name: &'static str, limits: Limits, lane: Lane, outcome: &mut Outcome) {
         if self.poller.skips(name) {
             outcome.add(Want::Soon);
@@ -1646,24 +1729,41 @@ async fn parts(poller: Poller, slot: Slot, tenant: String, attempts: u32) -> Out
         Ok(projectors) => projectors,
         Err(error) => return Outcome::of(failed(THE_VISIT, &error)),
     };
-    let started = Instant::now();
+    let mut started = Instant::now();
     let parts = projectors.len();
     let mut outcome = Outcome::default();
     let limits = LIMITS.lasting(share(BUDGET, left(parts, 0)));
     visit.step(limits, &mut outcome).await;
-    for (ran, projector) in (1..).zip(projectors) {
-        if outcome.ended {
-            return outcome;
+    let Some(each) = outcome.share_of_the_next(started, parts) else {
+        return outcome;
+    };
+    let mut alone: Vec<_> = projectors.iter().map(|of| of.name()).collect();
+    let mut failed_together = Vec::new();
+    match visit.together(&projectors, each, &mut outcome).await {
+        Ok(finished) => alone.retain(|name| !finished.contains(name)),
+        Err(group) => {
+            failed_together = group;
+            started = Instant::now();
         }
-        let remaining = BUDGET.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            outcome.add(Want::Now);
+    }
+    let mut unproved = failed_together.clone();
+    for (ran, name) in (1..).zip(&alone) {
+        let Some(time) = outcome.share_of_the_next(started, left(alone.len(), ran)) else {
             return outcome;
-        }
-        let limits = LIMITS.lasting(share(remaining, left(parts, ran)));
+        };
         visit
-            .project(projector.name(), limits, Lane::Live, &mut outcome)
+            .project(name, LIMITS.lasting(time), Lane::Live, &mut outcome)
             .await;
+        let ran = outcome.ran.take();
+        if ran.is_some_and(|ran| matches!(ran.end, Ended::Done | Ended::Limits)) {
+            unproved.retain(|unproved| unproved != name);
+        }
+    }
+    if unproved.is_empty() {
+        let minute = visit.times.minute;
+        visit
+            .poller
+            .set_apart(&visit.tenant, failed_together, minute);
     }
     outcome
 }
@@ -2452,6 +2552,7 @@ mod tests {
         ));
         for (part, name) in [
             (watched(None, None), "the step"),
+            (watched(None, Some(7)), "the visit"),
             (watched(Some("p"), None), "the projector `p`"),
         ] {
             let text = hung(&part);

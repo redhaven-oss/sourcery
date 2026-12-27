@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use common::deployment::{Deployment, driver, signalled, together};
 use common::scoped::{position, restart, run, scope};
-use common::{Order, OrderError, OrderPlaced, OrderShipped, bounded, slot, sourcery};
+use common::{Order, OrderError, OrderPlaced, OrderShipped, bounded, slot, sourcery, statements};
 use laravel::db::{self, Driver, col, values};
 use laravel::str::Uuid;
 use laravel::testing::prelude::*;
@@ -846,6 +846,60 @@ async fn a_new_reactor_starts_at_the_first_new_event_of_an_old_tenant_and_reads_
             1,
             "the first event of a later tenant"
         );
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn reactors_that_share_a_round_write_their_reactions_in_one_request() {
+    deployed("reactor_shared", async |app| {
+        let poller = started(&app).await?;
+        place("shared", "1", 1).await?;
+        for projector in ["mail", "sales", "ship"] {
+            run(projector, "shared", LIMITS).await?;
+        }
+        assert_eq!(db::table("sourcery_reactions").count().await?, 2);
+
+        place("shared", "1", 3).await?;
+        // `ship` started after the event at position 2.
+        db::table("sourcery_events")
+            .filter(col("id").eq(event_at("shared", 2).await?.unwrap()))
+            .update(values! { appended_at: Timestamp::now().checked_sub(24.hours())? })
+            .await?;
+        db::table("sourcery_reactors")
+            .filter(col("reactor").eq("mail"))
+            .update(values! { started_at: Timestamp::now().checked_sub(48.hours())? })
+            .await?;
+        poller.lease_at(Instant::now(), Duration::ZERO).await?;
+        let sent = statements();
+        // The first turn of a slot can be a build, and there is none.
+        slot(&app, 0).await;
+        slot(&app, 0).await;
+        let sent = std::mem::take(&mut *sent.lock().unwrap());
+        let sent: Vec<_> = sent
+            .iter()
+            .map(|sql| sql.to_ascii_lowercase().replace(['`', '"'], ""))
+            .collect();
+        let count = |start: &str, table: &str| {
+            sent.iter()
+                .filter(|sql| sql.starts_with(start) && sql.contains(table))
+                .count()
+        };
+        assert_eq!(count("insert into sourcery_reactions", ""), 1, "{sent:#?}");
+        assert_eq!(count("select", "from sourcery_reactors"), 1, "{sent:#?}");
+        let moves = "update sourcery_checkpoints set position";
+        assert_eq!(count(moves, "projector in ("), 1, "{sent:#?}");
+
+        let written: Vec<(String, i64)> = db::table("sourcery_reactions")
+            .select(["reactor", "position"])
+            .order_by("reactor")
+            .order_by("position")
+            .get()
+            .await?;
+        let mail = [1, 2, 3, 4].map(|position| ("mail".to_owned(), position));
+        let ship = [1, 3, 4].map(|position| ("ship".to_owned(), position));
+        assert_eq!(written, [&mail[..], &ship[..]].concat());
         Ok(())
     })
     .await;

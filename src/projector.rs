@@ -1,6 +1,6 @@
 pub use inventory;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
@@ -1203,9 +1203,13 @@ impl Reactions {
     }
 
     async fn insert(self) -> laravel::Result<()> {
-        order::migrated(db::table(REACTIONS).insert(self.rows).await)?;
-        Ok(())
+        insert_reactions(self.rows).await
     }
+}
+
+async fn insert_reactions(rows: Vec<Values>) -> laravel::Result<()> {
+    order::migrated(db::table(REACTIONS).insert(rows).await)?;
+    Ok(())
 }
 
 async fn started_at(reactor: &str) -> laravel::Result<Option<Timestamp>> {
@@ -1239,14 +1243,7 @@ async fn move_to(
     goes_live: bool,
     replays: bool,
 ) -> laravel::Result<()> {
-    let mut checkpoint = values! {
-        position: position,
-        event_id: event,
-        attempts: 0_i32,
-        last_error: None::<String>,
-        next_attempt_at: None::<i64>,
-        stopped: false,
-    };
+    let mut checkpoint = moved_to(position, event);
     if replays {
         checkpoint = checkpoint.set("revision", projector.revision);
     }
@@ -1261,6 +1258,201 @@ async fn move_to(
         .update(checkpoint)
         .await?;
     Ok(())
+}
+
+fn moved_to(position: i64, event: Option<Uuid>) -> Values {
+    values! {
+        position: position,
+        event_id: event,
+        attempts: 0_i32,
+        last_error: None::<String>,
+        next_attempt_at: None::<i64>,
+        stopped: false,
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Together {
+    pub(crate) group: Vec<&'static str>,
+    pub(crate) slow: Vec<&'static str>,
+}
+
+pub(crate) async fn run_together(
+    mut projectors: Vec<&'static Projector>,
+    each: Duration,
+    quick: Duration,
+    together: &mut Together,
+) -> laravel::Result<Ended> {
+    let tenant = Tenant::current(Work::Order)?;
+    let tenant = tenant.as_str();
+    let started = Instant::now();
+    loop {
+        stop::unless_stopped()?;
+        together.group.clear();
+        if projectors.len() < 2 {
+            return Ok(Ended::Done);
+        }
+        let goes_on = db::transaction(async |_| {
+            Box::pin(round_together(tenant, &projectors, quick, together)).await
+        })
+        .await?;
+        if !goes_on {
+            return Ok(Ended::Done);
+        }
+        if started.elapsed() >= each * u32::try_from(together.group.len())? {
+            return Ok(Ended::Limits);
+        }
+        projectors.retain(|projector| {
+            together.group.contains(&projector.name) && !together.slow.contains(&projector.name)
+        });
+    }
+}
+
+async fn round_together(
+    tenant: &str,
+    projectors: &[&'static Projector],
+    quick: Duration,
+    together: &mut Together,
+) -> laravel::Result<bool> {
+    order::first_of_round().await?;
+    let Some(((position, event), mut group)) = largest_group(tenant, projectors).await? else {
+        return Ok(false);
+    };
+    stop::at_checkpoint(position, 0);
+    let limit = LIMITS.events();
+    let Some(events) = order::read_past(tenant, position, event, limit).await? else {
+        return Ok(false);
+    };
+    if events.is_empty() {
+        together.group = names_of(&group);
+        return Ok(false);
+    }
+    let ready: Vec<&str> = group
+        .iter()
+        .filter(|(_, marks)| *marks == Marks::Count)
+        .map(|(projector, _)| projector.name)
+        .collect();
+    let marked = gate::marked_of_each(tenant, &ready, events.iter().map(|event| event.id)).await?;
+    let is_marked =
+        |projector: &Projector, id: Uuid| marked.contains(&(projector.name.to_owned(), id));
+    group.retain(|(projector, _)| {
+        !projector.sync || events.iter().all(|event| is_marked(projector, event.id))
+    });
+    if group.len() < 2 {
+        return Ok(false);
+    }
+    together.group = names_of(&group);
+    let mut reactions = reactions_of_each(&group).await?;
+    let mut goes_on = u64::try_from(events.len())? == limit;
+    let mut last = position;
+    let mut last_event = event;
+    let mut skipped = Vec::new();
+    let first = Instant::now();
+    for ordered in events {
+        if last > position && first.elapsed() >= quick {
+            goes_on = true;
+            break;
+        }
+        (last, last_event) = (ordered.position, Some(ordered.id));
+        for (projector, _) in &group {
+            if is_marked(projector, ordered.id) {
+                skipped.push(ordered.id);
+            } else if let Some(reactions) = reactions.get_mut(projector.name) {
+                reactions.add(projector, tenant, &ordered)?;
+            } else {
+                stop::at_handler(projector.name, ordered.position)?;
+                let began = Instant::now();
+                let done = handle(projector, tenant, ordered.clone()).await;
+                if began.elapsed() >= quick {
+                    together.slow.push(projector.name);
+                }
+                done?;
+                stop::unless_stopped()?;
+            }
+        }
+    }
+    stop::after_the_handlers();
+    let rows = reactions.into_values().flat_map(|of| of.rows).collect();
+    insert_reactions(rows).await?;
+    gate::unmark_of_each(tenant, &ready, skipped).await?;
+    db::table(CHECKPOINTS)
+        .filter(col(COLUMN).eq(tenant) & col("projector").is_in(together.group.iter().copied()))
+        .update(moved_to(last, last_event))
+        .await?;
+    Hold::default().last(tenant, Work::Order, false).await?;
+    Ok(goes_on)
+}
+
+type Group = ((i64, Option<Uuid>), Vec<(&'static Projector, Marks)>);
+
+async fn largest_group(
+    tenant: &str,
+    projectors: &[&'static Projector],
+) -> laravel::Result<Option<Group>> {
+    let names = projectors.iter().map(|projector| projector.name);
+    let rows: Vec<(String, i64, Option<Uuid>, Option<i32>)> = db::table(CHECKPOINTS)
+        .select(["projector", "position", "event_id", "revision"])
+        .filter(col(COLUMN).eq(tenant) & col("projector").is_in(names))
+        .filter(
+            col("attempts").eq(0_i32)
+                & col("stopped").eq(false)
+                & col("next_attempt_at").is_null()
+                & col("building_since").is_null(),
+        )
+        .order_by("projector")
+        .skip_locked()
+        .get()
+        .await?;
+    let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for projector in projectors {
+        let row = rows.iter().find(|(name, ..)| name == projector.name);
+        if let Some((_, position, event, revision)) = row
+            && let Some(marks) = shares(projector, *revision)
+        {
+            let group = groups.entry((*position, *event)).or_default();
+            group.push((*projector, marks));
+        }
+    }
+    let largest = groups.into_iter().max_by_key(|(_, group)| group.len());
+    Ok(largest.filter(|(_, group)| group.len() > 1))
+}
+
+fn names_of(group: &[(&'static Projector, Marks)]) -> Vec<&'static str> {
+    group.iter().map(|(projector, _)| projector.name).collect()
+}
+
+fn shares(projector: &Projector, stored: Option<i32>) -> Option<Marks> {
+    let (marks, revision) = readiness(stored);
+    let is_ready = marks == Marks::Count || !projector.sync;
+    (revision == projector.revision && is_ready).then_some(marks)
+}
+
+async fn reactions_of_each(
+    group: &[(&'static Projector, Marks)],
+) -> laravel::Result<HashMap<&'static str, Reactions>> {
+    let reactors: Vec<_> = group
+        .iter()
+        .filter_map(|(projector, _)| Some((projector.name, projector.reacts?)))
+        .collect();
+    if reactors.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let started: Vec<(String, Timestamp)> = db::table(REACTORS)
+        .select(["reactor", "started_at"])
+        .filter(col("reactor").is_in(reactors.iter().map(|(name, _)| *name)))
+        .use_write_connection()
+        .get()
+        .await?;
+    let of_each = reactors.into_iter().map(|(name, names)| {
+        let started_at = started.iter().find(|(reactor, _)| reactor == name);
+        let reactions = Reactions {
+            names,
+            started_at: started_at.map(|(_, at)| *at),
+            rows: Vec::new(),
+        };
+        (name, reactions)
+    });
+    Ok(of_each.collect())
 }
 
 fn positioned(ordered: &Ordered) -> Option<i64> {

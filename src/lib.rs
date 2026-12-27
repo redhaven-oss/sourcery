@@ -312,6 +312,10 @@
 //! one writer at a time writes the database's file, and each transaction starts as a writer. So a
 //! round waits for an append or a step, and each of them waits for a round.
 //!
+//! In the background, the projectors of a tenant that are at the same event can share one round,
+//! and commit together. When one fails, none of them commits, and each runs again in a round of its
+//! own. So a handler can run more than once for an event, and does nothing outside the database.
+//!
 //! On PostgreSQL, MySQL, and MariaDB, a visit runs its handlers on its slot: a pool of one
 //! connection. A task that a handler starts with `laravel::task::background` or
 //! `laravel::task::spawn` runs on that pool too:

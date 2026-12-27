@@ -30,6 +30,9 @@ pub struct Times {
     pub hung: Duration,
     /// When a round of the part takes no more events, from the part's start.
     pub batch: Duration,
+    /// When a round that projectors share takes no more events, from its first one. A projector
+    /// whose handler takes that long on one event runs alone for a minute.
+    pub shared: Duration,
     /// The least time between two reports of one projector and cause, and the least time that a
     /// signal waits before the visits lag.
     pub minute: Duration,
@@ -48,6 +51,7 @@ pub(crate) const TIMES: Times = Times {
     kill: Duration::from_secs(25),
     hung: Duration::from_secs(5),
     batch: Duration::from_secs(10),
+    shared: Duration::from_millis(250),
     minute: Duration::from_mins(1),
     hour: Duration::from_hours(1),
     pause: Duration::from_secs(10),
@@ -313,6 +317,21 @@ pub(crate) fn at_event(position: i64) {
     at_work(|part| part.event = Some(position));
 }
 
+pub(crate) fn at_handler(projector: &'static str, position: i64) -> laravel::Result<()> {
+    at_work(|part| {
+        if !part.stopped() {
+            part.projector = Some(projector);
+            part.event = Some(position);
+            part.started = Instant::now();
+        }
+    });
+    unless_stopped()
+}
+
+pub(crate) fn after_the_handlers() {
+    at_work(|part| part.projector = None);
+}
+
 pub(crate) fn takes_no_more_events() -> bool {
     at_work(|part| part.started.elapsed() >= part.times.batch).unwrap_or(false)
 }
@@ -438,6 +457,7 @@ mod tests {
         assert_eq!((TIMES.cancel, TIMES.answer), (S(20), S(1)));
         assert_eq!((TIMES.kill, TIMES.kill + TIMES.hung), (S(25), S(30)));
         assert_eq!((TIMES.batch, TIMES.reply), (S(10), S(5)));
+        assert_eq!(TIMES.shared, Duration::from_millis(250));
         assert_eq!((TIMES.minute, TIMES.hour), (S(60), S(3_600)));
         assert_eq!(TIMES.pause, S(10));
     }
