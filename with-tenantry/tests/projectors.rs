@@ -454,48 +454,6 @@ async fn first_run_during_the_delete() -> laravel::Result<(laravel::Result<Ran>,
     Ok((ran, waited))
 }
 
-/// Waits until a transaction of the database waits for a lock of a row of `table`. The test fails
-/// when the delete `delete` ends first.
-async fn until_a_transaction_waits(
-    delete: &tokio::task::JoinHandle<laravel::Result<()>>,
-    table: &str,
-) -> laravel::Result<()> {
-    for _ in 0..1_000 {
-        if waits(table).await? {
-            return Ok(());
-        }
-        assert!(!delete.is_finished(), "the delete waits for no lock");
-        laravel::task::sleep(Duration::from_millis(1)).await;
-    }
-    panic!("no transaction waits for a lock");
-}
-
-async fn waits(table: &str) -> laravel::Result<bool> {
-    let connection = db::default_connection()?;
-    if connection.driver() == Driver::Postgres {
-        let sql = "SELECT CAST(query AS TEXT) FROM pg_stat_activity \
-                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
-        let waiting = connection.query(sql).select_as::<String>().await?;
-        return Ok(waiting.iter().any(|query| query.contains(table)));
-    }
-    let status: Vec<(String, String, String)> = connection
-        .query("SHOW ENGINE INNODB STATUS")
-        .select_as()
-        .await?;
-    let database = connection
-        .query("SELECT CAST(DATABASE() AS CHAR)")
-        .scalar::<String>()
-        .await?
-        .unwrap_or_default();
-    let ours = format!("`{database}`.");
-    Ok(status.iter().any(|(.., status)| {
-        let transactions = status.split("\nTRANSACTIONS\n").nth(1).unwrap_or_default();
-        transactions.split("---TRANSACTION").any(|transaction| {
-            transaction.contains("LOCK WAIT") && transaction.contains(&format!("{ours}`{table}`"))
-        })
-    }))
-}
-
 #[laravel::test]
 async fn a_run_works_for_the_tenant_of_its_scope_and_nothing_outside_a_scope() {
     for mode in MODES {
