@@ -6,6 +6,7 @@ use laravel::db::{self, Values, col};
 use crate::error::Error;
 
 pub(crate) const POLLER: &str = "sourcery_poller";
+const SHARES_THE_VISITS: &str = "0.7-";
 const SILENCE: Duration = Duration::from_secs(60);
 const VALIDITY: Duration = Duration::from_secs(5);
 const TAKEOVER: Duration = Duration::from_secs(20);
@@ -37,6 +38,10 @@ pub(crate) enum Step {
     Wait,
 }
 
+pub(crate) fn name() -> String {
+    format!("{SHARES_THE_VISITS}{}", laravel::str::uuid().simple())
+}
+
 impl Lease {
     pub(crate) const fn of(me: String) -> Self {
         Self {
@@ -56,6 +61,12 @@ impl Lease {
 
     pub(crate) fn valid(&self, now: Instant) -> bool {
         self.valid_until.is_some_and(|until| now < until)
+    }
+
+    pub(crate) fn leaves_visits_to_workers(&self) -> bool {
+        self.seen.as_ref().is_some_and(|seen| {
+            seen.holder.is_empty() || seen.holder.starts_with(SHARES_THE_VISITS)
+        })
     }
 
     pub(crate) fn plan(&mut self, now: Instant, stamp: Option<Instant>) -> Plan {
@@ -389,6 +400,23 @@ mod tests {
         assert!(lease.taken(start, 1));
         assert_eq!(lease.plan(start, None), Plan::Look { lapsed: true });
         assert!(!lease.holds());
+    }
+
+    #[test]
+    fn a_worker_visits_beside_a_free_lease_or_a_holder_that_shares_and_not_beside_an_older_one() {
+        let now = Instant::now();
+        let mut lease = lease();
+        assert!(!lease.leaves_visits_to_workers(), "before the first look");
+        let mut beside = |holder: String| {
+            lease.standby(now, S(0), holder, 1);
+            lease.leaves_visits_to_workers()
+        };
+        assert!(beside(String::new()));
+        assert!(!beside(laravel::str::uuid().to_string()));
+        assert!(beside(name()));
+        assert_eq!(name().len(), 36, "the column `holder` has 36 characters");
+        lease.lose();
+        assert!(!lease.leaves_visits_to_workers(), "until the next look");
     }
 
     #[test]

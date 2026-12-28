@@ -128,9 +128,7 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// - More workers don't speed up one tenant.
 /// - When a worker dies, its tenants wait up to 30 seconds.
 /// - Before 0.7, only one `sourcery:work` visited, and the others were spares. Now each one visits.
-/// - While a process of an earlier version holds the lease, a change that comes during a visit of a
-///   worker can wait until 30 seconds after the visit began, or for the wait of the tenant's last
-///   failure, if that is longer.
+/// - While a process of an earlier version holds the lease, the other workers wait as spares.
 ///
 /// A projector that is more than 200 events behind when it is new for a tenant, or replays, is
 /// building there. A visit of the tenant leaves it out, and the builder of the lease's holder runs
@@ -623,7 +621,7 @@ enum Work {
 impl Poller {
     fn started() -> Self {
         Self(Arc::new(Shared {
-            lease: Mutex::new(Lease::of(laravel::str::uuid().to_string())),
+            lease: Mutex::new(Lease::of(lease::name())),
             queue: Mutex::new(Queue::default()),
             builder: Mutex::new(Builder::default()),
             filled: Notify::new(),
@@ -830,7 +828,9 @@ impl Poller {
     }
 
     fn works(&self) -> bool {
-        self.queue().order_of_a_worker.is_some() && !self.hangs()
+        self.queue().order_of_a_worker.is_some()
+            && !self.hangs()
+            && self.lease().leaves_visits_to_workers()
     }
 
     /// Whether this poller holds the lease, valid or not.
@@ -949,6 +949,7 @@ impl Poller {
             } else if self.works() {
                 self.queue().turn(now)
             } else {
+                self.queue().polled = None;
                 Turn::Wait
             };
             match turn {

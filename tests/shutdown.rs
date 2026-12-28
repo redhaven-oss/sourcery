@@ -131,10 +131,14 @@ fn the_visit_in_progress_ends_before_the_shutdown_releases_the_lease() {
 
                 append().await?;
                 db::table("sourcery_poller")
-                    .update(values! { holder: "another", beat: 1_i64 })
+                    .update(values! { holder: "0.7-another", beat: 1_i64 })
                     .await?;
                 let (mut child, started) = visiting(&deployment).await?;
-                assert_eq!(holder().await?, "another", "it visits without the lease");
+                assert_eq!(
+                    holder().await?,
+                    "0.7-another",
+                    "it visits without the lease"
+                );
                 interrupt(&child)?;
                 assert!(child.0.wait()?.success(), "the child stops with success");
                 assert_eq!(position().await?, Some(2), "the visit in progress ended");

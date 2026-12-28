@@ -981,7 +981,7 @@ async fn a_lock_wait_past_its_timeout_is_reported_with_its_cause_when_the_lease_
             ];
             assert_eq!(reports(&texts), [""; 0]);
             db::table("sourcery_poller")
-                .update(values! { holder: "another" })
+                .update(values! { holder: "0.7-another" })
                 .await?;
             poller.lease_at(Instant::now(), Duration::ZERO).await?;
             assert!(!poller.holds());

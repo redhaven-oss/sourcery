@@ -272,7 +272,7 @@ async fn a_worker_that_loses_the_lease_goes_on_with_its_visits() {
         }
         slot(&app, 0).await;
         db::table("sourcery_poller")
-            .update(values! { holder: "another" })
+            .update(values! { holder: "0.7-another" })
             .await?;
         poller.lease_at(Instant::now(), Duration::ZERO).await?;
         assert!(!poller.holds());
@@ -360,20 +360,68 @@ async fn two_visits_of_one_tenant_at_once_project_each_event_once_in_order() {
     .await;
 }
 
+/// The name of a holder of 0.6: a plain UUID.
+const OLDER: &str = "0b9f4b8e-52c5-4b7a-9d53-7f0d1c2a3e4f";
+
+async fn held_by(holder: &str) -> laravel::Result<()> {
+    db::table("sourcery_poller")
+        .update(values! { holder: holder })
+        .await?;
+    Ok(())
+}
+
+/// A lease tick of `app`, for a process that never takes a free lease in the test.
+async fn look(app: &Application) -> laravel::Result<()> {
+    let poller = poller(app).await;
+    poller
+        .lease_at(Instant::now(), Duration::from_mins(1))
+        .await
+}
+
 #[laravel::test]
-async fn beside_a_holder_of_0_6_a_change_waits_for_the_continuation_at_most() {
+async fn beside_an_older_holder_a_worker_is_a_spare_until_the_lease_is_free_or_held_by_0_7() {
+    processes("workers_spare", async |[worker]| {
+        if driver() == Driver::Sqlite {
+            return Ok(());
+        }
+        held_by(OLDER).await?;
+        work(&worker).await?;
+        let statements = common::statements();
+        for (tenant, holder) in [("spare_1", ""), ("spare_2", "0.7-another")] {
+            append(tenant).await?;
+            statements.lock().unwrap().clear();
+            slot(&worker, 0).await;
+            let mut sent = std::mem::take(&mut *statements.lock().unwrap());
+            sent.retain(|sql| sql.contains("sourcery_signals"));
+            assert_eq!(sent, [""; 0], "a spare neither polls nor visits");
+
+            held_by(holder).await?;
+            look(&worker).await?;
+            slot(&worker, 0).await;
+            assert_eq!(both_did(tenant).await?, [1], "the holder is `{holder}`");
+            held_by(OLDER).await?;
+            look(&worker).await?;
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn an_older_process_that_takes_the_lease_during_a_visit_delays_a_change_by_the_continuation_at_most()
+ {
     processes("workers_older", async |[worker]| {
         if driver() == Driver::Sqlite {
             return Ok(());
         }
-        db::table("sourcery_poller")
-            .update(values! { holder: "a process of 0.6" })
-            .await?;
+        held_by("0.7-another").await?;
         work(&worker).await?;
         let gate = gate("older");
         append("older").await?;
         let visit = visit_in_progress(&worker, &gate).await;
         append("older").await?;
+        held_by(OLDER).await?;
+        look(&worker).await?;
 
         let rows: Vec<(i64, i64, i32)> = db::table("sourcery_signals")
             .select(["id", "not_before", "attempts"])
@@ -404,6 +452,8 @@ async fn beside_a_holder_of_0_6_a_change_waits_for_the_continuation_at_most() {
             "the copy of 0.6 waits as long as the continuation did"
         );
         time_passes().await?;
+        held_by("0.7-another").await?;
+        look(&worker).await?;
         slot(&worker, 0).await;
         assert_eq!(both_did("older").await?, [1, 2]);
         assert_eq!(signals("older").await?, []);

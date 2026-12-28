@@ -315,7 +315,7 @@ assert_eq!(db::table("orders").count().await?, 1);
   - The visits of all workers add up, and each uses a database connection. A web server or a queue worker that leads runs projectors too.
   - More workers don't speed up one tenant.
   - When a worker dies, its tenants wait up to 30 seconds.
-  - Before 0.7, only one `sourcery:work` ran projectors, and the others were spares. If you run several, you now have several workers.
+  - Before 0.7, only one `sourcery:work` ran projectors, and the others were spares. If you run several, you now have several workers. While a process of an earlier version leads, the others wait as spares.
 - The reactors run on the queue workers, so run `laravel queue:work`. Restart the workers when you deploy a new reactor.
 - `SOURCERY_VISITS` sets how many tenants run at once in a process: 8 by default. On SQLite, one runs at a time. Keep 8 when the database is near. When it is in another zone or region, try 16 to 32. Each visit uses a database connection, and too many near the database slow the saves. More visits do nothing for one tenant.
 - Sourcery reports what needs you through `laravel::report`, and each report names its fix: a projector that failed 10 times and stopped, a handler that runs too long, projections that fall behind, no process that runs the projectors, and no queue worker that runs the reactors.
