@@ -486,6 +486,45 @@ async fn a_poll_leaves_out_each_signal_of_a_tenant_that_waits_so_a_page_of_them_
     .await;
 }
 
+#[laravel::test]
+async fn on_mysql_and_mariadb_a_poll_scans_no_table_for_the_tenants_that_wait() {
+    processes("workers_plan", async |[holder]| {
+        if !matches!(driver(), Driver::MySql | Driver::MariaDb) {
+            return Ok(());
+        }
+        add_signals("fails", 1, clock().await? + 60_000, 3).await;
+        for tenant in 0..2_000 {
+            add_signals(&format!("due_{tenant}"), 1, 0, 0).await;
+        }
+        let connection = db::default_connection()?;
+        connection
+            .query("ANALYZE TABLE sourcery_signals")
+            .select()
+            .await?;
+        let statements = common::statements();
+        lead(&holder).await?;
+        slot(&holder, 0).await;
+        let mut polls = std::mem::take(&mut *statements.lock().unwrap());
+        polls.retain(|sql| sql.contains("not in (select"));
+        assert!(
+            polls.len() >= 2,
+            "each poll reads what is due, twice: {polls:?}"
+        );
+        for sql in polls {
+            let (until, limit) = sql.rsplit_once("+ ?").expect("the end of the waits");
+            let sql = format!("EXPLAIN FORMAT=JSON {until}+ 300000{limit}").replace('?', "0");
+            let plan: Vec<(String,)> = connection.query(db::AssertSqlSafe(sql)).select_as().await?;
+            let plan = &plan[0].0;
+            assert!(
+                !plan.contains(r#""access_type": "ALL""#),
+                "`FORCE INDEX` keeps the subquery on the index: {plan}"
+            );
+        }
+        Ok(())
+    })
+    .await;
+}
+
 /// Fails each insert into `sourcery_signals` as a deadlock, `times` times. SQLite has no deadlock:
 /// there, it fails as busy.
 async fn deadlocks() -> Arc<AtomicUsize> {

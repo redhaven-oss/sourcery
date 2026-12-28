@@ -87,30 +87,32 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// seconds goes to another process. A process that stops waits for its visits in progress, then
 /// releases its lease, and the next takes it within a few seconds. The server waits 6 seconds for a
 /// free lease, a queue worker 3, and `sourcery:work` none, so the first that is up takes it. Other
-/// commands never poll. An append checks the lease in the background, once a minute at most, and reports
-/// [`Error::NoPoller`] when no process renewed it for 60 seconds.
+/// commands never poll. An append checks the lease in the background, once a minute at most, and
+/// reports [`Error::NoPoller`] when no process renewed it for 60 seconds.
 ///
 /// A process visits each tenant whose signal is due, one visit at a time for each tenant. A visit
 /// first replaces the tenant's signals with one that is due in 30 seconds or more. While that time
-/// is ahead, no process visits the tenant. The end of the visit deletes that signal. So the tenant of
-/// a process that died is visited again within about 30 seconds, or after the wait of its last
-/// failure, if that is longer. A visit that lasts longer than that can run beside a second one of its
-/// tenant. The locks of the rounds keep each event projected once and in order. A visit runs the step that gives the tenant's new events their positions, then each projector, in the
-/// order of their stored names, for 2 seconds at most. Each part gets its share of the 2 seconds,
-/// and 100 milliseconds at least. The projectors of a tenant that are at the same event share one
-/// round and one commit. When that round fails, the visit runs each of them in a round of its own.
-/// A visit that leaves work signals the tenant again. When a signal
-/// that is due waits a minute for its visit, the holder reports [`Error::VisitsLagging`], again
-/// each hour while it lasts.
+/// is ahead, no process visits the tenant. The end of the visit deletes that signal. So the tenant
+/// of a process that died is visited again within about 30 seconds, or after the wait of its last
+/// failure, if that is longer. A visit that lasts longer than that can run beside a second one of
+/// its tenant. The locks of the rounds keep each event projected once and in order. A visit runs
+/// the step that gives the tenant's new events their positions, then each projector, in the order
+/// of their stored names, for 2 seconds at most. Each part gets its share of the 2 seconds, and 100
+/// milliseconds at least. The projectors of a tenant that are at the same event share one round and
+/// one commit. When that round fails, the visit runs each of them in a round of its own. A visit
+/// that leaves work signals the tenant again. When a signal that is due waits a minute for its
+/// visit, the holder reports [`Error::VisitsLagging`], again each hour while it lasts.
 ///
-/// `SOURCERY_VISITS` sets how many visits a process runs at once, in slots: 8 by default. On SQLite, one runs
-/// at a time, on the application's connection. Elsewhere, each slot has a connection of its own,
-/// `sourcery_visit_<n>_<k>`, with lock waits of 10 seconds at most. On MySQL and MariaDB it runs at
-/// READ COMMITTED, unless the binary log is in statement format: then it keeps REPEATABLE READ. Each round on MySQL and MariaDB reads its session's lock wait first: a value other than 10
-/// seconds means a proxy that shares server sessions between clients, and fails the visit. A slot
-/// runs its visits on a thread of its own, on the application's runtime. The same thread waits for
-/// the slot's connection, so an answer of the database wakes no other thread. Each visit
-/// runs in a new context of the application, so a `laravel::once` of a handler lasts one visit.
+/// `SOURCERY_VISITS` sets how many visits a process runs at once, in slots: 8 by default. On
+/// SQLite, one runs at a time, on the application's connection. Elsewhere, each slot has a
+/// connection of its own, `sourcery_visit_<n>_<k>`, with lock waits of 10 seconds at most. On MySQL
+/// and MariaDB it runs at READ COMMITTED, unless the binary log is in statement format: then it
+/// keeps REPEATABLE READ. Each round on MySQL and MariaDB reads its session's lock wait first: a
+/// value other than 10 seconds means a proxy that shares server sessions between clients, and fails
+/// the visit. A slot runs its visits on a thread of its own, on the application's runtime. The same
+/// thread waits for the slot's connection, so an answer of the database wakes no other thread. Each
+/// visit runs in a new context of the application, so a `laravel::once` of a handler lasts one
+/// visit.
 ///
 /// Keep the 8 visits when the database is near. When it is in another zone or region, try 16 to 32.
 /// Each visit uses a database connection. Too many visits near the database slow the appends. More
@@ -131,7 +133,8 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 ///   failure, if that is longer.
 ///
 /// A projector that is more than 200 events behind when it is new for a tenant, or replays, is
-/// building there. A visit of the tenant leaves it out, and the builder of the lease's holder runs it:
+/// building there. A visit of the tenant leaves it out, and the builder of the lease's holder runs
+/// it:
 ///
 /// - When a process takes the lease, the builder looks for each tenant with events that has no
 ///   checkpoint of a projector, or one of a lower revision, and builds it, also when it has few
@@ -174,14 +177,15 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// Each minute at most, each process reports [`Error::RoundStopped`] for its rounds of a projector
 /// that ended in a lock wait, sat idle, or ran 20 seconds.
 ///
-/// It adds four commands. `sourcery:work` is a worker: it visits tenants until it is stopped. `sourcery:restart <projector>
-/// [tenant]` enters the tenant through the tenancy package, clears the failure and the stop of the
-/// projector's checkpoint there, and signals the tenant, so that the next visit runs the projector.
-/// Without a tenant, it restarts the projector for no tenant. `sourcery:replay <projector>
-/// [--tenant=<id>]` asks for a replay of the projector for the tenant, or for each tenant that has a
-/// checkpoint, and the builder runs it, as the [crate docs](crate#replay) say. `sourcery:erase
-/// <person> --tenant=<id>` erases a person of the tenant, as
-/// [`personal::erase`](crate::personal::erase) does. With a tenancy package, it needs `--tenant`.
+/// It adds four commands. `sourcery:work` is a worker: it visits tenants until it is stopped.
+/// `sourcery:restart <projector> [tenant]` enters the tenant through the tenancy package, clears
+/// the failure and the stop of the projector's checkpoint there, and signals the tenant, so that
+/// the next visit runs the projector. Without a tenant, it restarts the projector for no tenant.
+/// `sourcery:replay <projector> [--tenant=<id>]` asks for a replay of the projector for the tenant,
+/// or for each tenant that has a checkpoint, and the builder runs it, as the [crate
+/// docs](crate#replay) say. `sourcery:erase <person> --tenant=<id>` erases a person of the tenant,
+/// as [`personal::erase`](crate::personal::erase) does. With a tenancy package, it needs
+/// `--tenant`.
 pub struct SourceryServiceProvider;
 
 impl ServiceProvider for SourceryServiceProvider {
@@ -883,10 +887,10 @@ impl Poller {
     }
 
     /// The body of `sourcery:work`: from now on, the ticks of this process visit tenants, with the
-    /// lease or without it. On `SQLite`, only the holder of the lease visits. It takes a free lease at
-    /// once, as a process that waits for none, and returns when `shutdown` is done. The ticks renew
-    /// the lease and run the visits in between. The process then waits for the visits in progress, and the lease tick of its
-    /// shutdown releases the lease.
+    /// lease or without it. On `SQLite`, only the holder of the lease visits. It takes a free lease
+    /// at once, as a process that waits for none, and returns when `shutdown` is done. The ticks
+    /// renew the lease and run the visits in between. The process then waits for the visits in
+    /// progress, and the lease tick of its shutdown releases the lease.
     ///
     /// # Errors
     ///
