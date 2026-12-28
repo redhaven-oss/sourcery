@@ -639,6 +639,17 @@ async fn skips_the_projector_and_the_lease(
         .lease_at(Instant::now() + HOUR, Duration::ZERO)
         .await?;
     assert!(!poller.holds(), "it takes no lease while the thread lives");
+
+    append("stop_waits", 1).await?;
+    bounded(
+        "a tick of the process of `sourcery:work`",
+        "a process with a hung slot waits for a tenant",
+        app.tick("sourcery:slot:1"),
+    )
+    .await?;
+    let started = started_by("b_next", "stop_waits");
+    assert_eq!(started, [0; 0], "without the lease, it visits no tenant");
+    assert_eq!(signals("stop_waits").await?, [(0, 0)]);
     Ok(())
 }
 
@@ -678,6 +689,7 @@ async fn a_handler_that_never_returns_stops_its_projector_and_gives_the_lease_aw
                 times.hung = MS(300);
             })
             .await;
+            poller.work(std::future::ready(())).await?;
             let failures = fail_records(2);
             let watchdog = watch(&poller);
             let hanging = laravel::task::spawn({
@@ -694,7 +706,7 @@ async fn a_handler_that_never_returns_stops_its_projector_and_gives_the_lease_aw
                 "at the event after position 0, after 1 attempts",
                 "on the event at position 1: it blocks, or it never yields to the runtime",
                 "runs `a_work` for no tenant while that thread lives",
-                "gave the poller's lease to another process",
+                "left its visits and the poller's lease to another process",
                 "run `sourcery:restart a_work stop_hangs`",
             ] {
                 assert!(report.contains(text), "{text}: {report}");
@@ -969,7 +981,7 @@ async fn a_lock_wait_past_its_timeout_is_reported_with_its_cause_when_the_lease_
             ];
             assert_eq!(reports(&texts), [""; 0]);
             db::table("sourcery_poller")
-                .update(values! { holder: "another" })
+                .update(values! { holder: "0.7-another" })
                 .await?;
             poller.lease_at(Instant::now(), Duration::ZERO).await?;
             assert!(!poller.holds());

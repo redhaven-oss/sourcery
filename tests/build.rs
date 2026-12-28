@@ -796,7 +796,7 @@ async fn the_next_holder_of_the_lease_goes_on_with_the_build_and_the_last_one_en
         assert!(is_live_at("a", 3).await?);
 
         db::table("sourcery_poller")
-            .update(values! { holder: "another" })
+            .update(values! { holder: "0.7-another" })
             .await?;
         first.lease_at(Instant::now(), Duration::ZERO).await?;
         assert!(!first.holds());

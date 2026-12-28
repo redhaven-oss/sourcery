@@ -1,5 +1,6 @@
 //! The order of the shutdown of `sourcery:work`, in a process of its own: the visits in progress
-//! end first, and then the shutdown's lease tick releases the lease. Only a process runs its ticks
+//! end first, and then the shutdown's lease tick releases the lease. So do those of a process without
+//! the lease. Only a process runs its ticks
 //! and its shutdown, so this test runs the command in a child process of its own binary.
 
 mod common;
@@ -8,10 +9,10 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-use common::deployment::Deployment;
+use common::deployment::{Deployment, driver};
 use common::{Order, OrderPlaced, OrderShipped};
 use laravel::config::database::ConnectionConfig;
-use laravel::db::{self, col};
+use laravel::db::{self, Driver, col, values};
 use laravel::foundation::Application;
 use redhaven_sourcery::{EventSet, Recorded, projector, stream};
 
@@ -103,40 +104,10 @@ fn the_visit_in_progress_ends_before_the_shutdown_releases_the_lease() {
         let app = deployment.configure().create();
         deployment
             .run(app.clone(), async || {
-                redhaven_tenant_contract::enter(
-                    redhaven_tenant_contract::Current::Tenant("drain".into()),
-                    async { stream::<Order>("7").execute(|order| order.place(1)).await },
-                )
-                .await?;
-                let started = PathBuf::from(format!(
-                    "{}/shutdown-{}",
-                    env!("CARGO_TARGET_TMPDIR"),
-                    std::process::id()
-                ));
-                drop(std::fs::remove_file(&started));
-                let mut child = Child(
-                    Command::new(std::env::current_exe()?)
-                        .arg("sourcery:work")
-                        .env(CHILD, deployment.url(60_000))
-                        .env(STARTED, &started)
-                        .stdout(Stdio::null())
-                        .spawn()?,
-                );
-
-                let waiting = Instant::now();
-                while !started.exists() {
-                    assert!(
-                        waiting.elapsed() < PATIENCE,
-                        "the child's slot visits the tenant `drain`"
-                    );
-                    laravel::task::sleep(Duration::from_millis(10)).await;
-                }
+                append().await?;
+                let (mut child, started) = visiting(&deployment).await?;
                 assert_ne!(holder().await?, "", "the child holds the lease");
-                let interrupted = Command::new("kill")
-                    .args(["-INT", &child.0.id().to_string()])
-                    .status()?;
-                assert!(interrupted.success());
-
+                interrupt(&child)?;
                 let interrupting = Instant::now();
                 while !holder().await?.is_empty() {
                     assert!(
@@ -154,10 +125,73 @@ fn the_visit_in_progress_ends_before_the_shutdown_releases_the_lease() {
                 );
                 assert!(child.0.wait()?.success(), "the child stops with success");
                 drop(std::fs::remove_file(&started));
+                if driver() == Driver::Sqlite {
+                    return Ok(());
+                }
+
+                append().await?;
+                db::table("sourcery_poller")
+                    .update(values! { holder: "0.7-another", beat: 1_i64 })
+                    .await?;
+                let (mut child, started) = visiting(&deployment).await?;
+                assert_eq!(
+                    holder().await?,
+                    "0.7-another",
+                    "it visits without the lease"
+                );
+                interrupt(&child)?;
+                assert!(child.0.wait()?.success(), "the child stops with success");
+                assert_eq!(position().await?, Some(2), "the visit in progress ended");
+                drop(std::fs::remove_file(&started));
                 Ok(())
             })
             .await;
     });
+}
+
+async fn append() -> laravel::Result<()> {
+    redhaven_tenant_contract::enter(
+        redhaven_tenant_contract::Current::Tenant("drain".into()),
+        async { stream::<Order>("7").execute(|order| order.place(1)).await },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Starts `sourcery:work` in a child, and waits until its visit is in the handler.
+async fn visiting(deployment: &Deployment) -> laravel::Result<(Child, PathBuf)> {
+    let started = PathBuf::from(format!(
+        "{}/shutdown-{}",
+        env!("CARGO_TARGET_TMPDIR"),
+        std::process::id()
+    ));
+    drop(std::fs::remove_file(&started));
+    let child = Child(
+        Command::new(std::env::current_exe()?)
+            .arg("sourcery:work")
+            .env(CHILD, deployment.url(60_000))
+            .env(STARTED, &started)
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+
+    let waiting = Instant::now();
+    while !started.exists() {
+        assert!(
+            waiting.elapsed() < PATIENCE,
+            "the child's slot visits the tenant `drain`"
+        );
+        laravel::task::sleep(Duration::from_millis(10)).await;
+    }
+    Ok((child, started))
+}
+
+fn interrupt(child: &Child) -> laravel::Result<()> {
+    let interrupted = Command::new("kill")
+        .args(["-INT", &child.0.id().to_string()])
+        .status()?;
+    assert!(interrupted.success());
+    Ok(())
 }
 
 async fn holder() -> laravel::Result<String> {
