@@ -823,10 +823,6 @@ impl Poller {
         self.lease().valid(now)
     }
 
-    fn visits(&self, now: Instant) -> bool {
-        self.valid(now) || self.works()
-    }
-
     fn works(&self) -> bool {
         self.queue().order_of_a_worker.is_some()
             && !self.hangs()
@@ -1136,9 +1132,6 @@ impl Poller {
         read: laravel::Result<queue::Read>,
     ) -> laravel::Result<()> {
         let started = Instant::now();
-        if !self.visits(started) {
-            return Ok(());
-        }
         let Claimed::Visit {
             continuation,
             attempts,
