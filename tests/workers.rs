@@ -481,6 +481,10 @@ async fn a_poll_leaves_out_each_signal_of_a_tenant_that_waits_so_a_page_of_them_
                 && (sql.contains("for update") || sql.contains("share"))
         };
         assert_eq!(statements.lock().unwrap().iter().find(locks), None);
+
+        time_passes().await?;
+        slot(&holder, 0).await;
+        assert_eq!(signals("fails").await?, [], "one claim takes each row");
         Ok(())
     })
     .await;
