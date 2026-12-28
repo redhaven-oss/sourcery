@@ -21,7 +21,7 @@ It needs `laravel-rust` 0.7 and Rust 1.99. Its tests run on SQLite, PostgreSQL, 
 ```toml
 [dependencies]
 laravel-rust = { version = "0.7", features = ["database-postgres"] }
-redhaven-sourcery = "0.6"
+redhaven-sourcery = "0.7"
 serde = { version = "1", features = ["derive"] }
 ```
 
@@ -309,9 +309,15 @@ assert_eq!(db::table("orders").count().await?, 1);
 
 ## In production
 
-- The web server and the queue workers run the projectors. One process at a time leads, and another takes over when it stops. An application with neither runs `laravel sourcery:work`.
+- The web server and the queue workers run the projectors. One of them at a time leads, and another takes over when it stops. An application with neither runs `laravel sourcery:work`.
+- Each `laravel sourcery:work` is a worker, and all of them run projectors at once. Start it once for each worker. On SQLite, one works at a time.
+  - Raise `SOURCERY_VISITS` first. More workers are for projectors that need much processor time, and for a faster recovery.
+  - The visits of all workers add up, and each uses a database connection. A web server or a queue worker that leads runs projectors too.
+  - More workers don't speed up one tenant.
+  - When a worker dies, its tenants wait up to 30 seconds.
+  - Before 0.7, only one `sourcery:work` ran projectors, and the others were spares. If you run several, you now have several workers.
 - The reactors run on the queue workers, so run `laravel queue:work`. Restart the workers when you deploy a new reactor.
-- `SOURCERY_VISITS` sets how many tenants run at once: 8 by default. On SQLite, one runs at a time. Keep 8 when the database is near. When it is in another zone or region, try 16 to 32. Each visit uses a database connection, and too many near the database slow the saves. More visits do nothing for one tenant.
+- `SOURCERY_VISITS` sets how many tenants run at once in a process: 8 by default. On SQLite, one runs at a time. Keep 8 when the database is near. When it is in another zone or region, try 16 to 32. Each visit uses a database connection, and too many near the database slow the saves. More visits do nothing for one tenant.
 - Sourcery reports what needs you through `laravel::report`, and each report names its fix: a projector that failed 10 times and stopped, a handler that runs too long, projections that fall behind, no process that runs the projectors, and no queue worker that runs the reactors.
 - `laravel sourcery:restart` starts a stopped projector again.
 - After a fix of a projector, raise its revision, as in `#[projector(name = "orders", revision = 2, clear = clear_orders)]`. Sourcery then writes its tables again for each tenant, in the background. `clear_orders` deletes the tenant's rows. `laravel sourcery:replay` does the same without a change of the code. Each process must run Sourcery 0.2 before you raise the first revision.
