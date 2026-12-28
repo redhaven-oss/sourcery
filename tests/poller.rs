@@ -627,36 +627,16 @@ async fn of_two_holders_that_read_the_same_signals_one_claims_and_the_other_roll
 }
 
 #[laravel::test]
-async fn a_signal_of_a_tenant_that_backs_off_is_absorbed_and_no_wake_is_lost_with_two_holders() {
-    let deployment = Deployment::new("poller_absorb");
+async fn a_signal_that_comes_after_the_read_of_a_claim_stays() {
+    let deployment = Deployment::new("poller_after_the_read");
     let app = deployment.configure().create();
     deployment
         .run(app.clone(), async || {
-            let later = clock().await? + 60_000;
-            db::table("sourcery_signals")
-                .insert(values! { tenant_id: "", not_before: later, attempts: 3_i32 })
-                .await?;
             stream::<Order>("7").execute(|order| order.place(1)).await?;
-            let (first, second) = (read_signals("").await?, read_signals("").await?);
-
-            assert_eq!(claim(first).await?, Claimed::Absorbed);
-            assert_eq!(
-                signals("").await?,
-                [(later, 3)],
-                "one copy keeps the wait and the attempts"
-            );
-            assert_eq!(claim(second).await?, Claimed::Lost);
-            assert_eq!(signals("").await?, [(later, 3)]);
-
+            let read = read_signals("").await?;
             stream::<Order>("8").execute(|order| order.place(1)).await?;
-            let third = read_signals("").await?;
-            stream::<Order>("9").execute(|order| order.place(1)).await?;
-            assert_eq!(claim(third).await?, Claimed::Absorbed);
-            assert_eq!(
-                signals("").await?,
-                [(0, 0), (later, 3)],
-                "the append after the read keeps its own signal"
-            );
+            assert!(matches!(claim(read).await?, Claimed::Visit { .. }));
+            assert!(matches!(signals("").await?[..], [(0, 0), (1.., 1)]));
             Ok(())
         })
         .await;

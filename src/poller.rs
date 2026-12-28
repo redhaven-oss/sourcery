@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::hash::{BuildHasher, RandomState};
 use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -47,6 +48,7 @@ const BUDGET: Duration = Duration::from_secs(2);
 const FLOOR: Duration = Duration::from_millis(100);
 const SOON_MILLISECONDS: i64 = 1_000;
 const TRAIL: Duration = Duration::from_secs(30);
+const LONG: Duration = Duration::from_secs(15);
 const RESET: Duration = Duration::from_secs(60);
 const SLOT_IDLE: Duration = Duration::from_secs(5);
 const THE_STEP: &str = "the step";
@@ -78,16 +80,22 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// `sourcery_poller`. Run `laravel migrate` after you add it.
 ///
 /// Each append adds a signal to `sourcery_signals`, in its own transaction: a row that says that
-/// the tenant has work. One process at a time polls the signals: the holder of the lease, the one
-/// row of `sourcery_poller`. The holder renews the lease each second. A lease that no holder
-/// renewed for 20 seconds goes to another process. A process that stops waits for its visits in
-/// progress, then releases its lease, and the next takes it within a few seconds. The server waits 6 seconds for a free lease, a queue
-/// worker 3, and `sourcery:work` none, so the first that is up takes it. Other commands never
-/// poll. An append checks the lease in the background, once a minute at most, and reports
+/// the tenant has work. Two kinds of process poll the signals and visit the tenants: each process
+/// that runs `sourcery:work`, and the holder of the lease, the one row of `sourcery_poller`. On
+/// SQLite, only the holder does. The holder alone also runs the builder, queues the reactions, and
+/// reports visits that lag. It renews the lease each second. A lease that no holder renewed for 20
+/// seconds goes to another process. A process that stops waits for its visits in progress, then
+/// releases its lease, and the next takes it within a few seconds. The server waits 6 seconds for a
+/// free lease, a queue worker 3, and `sourcery:work` none, so the first that is up takes it. Other
+/// commands never poll. An append checks the lease in the background, once a minute at most, and reports
 /// [`Error::NoPoller`] when no process renewed it for 60 seconds.
 ///
-/// The holder visits each tenant whose signal is due, one visit at a time for each tenant. A visit
-/// runs the step that gives the tenant's new events their positions, then each projector, in the
+/// A process visits each tenant whose signal is due, one visit at a time for each tenant. A visit
+/// first replaces the tenant's signals with one that is due in 30 seconds or more. While that time
+/// is ahead, no process visits the tenant. The end of the visit deletes that signal. So the tenant of
+/// a process that died is visited again within about 30 seconds, or after the wait of its last
+/// failure, if that is longer. A visit that lasts longer than that can run beside a second one of its
+/// tenant. The locks of the rounds keep each event projected once and in order. A visit runs the step that gives the tenant's new events their positions, then each projector, in the
 /// order of their stored names, for 2 seconds at most. Each part gets its share of the 2 seconds,
 /// and 100 milliseconds at least. The projectors of a tenant that are at the same event share one
 /// round and one commit. When that round fails, the visit runs each of them in a round of its own.
@@ -95,7 +103,7 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// that is due waits a minute for its visit, the holder reports [`Error::VisitsLagging`], again
 /// each hour while it lasts.
 ///
-/// `SOURCERY_VISITS` sets how many visits run at once, in slots: 8 by default. On SQLite, one runs
+/// `SOURCERY_VISITS` sets how many visits a process runs at once, in slots: 8 by default. On SQLite, one runs
 /// at a time, on the application's connection. Elsewhere, each slot has a connection of its own,
 /// `sourcery_visit_<n>_<k>`, with lock waits of 10 seconds at most. On MySQL and MariaDB it runs at
 /// READ COMMITTED, unless the binary log is in statement format: then it keeps REPEATABLE READ. Each round on MySQL and MariaDB reads its session's lock wait first: a value other than 10
@@ -108,8 +116,22 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// Each visit uses a database connection. Too many visits near the database slow the appends. More
 /// visits do nothing for a program with one tenant.
 ///
+/// To run several workers, start `sourcery:work` once for each worker:
+///
+/// - Raise `SOURCERY_VISITS` first. One process can run many visits that wait for the database.
+/// - More workers are for projectors that need much processor time, also on more servers, and for a
+///   faster recovery: the other workers go on while one is down.
+/// - The visits of all workers add up, and each visit uses a database connection.
+/// - A web server or a queue worker that holds the lease visits too.
+/// - More workers don't speed up one tenant.
+/// - When a worker dies, its tenants wait up to 30 seconds.
+/// - Before 0.7, only one `sourcery:work` visited, and the others were spares. Now each one visits.
+/// - While a process of an earlier version holds the lease, a change that comes during a visit of a
+///   worker can wait until 30 seconds after the visit began, or for the wait of the tenant's last
+///   failure, if that is longer.
+///
 /// A projector that is more than 200 events behind when it is new for a tenant, or replays, is
-/// building there. A visit of the tenant leaves it out, and the builder of the holder runs it:
+/// building there. A visit of the tenant leaves it out, and the builder of the lease's holder runs it:
 ///
 /// - When a process takes the lease, the builder looks for each tenant with events that has no
 ///   checkpoint of a projector, or one of a lower revision, and builds it, also when it has few
@@ -137,10 +159,10 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 ///   30 seconds after the visit started.
 /// - A handler that didn't return 5 seconds later is hung. The projector stops for the tenant, and
 ///   Sourcery reports [`Error::ProjectorStopped`], again each hour. While its thread lives, the
-///   process runs the projector for no tenant, and holds no lease. So another process polls. Rust
-///   can't end a thread: restart the process to free it.
+///   process runs the projector for no tenant, visits no tenant, and holds no lease. So another
+///   process has to visit. Rust can't end a thread: restart the process to free it.
 /// - A hard stop of a round that projectors share counts no attempt. The projector whose handler ran
-///   gets rounds of its own for an hour, and its next stop counts.
+///   gets rounds of its own for an hour in that process, and its next stop there counts.
 /// - A cancel or a kill that can't reach the database counts nothing.
 /// - SQLite has no session to cancel or to kill, so only the handler ends. A statement in progress
 ///   runs to its end. A hung round holds the write lock of the file, so its stop is recorded, and
@@ -149,10 +171,10 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// The holder also puts the job of each new reaction on the queue, 500 each second at most, and
 /// the queue workers run them, as the [crate docs](crate#reactors) say.
 ///
-/// Each minute at most, the holder reports [`Error::RoundStopped`] for the rounds of a projector
+/// Each minute at most, each process reports [`Error::RoundStopped`] for its rounds of a projector
 /// that ended in a lock wait, sat idle, or ran 20 seconds.
 ///
-/// It adds four commands. `sourcery:work` polls until it is stopped. `sourcery:restart <projector>
+/// It adds four commands. `sourcery:work` is a worker: it visits tenants until it is stopped. `sourcery:restart <projector>
 /// [tenant]` enters the tenant through the tenancy package, clears the failure and the stop of the
 /// projector's checkpoint there, and signals the tenant, so that the next visit runs the projector.
 /// Without a tenant, it restarts the projector for no tenant. `sourcery:replay <projector>
@@ -551,6 +573,7 @@ struct Owed {
 
 #[derive(Debug, Default)]
 struct Queue {
+    order_of_a_worker: Option<RandomState>,
     tenants: VecDeque<String>,
     queued: HashMap<String, i64>,
     in_flight: HashSet<String>,
@@ -798,6 +821,14 @@ impl Poller {
         self.lease().valid(now)
     }
 
+    fn visits(&self, now: Instant) -> bool {
+        self.valid(now) || self.works()
+    }
+
+    fn works(&self) -> bool {
+        self.queue().order_of_a_worker.is_some() && !self.hangs()
+    }
+
     /// Whether this poller holds the lease, valid or not.
     #[must_use]
     pub fn holds(&self) -> bool {
@@ -851,15 +882,19 @@ impl Poller {
         Ok(())
     }
 
-    /// The body of `sourcery:work`: it takes a free lease at once, as a process that waits for none,
-    /// and returns when `shutdown` is done. The ticks renew the lease and run the visits in
-    /// between. The process then waits for the visits in progress, and the lease tick of its
+    /// The body of `sourcery:work`: from now on, the ticks of this process visit tenants, with the
+    /// lease or without it. On `SQLite`, only the holder of the lease visits. It takes a free lease at
+    /// once, as a process that waits for none, and returns when `shutdown` is done. The ticks renew
+    /// the lease and run the visits in between. The process then waits for the visits in progress, and the lease tick of its
     /// shutdown releases the lease.
     ///
     /// # Errors
     ///
     /// The database's error.
     pub async fn work(&self, shutdown: impl Future<Output = ()>) -> laravel::Result<()> {
+        if db::default_connection()?.driver() != Driver::Sqlite {
+            self.queue().order_of_a_worker = Some(RandomState::new());
+        }
         self.lease_at(Instant::now(), Duration::ZERO).await?;
         shutdown.await;
         Ok(())
@@ -907,6 +942,8 @@ impl Poller {
             let now = Instant::now();
             let turn = if self.valid(now) {
                 self.turn(share, now)
+            } else if self.works() {
+                self.queue().turn(now)
             } else {
                 Turn::Wait
             };
@@ -947,22 +984,38 @@ impl Poller {
             Ok::<_, laravel::Error>((due, later, newest))
         }
         .await;
-        let mut queue = self.queue();
-        queue.polling = false;
-        queue.polled = Some(now);
-        let lags = read.map(|(due, later, newest)| {
-            queue.filled(now, &due, &later, (due_after, later_after, reset));
-            let Times { minute, hour, .. } = self.times();
-            queue.lags(now, &due, newest, minute, hour)
-        });
-        drop(queue);
+        let lags = {
+            let mut queue = self.queue();
+            queue.polling = false;
+            queue.polled = Some(now);
+            read.map(|(due, later, newest)| {
+                queue.filled(now, &due, &later, (due_after, later_after, reset));
+                let Times { minute, hour, .. } = self.times();
+                queue.lags(now, &due, newest, minute, hour)
+            })
+        };
         self.0.filled.notify_waiters();
-        if let Some(waited) = lags? {
+        if let Some(waited) = lags?
+            && self.valid(now)
+            && self.still_lags().await?
+        {
             laravel::report(Error::VisitsLagging {
                 seconds: waited.as_secs(),
             });
         }
         Ok(())
+    }
+
+    async fn still_lags(&self) -> laravel::Result<bool> {
+        let marked = self.queue().lag.marker.map(|(_, key)| key);
+        let oldest = queue::due_now(0, &[]).await?.first().map(|row| row.key);
+        let lags = marked
+            .zip(oldest)
+            .is_some_and(|(marked, oldest)| oldest <= marked);
+        if !lags {
+            self.queue().lag = Lag::default();
+        }
+        Ok(lags)
     }
 
     async fn read(&self, now: Instant, request: Request) -> laravel::Result<()> {
@@ -1077,7 +1130,8 @@ impl Poller {
         tenant: &str,
         read: laravel::Result<queue::Read>,
     ) -> laravel::Result<()> {
-        if !self.valid(Instant::now()) {
+        let started = Instant::now();
+        if !self.visits(started) {
             return Ok(());
         }
         let Claimed::Visit {
@@ -1093,6 +1147,7 @@ impl Poller {
         let finished = if outcome.keeps_the_continuation {
             Ok(())
         } else {
+            let next = after_a_visit_of(started.elapsed(), next);
             queue::finish(tenant, continuation, next).await
         };
         if let Some(failing) = failing {
@@ -1151,11 +1206,11 @@ impl Queue {
         self.tenants.clear();
         self.queued.clear();
         self.full = false;
+        self.marks = Marks::default();
     }
 
     fn take_over(&mut self, now: Instant) {
         self.clear();
-        self.marks = Marks::default();
         self.lag = Lag::default();
         self.polled = None;
         self.stamp = Some(now);
@@ -1190,7 +1245,9 @@ impl Queue {
     }
 
     fn enqueue(&mut self, rows: &[Due]) -> Vec<bool> {
-        rows.iter()
+        let before = self.tenants.len();
+        let claimed = rows
+            .iter()
             .map(|row| {
                 if self.in_flight.contains(&row.tenant) {
                     return false;
@@ -1211,7 +1268,13 @@ impl Queue {
                 self.tenants.push_back(row.tenant.clone());
                 true
             })
-            .collect()
+            .collect();
+        if let Some(order) = &self.order_of_a_worker {
+            let page = self.tenants.make_contiguous().get_mut(before..);
+            page.unwrap_or_default()
+                .sort_by_cached_key(|tenant| order.hash_one(tenant));
+        }
+        claimed
     }
 
     fn queued_due(&self) -> impl Iterator<Item = i64> {
@@ -1440,8 +1503,8 @@ fn hung_report(part: &Watched, error: String) -> Error {
 
 fn hung(part: &Watched) -> String {
     let (Some(projector), Some(event)) = (part.projector, part.event) else {
-        return "it didn't return within 30 s, because it blocks its thread; Sourcery gave the \
-                poller's lease to another process, and this process doesn't take it again while \
+        return "it didn't return within 30 s, because it blocks its thread; this process left its \
+                visits and the poller's lease to another process, and takes neither again while \
                 that thread lives; restart this process"
             .to_owned();
     };
@@ -1449,8 +1512,8 @@ fn hung(part: &Watched) -> String {
     format!(
         "the handler didn't return within 30 s on the event at position {event}: it blocks, or it \
          never yields to the runtime, and Sourcery ended its round; this process runs \
-         `{projector}` for no tenant while that thread lives, and gave the poller's lease to \
-         another process; if the handler returns later, this process says so; to run it again, fix \
+         `{projector}` for no tenant while that thread lives, and left its visits and the \
+         poller's lease to another process; if the handler returns later, this process says so; to run it again, fix \
          the handler, deploy, then run `sourcery:restart {projector} {tenant}`"
     )
 }
@@ -1464,8 +1527,8 @@ fn still_hung(ran: Duration) -> String {
 
 fn returned(ran: Duration) -> String {
     format!(
-        "it returned after {} s: it was slow, not stuck; this process can take the poller's lease \
-         again, and runs the projector for the other tenants",
+        "it returned after {} s: it was slow, not stuck; this process can visit and take the poller's \
+         lease again, and runs the projector for the other tenants",
         ran.as_secs()
     )
 }
@@ -1847,6 +1910,16 @@ fn next_signal(tenant: &str, outcome: &Outcome, attempts: u32) -> (Option<Next>,
     (next, None)
 }
 
+fn after_a_visit_of(lasted: Duration, next: Option<Next>) -> Option<Next> {
+    if lasted < LONG || next.is_some_and(|next| next.attempts > 0) {
+        return next;
+    }
+    Some(Next {
+        delay: 0,
+        attempts: 0,
+    })
+}
+
 fn failing(attempts: u32) -> bool {
     attempts >= FAILING_AT && (attempts - FAILING_AT).is_multiple_of(FAILING_EVERY)
 }
@@ -1998,6 +2071,60 @@ mod tests {
         assert_eq!(queue.tenants.len(), 500);
         assert_eq!(claimed.iter().filter(|claimed| **claimed).count(), 498);
         assert!(!claimed.last().copied().unwrap_or(true));
+    }
+
+    #[test]
+    fn a_worker_goes_through_each_page_in_an_order_of_its_own_and_through_the_pages_in_turn() {
+        let page =
+            |from: i64| -> Vec<_> { (from..from + 200).map(|n| due(n, &n.to_string())).collect() };
+        let queued = |queue: &mut Queue| {
+            queue.enqueue(&page(0));
+            queue.enqueue(&page(200));
+            let keys = queue
+                .tenants
+                .iter()
+                .map(|tenant| tenant.parse().expect("a key"));
+            keys.collect::<Vec<i64>>()
+        };
+        let in_turn: Vec<i64> = (0..400).collect();
+        assert_eq!(queued(&mut Queue::default()), in_turn);
+
+        let worker = || Queue {
+            order_of_a_worker: Some(RandomState::new()),
+            ..Queue::default()
+        };
+        let mut one = queued(&mut worker());
+        assert_ne!(one, queued(&mut worker()));
+        let (first, second) = one.split_at_mut(200);
+        assert!(!first.is_sorted() && !second.is_sorted());
+        first.sort_unstable();
+        second.sort_unstable();
+        assert_eq!(one, in_turn, "no tenant of a page waits for a later page");
+    }
+
+    #[test]
+    fn a_process_that_loses_the_lease_reads_the_signals_from_the_start() {
+        let start = Instant::now();
+        let mut queue = Queue::default();
+        queue.marks.bounds(start);
+        queue.marks.due.add(start, 7);
+        queue.clear();
+        assert_eq!(queue.marks.bounds(start + MINUTE / 2), (0, 0, true));
+    }
+
+    #[test]
+    fn a_visit_of_15_seconds_leaves_a_signal_for_the_changes_that_no_poll_saw() {
+        let next = |delay, attempts| Some(Next { delay, attempts });
+        let nearly = LONG.saturating_sub(MS(1));
+        assert_eq!(after_a_visit_of(nearly, None), None);
+        assert_eq!(after_a_visit_of(nearly, next(9, 0)), next(9, 0));
+        assert_eq!(after_a_visit_of(LONG, None), next(0, 0));
+        assert_eq!(after_a_visit_of(LONG, next(9, 0)), next(0, 0));
+        assert_eq!(
+            after_a_visit_of(LONG, next(9, 1)),
+            next(9, 1),
+            "the polls leave the tenant out until then"
+        );
     }
 
     const MINUTE: Duration = Duration::from_mins(1);

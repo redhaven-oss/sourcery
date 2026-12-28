@@ -9,6 +9,7 @@ pub(crate) const PAGE: usize = 500;
 pub(crate) const PAGE_ROWS: u64 = 500;
 const CONTINUATION_MILLISECONDS: i64 = 30_000;
 const CLAMP_MILLISECONDS: i64 = 300_000;
+const ATTEMPTS: u32 = 3;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Settings {
@@ -46,13 +47,29 @@ pub(crate) struct Due {
     pub(crate) not_before: i64,
 }
 
+fn visited_or_backing_off(driver: Driver) -> db::Builder {
+    let signals = match driver {
+        Driver::MySql | Driver::MariaDb => db::table(db::raw!(
+            "sourcery_signals FORCE INDEX (sourcery_signals_due)"
+        )),
+        Driver::Postgres | Driver::Sqlite => db::table(SIGNALS),
+    };
+    signals.select(["tenant_id"]).filter(
+        col("attempts").gt(0_i32)
+            & col("not_before").gt(bound(driver, 0))
+            & col("not_before").le(bound(driver, CLAMP_MILLISECONDS)),
+    )
+}
+
 pub(crate) async fn due_now(after: i64, skip: &[String]) -> laravel::Result<Vec<Due>> {
+    let driver = db::default_connection()?.driver();
     let rows: Vec<(i64, String)> = db::table(SIGNALS)
         .select(["id", "tenant_id"])
         .filter(col("not_before").eq(0_i64) & col("id").gt(after))
         .when(!skip.is_empty(), |query| {
             query.filter(col("tenant_id").is_not_in(skip.iter().map(String::as_str)))
         })
+        .filter(col("tenant_id").is_not_in(visited_or_backing_off(driver)))
         .order_by("id")
         .limit(PAGE_ROWS)
         .use_write_connection()
@@ -90,6 +107,7 @@ pub(crate) async fn due_later(
         .when(!skip.is_empty(), |query| {
             query.filter(col("tenant_id").is_not_in(skip.iter().map(String::as_str)))
         })
+        .filter(col("tenant_id").is_not_in(visited_or_backing_off(driver)))
         .order_by("not_before")
         .order_by("id")
         .limit(PAGE_ROWS)
@@ -133,7 +151,6 @@ pub(crate) fn clock_plus(driver: Driver, milliseconds: i64) -> Raw {
 pub(crate) struct Signal {
     pub(crate) key: i64,
     pub(crate) attempts: u32,
-    pub(crate) not_before: i64,
     pub(crate) later: bool,
 }
 
@@ -154,9 +171,7 @@ pub enum Claimed {
         /// The most attempts of the signals that it replaced.
         attempts: u32,
     },
-    /// The tenant backs off, so one copy replaced the signals, and no visit runs.
-    Absorbed,
-    /// Another holder claimed the signals first, so the claim rolled back.
+    /// Another claim was first, or the tenant backs off. The claim changed nothing.
     Lost,
 }
 
@@ -170,7 +185,7 @@ pub struct Next {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("another holder claimed the signals of the tenant first")]
+#[error("another claim took the signals of the tenant first")]
 struct Lost;
 
 /// Reads the signals of `tenant` for a claim.
@@ -197,7 +212,6 @@ pub async fn read(tenant: &str) -> laravel::Result<Read> {
             signals.push(Signal {
                 key,
                 attempts: u32::try_from(attempts)?,
-                not_before,
                 later: later(not_before, clock),
             });
         }
@@ -215,17 +229,10 @@ fn later(not_before: i64, clock: i64) -> bool {
     not_before > clock && not_before <= clock.saturating_add(CLAMP_MILLISECONDS)
 }
 
-fn backing_off(signals: &[Signal]) -> Option<(i64, u32)> {
+fn waits(signals: &[Signal]) -> bool {
     signals
         .iter()
-        .filter(|signal| signal.attempts > 0 && signal.later)
-        .fold(None, |kept, signal| match kept {
-            None => Some((signal.not_before, signal.attempts)),
-            Some((not_before, attempts)) => Some((
-                not_before.min(signal.not_before),
-                attempts.max(signal.attempts),
-            )),
-        })
+        .any(|signal| signal.attempts > 0 && signal.later)
 }
 
 fn continuation(signals: &[Signal]) -> (u32, i64) {
@@ -240,11 +247,15 @@ fn continuation(signals: &[Signal]) -> (u32, i64) {
 
 /// Claims the signals that `read` read: P2.
 ///
+/// A read with no signal is lost. So is a read with a signal of a visit in progress, or of a
+/// tenant that backs off: it has attempts, and its time is still ahead. Neither opens a
+/// transaction.
+///
 /// # Errors
 ///
 /// The database's error.
 pub async fn claim(read: Read) -> laravel::Result<Claimed> {
-    if read.signals.is_empty() {
+    if read.signals.is_empty() || waits(&read.signals) {
         return Ok(Claimed::Lost);
     }
     let driver = db::default_connection()?.driver();
@@ -252,19 +263,6 @@ pub async fn claim(read: Read) -> laravel::Result<Claimed> {
     let keys: Vec<i64> = read.signals.iter().map(|signal| signal.key).collect();
     let done = db::transaction(async |_| {
         order::first_on_slot().await?;
-        if let Some((not_before, attempts)) = backing_off(&read.signals) {
-            if delete(&keys).await? < keys.len() {
-                return Err(Lost.into());
-            }
-            db::table(SIGNALS)
-                .insert(values! {
-                    tenant_id: tenant,
-                    not_before: not_before,
-                    attempts: i32::try_from(attempts)?,
-                })
-                .await?;
-            return Ok(Claimed::Absorbed);
-        }
         let (attempts, delay) = continuation(&read.signals);
         let row = Values::new()
             .set("tenant_id", tenant)
@@ -327,7 +325,7 @@ async fn delete(keys: &[i64]) -> laravel::Result<usize> {
 /// The database's error.
 pub async fn finish(tenant: &str, continuation: i64, next: Option<Next>) -> laravel::Result<()> {
     let driver = db::default_connection()?.driver();
-    db::transaction(async |_| {
+    db::transaction_with_attempts(ATTEMPTS, async |_| {
         order::first_on_slot().await?;
         db::table(SIGNALS)
             .filter(col("id").eq(continuation))
@@ -354,11 +352,10 @@ pub async fn finish(tenant: &str, continuation: i64, next: Option<Next>) -> lara
 mod tests {
     use super::*;
 
-    fn signal(attempts: u32, not_before: i64, later: bool) -> Signal {
+    fn signal(attempts: u32, later: bool) -> Signal {
         Signal {
             key: 1,
             attempts,
-            not_before,
             later,
         }
     }
@@ -383,34 +380,23 @@ mod tests {
     }
 
     #[test]
-    fn a_tenant_backs_off_while_a_signal_of_a_failed_visit_waits_with_the_earliest_wait_and_the_most_attempts()
-     {
-        assert_eq!(backing_off(&[]), None);
-        assert_eq!(
-            backing_off(&[signal(0, 9, true), signal(3, 0, false)]),
-            None
-        );
-        assert_eq!(
-            backing_off(&[signal(2, 9, true), signal(0, 5, true)]),
-            Some((9, 2))
-        );
-        assert_eq!(
-            backing_off(&[signal(2, 9, true), signal(4, 12, true), signal(1, 7, true)]),
-            Some((7, 4))
-        );
+    fn a_tenant_waits_while_a_signal_with_attempts_is_still_ahead() {
+        assert!(!waits(&[]));
+        assert!(!waits(&[signal(0, true), signal(3, false)]));
+        assert!(waits(&[signal(0, false), signal(1, true)]));
     }
 
     #[test]
     fn the_continuation_waits_30_seconds_or_the_wait_of_its_attempts_if_longer() {
         assert_eq!(continuation(&[]), (0, 30_000));
-        assert_eq!(continuation(&[signal(0, 0, false)]), (0, 30_000));
+        assert_eq!(continuation(&[signal(0, false)]), (0, 30_000));
         assert_eq!(
-            continuation(&[signal(5, 0, false), signal(1, 0, false)]),
+            continuation(&[signal(5, false), signal(1, false)]),
             (5, 32_000)
         );
-        assert_eq!(continuation(&[signal(9, 0, false)]), (9, 300_000));
+        assert_eq!(continuation(&[signal(9, false)]), (9, 300_000));
         assert_eq!(
-            continuation(&[signal(u32::MAX, 0, false)]),
+            continuation(&[signal(u32::MAX, false)]),
             (u32::MAX, 300_000)
         );
     }
