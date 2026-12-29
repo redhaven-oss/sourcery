@@ -25,7 +25,7 @@ use crate::tenant::{
 
 pub(crate) const REACTORS: &str = "sourcery_reactors";
 const FIRST_REVISION: i32 = 1;
-const NO_SHAPE: i32 = 0;
+const NO_EVENT: &str = "";
 const READY: i32 = 1_000_000_000;
 const FIRST_PAGE: i64 = 200;
 const MOST_ATTEMPTS: u32 = 10;
@@ -114,6 +114,9 @@ pub enum Unread {
     Shape,
     /// The payload doesn't deserialize.
     Payload(serde_json::Error),
+    /// The stored name is empty, so there is no event to read. These are the stored names of the
+    /// events that the projector names.
+    Names(&'static [&'static str]),
 }
 
 /// The handler of a projector, as `#[projector]` writes it: the stored name of an event, the
@@ -193,7 +196,19 @@ impl Projector {
         self.name
     }
 
+    pub(crate) const fn at(&self) -> &'static str {
+        self.at
+    }
+
+    pub(crate) const fn is_synchronous(&self) -> bool {
+        self.sync
+    }
+
     pub(crate) fn names(&self, event: &str) -> bool {
+        self.events().contains(&event)
+    }
+
+    pub(crate) fn events(&self) -> &'static [&'static str] {
         let recorded = Recorded {
             id: Uuid::nil(),
             tenant: String::new(),
@@ -204,7 +219,10 @@ impl Projector {
             appended_at: laravel::now().timestamp(),
             metadata: Metadata(None),
         };
-        (self.handle)(event, NO_SHAPE, serde_json::Value::Null, &recorded).is_some()
+        match (self.handle)(NO_EVENT, 0, serde_json::Value::Null, &recorded) {
+            Some(Err(Unread::Names(names))) => names,
+            _ => &[],
+        }
     }
 
     pub(crate) const fn can_be_cleaned(&self) -> bool {
@@ -338,7 +356,8 @@ pub fn recorded<'a, T: Takes<'a>>(recorded: &'a Recorded) -> T {
 }
 
 /// Reads the event of the stored name `name`, the shape `shape`, and the payload `payload` into
-/// the event set `E`, and starts the handler `handler` on it, as `#[projector]` writes it.
+/// the event set `E`, and starts the handler `handler` on it, as `#[projector]` writes it. An empty
+/// `name` asks for the stored names of `E`: no event of an aggregate has an empty one.
 pub fn handled<'a, E, H, F, R>(
     name: &str,
     shape: i32,
@@ -359,6 +378,9 @@ where
              `order.placed`; give each event in its event set the stored name of an aggregate's \
              event"
         );
+    }
+    if name == NO_EVENT {
+        return Some(Err(Unread::Names(E::NAMES)));
     }
     let Some(read) = E::from_stored(name, shape, payload) else {
         return E::NAMES.contains(&name).then_some(Err(Unread::Shape));
@@ -1623,7 +1645,7 @@ pub(crate) fn started<'a>(
     } = stored;
     let aggregate = recorded.aggregate.as_str();
     match (projector.handle)(&event, shape, payload, recorded) {
-        None => Ok(None),
+        None | Some(Err(Unread::Names(_))) => Ok(None),
         Some(Err(Unread::Shape)) => Err(Error::NewerShape {
             aggregate: aggregate.to_owned(),
             event,

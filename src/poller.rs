@@ -23,6 +23,8 @@ use crate::build::{self, Builder, Job, Request};
 use crate::erase::erase;
 use crate::error::{Error, Reach};
 use crate::lease::{self, Lease, Plan, Step, Watch};
+use crate::list::List;
+use crate::make::{MakeAggregate, MakeProjector, MakeReactor};
 use crate::order::{self, End, LIMITS, Limits, Positioned, SLOT};
 use crate::projector::{
     self, Ended, Lane, Part, Projector, Ran, Together, of_the_environment, wait,
@@ -175,7 +177,7 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// Each minute at most, each process reports [`Error::RoundStopped`] for its rounds of a projector
 /// that ended in a lock wait, sat idle, or ran 20 seconds.
 ///
-/// It adds four commands. `sourcery:work` is a worker: it visits tenants until it is stopped.
+/// It adds eight commands. `sourcery:work` is a worker: it visits tenants until it is stopped.
 /// `sourcery:restart <projector> [tenant]` enters the tenant through the tenancy package, clears
 /// the failure and the stop of the projector's checkpoint there, and signals the tenant, so that
 /// the next visit runs the projector. Without a tenant, it restarts the projector for no tenant.
@@ -183,7 +185,10 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// or for each tenant that has a checkpoint, and the builder runs it, as the [crate
 /// docs](crate#replay) say. `sourcery:erase <person> --tenant=<id>` erases a person of the tenant,
 /// as [`personal::erase`](crate::personal::erase) does. With a tenancy package, it needs
-/// `--tenant`.
+/// `--tenant`. `sourcery:list [--json]` lists each projector and each reactor of the program.
+/// `make:aggregate <name>`, `make:projector <name> <aggregate>`, and
+/// `make:reactor <name> <aggregate>` each write the file of a new one in `src/`, as the [crate
+/// docs](crate#commands-that-write-code) say.
 pub struct SourceryServiceProvider;
 
 impl ServiceProvider for SourceryServiceProvider {
@@ -222,6 +227,10 @@ impl ServiceProvider for SourceryServiceProvider {
         app.commands().add::<Restart>();
         app.commands().add::<Replay>();
         app.commands().add::<Erase>();
+        app.commands().add::<List>();
+        app.commands().add::<MakeAggregate>();
+        app.commands().add::<MakeProjector>();
+        app.commands().add::<MakeReactor>();
     }
 
     async fn boot(&self, _: &Container) -> laravel::Result<()> {
