@@ -582,6 +582,25 @@ async fn an_event_that_the_projector_doesnt_name_moves_its_checkpoint_without_it
     .await;
 }
 
+/// Sourcery asks a handler for the names of its events with an empty name.
+#[laravel::test]
+async fn an_event_of_an_empty_name_that_another_writer_wrote_is_one_that_no_projector_names() {
+    deployed("projector_empty_name", async || {
+        append::<Order>("unnamed", "1", 1, false).await?;
+        drain("unnamed").await?;
+        db::table("sourcery_events")
+            .filter(col("tenant_id").eq("unnamed"))
+            .update(values! { event: "" })
+            .await?;
+
+        assert_eq!(run("sales", "unnamed", LIMITS).await?, ran(1, Ended::Done));
+        assert_eq!(positions("unnamed", "sales").await?, [] as [i64; 0]);
+        assert_eq!(checkpoint_of("unnamed", "sales").await?, Checkpoint::at(1));
+        Ok(())
+    })
+    .await;
+}
+
 #[laravel::test]
 async fn a_payload_that_doesnt_deserialize_is_a_failure_of_the_projector_at_its_event() {
     deployed("projector_payload", async || {

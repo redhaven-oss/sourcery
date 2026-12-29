@@ -126,6 +126,23 @@
 //!     .then_error(OrderError::NotPlaced);
 //! ```
 //!
+//! # Commands that write code
+//!
+//! `laravel make:aggregate Order` writes `src/aggregates/order.rs`: an aggregate with one event, one
+//! command, and one test. `laravel make:projector OrderSummary Order` writes
+//! `src/projectors/order_summary.rs`, and `laravel make:reactor OrderMail Order` writes
+//! `src/reactors/order_mail.rs`. The second name is the aggregate whose events the handler takes.
+//!
+//! Each command adds the module to `mod.rs` of the folder, and the folder to `src/lib.rs`, when
+//! they lack it. It changes no other file, and it never writes over a file.
+//!
+//! The body of a new handler is a `todo!()`, which fails at each event. So no event counts as
+//! handled before you write the body. After 10 attempts, `laravel sourcery:restart` runs the finished
+//! projector again, and `laravel queue:retry` the finished reactor.
+//!
+//! `laravel sourcery:list` lists each projector and each reactor of the program, with its events and
+//! its place in the code. With `--json`, it prints them as JSON.
+//!
 //! # The order
 //!
 //! Each tenant's events also have one order, across its streams: each event gets a position, its
@@ -1019,6 +1036,8 @@ mod error;
 mod event;
 mod gate;
 mod lease;
+mod list;
+mod make;
 mod marker;
 pub mod metadata;
 mod order;

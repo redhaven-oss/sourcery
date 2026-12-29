@@ -123,6 +123,20 @@ redhaven_sourcery::stream::<Order>(id).execute(|order| order.place(2500)).await?
 
 A handler writes through `laravel::db`, and does nothing outside the database: no mail, no queued job, no request to another service. A round that fails rolls back, and runs the handler again. The projectors of a tenant can commit together, so a failure of one can run the handlers of the others again.
 
+## Start from a command
+
+These commands write the first version of each file, and add its module to `src/lib.rs`:
+
+```console
+$ laravel make:aggregate Order
+$ laravel make:projector OrderSummary Order
+$ laravel make:reactor OrderMail Order
+```
+
+The aggregate comes with an event, a command, and a test. A projector or a [reactor](#a-reactor) takes the events of the aggregate that you name last. Its body is a `todo!()`, which fails at each event until you write it, so no event is lost. If it failed 10 times by then, run `laravel sourcery:restart` for the projector, or `laravel queue:retry` for the reactor.
+
+`laravel sourcery:list` lists each projector and each reactor of your program: when it runs, its events, and its place in the code. `--json` prints the same as JSON.
+
 ## A synchronous projector
 
 A projector runs in the background, a moment after the command. With `sync`, it runs inside `execute`, in the same transaction:

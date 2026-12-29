@@ -9,7 +9,7 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 19] = [
+const LAYERS: [&str; 21] = [
     "event",
     "aggregate",
     "error",
@@ -20,6 +20,8 @@ const LAYERS: [&str; 19] = [
     "order",
     "gate",
     "projector",
+    "list",
+    "make",
     "queue",
     "reactor",
     "lease",
@@ -91,8 +93,9 @@ const SURFACES: [(&str, &[&str], &str); 11] = [
     ),
     (
         "laravel::config",
-        &["tenant", "queue", "poller"],
-        "Only `src/tenant.rs`, `src/queue.rs` and `src/poller.rs` read the application's config. \
+        &["make", "tenant", "queue", "poller"],
+        "Only `src/make.rs`, `src/tenant.rs`, `src/queue.rs` and `src/poller.rs` read the \
+         application's config. `src/make.rs` reads the folder of the application. \
          `src/tenant.rs` tells a Tenantry older than 0.12.1 by its config section. Sourcery's one \
          section is `queue::Settings`: `src/poller.rs` sets it in the provider's `config`, and \
          `src/queue.rs` reads it. Give the other modules what they need as plain values.",
@@ -121,8 +124,10 @@ const SURFACES: [(&str, &[&str], &str); 11] = [
     ),
     (
         "laravel::console",
-        &["poller"],
-        "Only `src/poller.rs` has commands, such as `sourcery:work`. Add what you need there.",
+        &["list", "make", "poller"],
+        "Only `src/poller.rs`, with the commands of the background such as `sourcery:work`, \
+         `src/list.rs`, with `sourcery:list`, and `src/make.rs`, with the commands that write code, \
+         have commands. Add what you need there.",
     ),
     (
         "laravel_database",
