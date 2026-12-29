@@ -941,8 +941,8 @@ async fn a_hold_that_gives_later_or_gone_moves_no_projector_and_counts_nothing()
 async fn the_hard_stop_sets_the_projector_at_work_apart_for_an_hour_and_counts_it_alone() {
     let tenant = "shared_stop";
     let change = |times: &mut Times| {
-        times.cancel = MS(700);
-        times.answer = MS(200);
+        times.cancel = MS(1_100);
+        times.answer = MS(100);
     };
     visited(tenant, change, async |visits| {
         does(tenant, "c_three", Does::Sleeps(60_000));
@@ -975,8 +975,8 @@ async fn the_hard_stop_sets_the_projector_at_work_apart_for_an_hour_and_counts_i
 async fn a_hard_stop_after_the_handlers_sets_no_projector_apart_for_an_hour() {
     let tenant = "shared_stop_late";
     let change = |times: &mut Times| {
-        times.cancel = MS(700);
-        times.answer = MS(200);
+        times.cancel = MS(1_100);
+        times.answer = MS(100);
     };
     visited(tenant, change, async |visits| {
         does(tenant, "e_five", Does::WaitsForTheAnswerOnce);
