@@ -282,9 +282,10 @@ pub async fn tables_locked_by(connection: i64) -> laravel::Result<Vec<(String, S
         ),
         Driver::MySql => format!(
             "SELECT DISTINCT CAST(l.OBJECT_NAME AS CHAR), CAST(l.LOCK_MODE AS CHAR) \
-             FROM performance_schema.data_locks l \
-             JOIN performance_schema.threads t ON t.THREAD_ID = l.THREAD_ID \
-             WHERE t.PROCESSLIST_ID = {connection} AND l.OBJECT_SCHEMA = DATABASE()"
+             FROM performance_schema.data_locks l WHERE l.ENGINE_TRANSACTION_ID = ( \
+             SELECT MAX(o.ENGINE_TRANSACTION_ID) FROM performance_schema.data_locks o \
+             JOIN performance_schema.threads t ON t.THREAD_ID = o.THREAD_ID \
+             WHERE t.PROCESSLIST_ID = {connection}) AND l.OBJECT_SCHEMA = DATABASE()"
         ),
         Driver::MariaDb => return mariadb_tables_locked_by(connection).await,
     };
