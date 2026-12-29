@@ -29,7 +29,7 @@ enum Placed {
 /// visit's context. The handlers write nothing else.
 static RAN: Mutex<Vec<(&str, String, i64, u64)>> = Mutex::new(Vec::new());
 
-/// How long `slow` takes for each event of the tenant `in_flight`.
+/// How long `slow` takes for each event of a tenant `in_flight…`.
 const IN_FLIGHT: Duration = Duration::from_secs(3);
 
 /// How long `slow` takes for each event of a tenant `lags_...`.
@@ -130,7 +130,7 @@ async fn slow(_: Placed, recorded: &Recorded) -> laravel::Result<()> {
     if recorded.tenant.starts_with("lags") {
         laravel::task::sleep(LAGS).await;
     }
-    if recorded.tenant == "in_flight" {
+    if recorded.tenant.starts_with("in_flight") {
         laravel::task::sleep(IN_FLIGHT).await;
     }
     ran("b_slow", recorded).await
@@ -1458,14 +1458,25 @@ async fn add_signals(tenant: &str, rows: usize, not_before: i64) -> laravel::Res
 
 #[laravel::test]
 async fn a_poll_skips_the_signals_of_a_tenant_in_flight_so_a_page_of_them_blocks_no_other() {
-    let deployment = Deployment::new("poller_in_flight");
+    a_page_of_a_tenant_in_flight_blocks_no_other("in_flight", false).await;
+}
+
+/// The database hides the signals of a visit for 30 seconds only. A visit that takes longer is
+/// skipped by the process that runs it.
+#[laravel::test]
+async fn a_poll_skips_a_tenant_in_flight_also_after_the_continuation_of_its_claim_is_due() {
+    a_page_of_a_tenant_in_flight_blocks_no_other("in_flight_late", true).await;
+}
+
+async fn a_page_of_a_tenant_in_flight_blocks_no_other(tenant: &'static str, late: bool) {
+    let deployment = Deployment::new(tenant);
     let app = deployment.configure().create();
     deployment
         .run(app.clone(), async || {
             if driver() == Driver::Sqlite {
                 return Ok(());
             }
-            redhaven_tenant_contract::enter(scope("in_flight"), async {
+            redhaven_tenant_contract::enter(scope(tenant), async {
                 stream::<Order>("7").execute(|order| order.place(1)).await
             })
             .await?;
@@ -1474,19 +1485,26 @@ async fn a_poll_skips_the_signals_of_a_tenant_in_flight_so_a_page_of_them_blocks
                 let app = app.clone();
                 async move { slot(&app, 0).await }
             });
-            while !ran_for("in_flight")
+            while !ran_for(tenant)
                 .iter()
                 .any(|(projector, _, _)| *projector == "a_first")
             {
                 assert!(
                     !visit.is_finished(),
-                    "the visit of `in_flight` ended before `a_first` ran: its step or its round \
+                    "the visit of `{tenant}` ended before `a_first` ran: its step or its round \
                      failed, and this wait would never end"
                 );
                 laravel::task::sleep(Duration::from_millis(10)).await;
             }
-            add_signals("in_flight", 500, 0).await?;
-            add_signals("in_flight", 500, 1).await?;
+            if late {
+                let continuation = db::table("sourcery_signals")
+                    .filter(col("tenant_id").eq(tenant) & col("attempts").gt(0))
+                    .update(values! { not_before: 1_i64 })
+                    .await?;
+                assert_eq!(continuation, 1);
+            }
+            add_signals(tenant, 500, 0).await?;
+            add_signals(tenant, 500, 1).await?;
             add_signals("free_now", 1, 0).await?;
             add_signals("free_later", 1, 2).await?;
 
@@ -1499,7 +1517,7 @@ async fn a_poll_skips_the_signals_of_a_tenant_in_flight_so_a_page_of_them_blocks
             );
             assert!(
                 !visit.is_finished(),
-                "the visit of `in_flight` was in flight all along"
+                "the visit of `{tenant}` was in flight all along"
             );
             visit.await?;
             Ok(())

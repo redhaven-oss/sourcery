@@ -662,13 +662,18 @@ struct Held {
 }
 
 /// The record locks of the transaction on the connection `connection`, on Sourcery's tables.
+///
+/// MySQL's purge moves the lock of a transaction to another record, and then names its own thread
+/// as the lock's. So the locks are found by their transaction, not by their thread.
 async fn locks_of(connection: i64) -> laravel::Result<Vec<Held>> {
     if driver() == Driver::MySql {
         let sql = "SELECT CAST(l.OBJECT_NAME AS CHAR), CAST(COALESCE(l.INDEX_NAME, '') AS CHAR), \
                    CAST(l.LOCK_MODE AS CHAR), CAST(l.LOCK_DATA AS CHAR) \
                    FROM performance_schema.data_locks l \
-                   JOIN performance_schema.threads t ON t.THREAD_ID = l.THREAD_ID \
-                   WHERE t.PROCESSLIST_ID = ? AND l.LOCK_TYPE = 'RECORD' \
+                   WHERE l.ENGINE_TRANSACTION_ID = ( \
+                   SELECT MAX(o.ENGINE_TRANSACTION_ID) FROM performance_schema.data_locks o \
+                   JOIN performance_schema.threads t ON t.THREAD_ID = o.THREAD_ID \
+                   WHERE t.PROCESSLIST_ID = ?) AND l.LOCK_TYPE = 'RECORD' \
                    AND l.OBJECT_SCHEMA = DATABASE()";
         for _ in 0..500 {
             let rows: Vec<(String, String, String, Option<String>)> = db::default_connection()?
@@ -676,6 +681,11 @@ async fn locks_of(connection: i64) -> laravel::Result<Vec<Held>> {
                 .bind(connection)
                 .select_as()
                 .await?;
+            // While the purge moves a lock, a read can find none. The next read finds it.
+            if rows.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
             // MySQL gives no key for a record whose page left its memory. A read brings it back.
             if let Some((table, index, ..)) = rows.iter().find(|(.., key)| key.is_none()) {
                 let sql = format!("SELECT * FROM {table} FORCE INDEX (`{index}`)");
@@ -693,7 +703,7 @@ async fn locks_of(connection: i64) -> laravel::Result<Vec<Held>> {
                 })
                 .collect());
         }
-        panic!("the locks of the step stay without their keys");
+        panic!("the transaction holds no record lock, or its locks stay without their keys");
     }
     for _ in 0..500 {
         let held = mariadb_locks_of(connection).await?;
