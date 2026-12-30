@@ -1,0 +1,35 @@
+{% extends "layouts.app" %}
+{% from "macros" import money %}
+
+{% block title %}{{ order.item }}{% endblock %}
+
+{% block content %}
+    <dl>
+        <dt>Customer</dt>
+        <dd>{% if order.name %}{{ order.name }}, {{ order.email }}{% else %}Erased{% endif %}</dd>
+        <dt>Total</dt>
+        <dd>{{ money(order.total) }}</dd>
+        <dt>Status</dt>
+        <dd>{{ order.status }}</dd>
+    </dl>
+
+    {# Each button is always there, so that you can see the order refuse a command. #}
+    <div class="actions">
+        {% for command, label in {"pay": "Pay", "ship": "Ship", "cancel": "Cancel the order"}|items %}
+            <form method="POST" action="/orders/{{ order.id }}/{{ command }}">
+                {{ csrf_field() }}
+                <button>{{ label }}</button>
+            </form>
+        {% endfor %}
+    </div>
+
+    <h2>History</h2>
+    <ol reversed>
+        {% for past in history %}
+            <li>
+                <time datetime="{{ past.at }}">{{ past.at|date("%b %-d, %Y, %H:%M:%S") }} UTC</time>:
+                {{ (past.staff or "someone")|capitalize }} {{ past.what }}{% if past.money %} ({{ money(past.money) }}){% endif %}
+            </li>
+        {% endfor %}
+    </ol>
+{% endblock %}

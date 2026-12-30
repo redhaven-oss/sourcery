@@ -1,2 +1,7 @@
 /target
 /mutants.out*
+
+# The showcase app's build output and local files.
+/examples/showcase/target
+/examples/showcase/.env
+/examples/showcase/storage/app/*.sqlite*

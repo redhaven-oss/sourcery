@@ -1,0 +1,27 @@
+{% extends "layouts.app" %}
+{% from "macros" import money %}
+
+{% block title %}Sales{% endblock %}
+
+{% block content %}
+    <p>A projector writes these sums in the background. They follow a moment after a payment or a refund, so reload the page.</p>
+    <table>
+        <caption>Payments less refunds, by day (UTC)</caption>
+        <thead>
+            <tr>
+                <th scope="col">Day</th>
+                <th scope="col" class="number">Sales</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for sale in sales %}
+                <tr>
+                    <td>{{ sale.day }}</td>
+                    <td class="number">{{ money(sale.total) }}</td>
+                </tr>
+            {% else %}
+                <tr><td colspan="2">No sales yet.</td></tr>
+            {% endfor %}
+        </tbody>
+    </table>
+{% endblock %}

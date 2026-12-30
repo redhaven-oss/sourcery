@@ -4,6 +4,8 @@
 [workspace]
 members = ["crates/macros", "compile-errors", "with-tenantry"]
 default-members = [".", "crates/macros", "compile-errors", "with-tenantry"]
+# The showcase app is a package of its own, with its own lock file and build folder.
+exclude = ["examples/showcase"]
 
 [workspace.package]
 version = "0.7.2"
@@ -45,6 +47,7 @@ exclude = [
   "CLAUDE.md",
   "CONTRIBUTING.md",
   "clippy.toml",
+  "examples/",
   "renovate.json",
   "rust-toolchain.toml",
   "with-tenantry/",

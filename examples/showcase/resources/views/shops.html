@@ -1,0 +1,14 @@
+{% extends "layouts.app" %}
+
+{% block title %}Shops{% endblock %}
+
+{% block content %}
+    <p>Each shop has its own orders, sales, and customers, in one database.</p>
+    <ul>
+        {% for shop in shops %}
+            <li><a href="{{ shop.url }}">{{ shop.name }}</a></li>
+        {% else %}
+            <li>No shops yet. Run <code>cargo run -- demo:install</code>.</li>
+        {% endfor %}
+    </ul>
+{% endblock %}

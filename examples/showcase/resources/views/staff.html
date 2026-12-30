@@ -1,0 +1,13 @@
+{% extends "layouts.app" %}
+
+{% block title %}Who are you?{% endblock %}
+
+{% block content %}
+    <p>The history of each order shows this name.</p>
+    <form class="actions" method="POST" action="/staff">
+        {{ csrf_field() }}
+        {% for name in everyone %}
+            <button name="staff" value="{{ name }}">{{ name|capitalize }}</button>
+        {% endfor %}
+    </form>
+{% endblock %}
