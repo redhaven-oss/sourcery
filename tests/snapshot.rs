@@ -768,8 +768,6 @@ async fn without_the_table_a_load_names_the_migration() {
         whole().await?;
         let error = load().await.expect_err("the table is missing");
         assert!(matches!(sourcery(&error), Error::NotMigrated), "{error}");
-        let migration = "`redhaven_sourcery::add_reactions_and_snapshots!();`";
-        assert!(error.to_string().contains(migration), "{error}");
         Ok(())
     })
     .await;

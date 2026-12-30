@@ -1,4 +1,4 @@
-//! `make:aggregate`, `make:projector` and `make:reactor`, on a folder of its own for each test. The
+//! `make:aggregate`, `make:projector`, `make:reactor` and `sourcery:install`, on a folder of its own for each test. The
 //! program has no projector and no reactor. `tests/generated.rs` compiles what the commands write.
 
 mod common;
@@ -276,6 +276,105 @@ async fn a_file_that_the_command_cannot_read_stops_it_before_it_writes() {
     result.assert_failed();
     result.assert_error_output_contains("failed to read `src/aggregates/mod.rs`");
     assert_eq!(folder.files(), texts(&[("src/lib.rs", "")]));
+}
+
+#[laravel::test]
+async fn sourcery_install_writes_each_migration_that_the_application_lacks_in_their_order() {
+    let library = ("src/lib.rs", "");
+    let each = [
+        ("235958_create_sourcery_tables", "create_tables"),
+        ("235959_add_sourcery_event_details", "add_event_details"),
+        (
+            "000000_add_sourcery_reactions_and_snapshots",
+            "add_reactions_and_snapshots",
+        ),
+        ("000001_add_sourcery_personal_values", "add_personal_values"),
+        ("000002_add_sourcery_sync_projectors", "add_sync_projectors"),
+    ]
+    .map(|(name, migration)| {
+        let day = if name.starts_with("23") {
+            "2026_12_31"
+        } else {
+            "2027_01_01"
+        };
+        (
+            format!("database/migrations/{day}_{name}.rs"),
+            format!("redhaven_sourcery::{migration}!();\n"),
+        )
+    });
+    let folder = Folder::with(&[library]);
+    let midnight = "2026-12-31T23:59:58Z";
+    folder
+        .app
+        .travel_to(midnight.parse::<laravel::time::Timestamp>().unwrap());
+
+    let result = folder.app.command("sourcery:install").await;
+
+    result.assert_successful();
+    let mut output = each
+        .clone()
+        .map(|(path, _)| format!("Created the migration at `{path}`."))
+        .to_vec();
+    output.push("Run `laravel migrate` next.\n".to_owned());
+    assert_eq!(result.error_output(), output.join("\n"));
+    let mut files = texts(&[library]);
+    files.extend(each.clone());
+    assert_eq!(folder.files(), files);
+
+    let again = folder.app.command("sourcery:install").await;
+    again.assert_successful();
+    assert_eq!(
+        again.error_output(),
+        "The application has each migration of Sourcery already.\n"
+    );
+    assert_eq!(folder.files(), files);
+}
+
+#[laravel::test]
+async fn sourcery_install_finds_a_migration_under_any_name_in_any_folder_and_in_code_alone() {
+    let folder = Folder::with(&[
+        ("src/lib.rs", ""),
+        (
+            "database/migrations/tenant/2026_01_01_000000_events.rs",
+            "use redhaven_sourcery::create_tables;\ncreate_tables!();",
+        ),
+        (
+            "database/migrations/2026_01_01_000001_more.rs",
+            "redhaven_sourcery::add_event_details!();\n// add_sync_projectors!();\n",
+        ),
+        ("database/migrations/notes.txt", "add_personal_values!();"),
+    ]);
+
+    let result = folder.app.command("sourcery:install").await;
+
+    result.assert_successful();
+    let output = result.error_output();
+    assert_eq!(
+        output.matches("Created the migration").count(),
+        3,
+        "{output}"
+    );
+    for name in [
+        "add_sourcery_reactions_and_snapshots.rs",
+        "add_sourcery_personal_values.rs",
+        "add_sourcery_sync_projectors.rs",
+    ] {
+        assert!(output.contains(name), "{name} isn't in:\n{output}");
+    }
+}
+
+#[laravel::test]
+async fn sourcery_install_stops_at_a_file_that_it_cannot_read_and_where_no_code_is() {
+    let folder = Folder::with(&[("src/lib.rs", ""), ("database/migrations", "a file")]);
+    let result = folder.app.command("sourcery:install").await;
+    result.assert_failed();
+    result.assert_error_output_contains("failed to read `database/migrations`");
+
+    let folder = Folder::with(&[]);
+    let result = folder.app.command("sourcery:install").await;
+    result.assert_failed();
+    result.assert_error_output_contains("run `sourcery:install` where the code of the application");
+    assert_eq!(folder.files(), texts(&[]));
 }
 
 #[laravel::test(app = common::create)]
