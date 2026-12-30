@@ -997,7 +997,7 @@ impl Poller {
         let lags = {
             let mut queue = self.queue();
             queue.polling = false;
-            queue.polled = Some(now);
+            queue.polled = Some(Instant::now());
             read.map(|(due, later, newest)| {
                 queue.filled(now, &due, &later, (due_after, later_after, reset));
                 let Times { minute, hour, .. } = self.times();
