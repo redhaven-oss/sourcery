@@ -69,6 +69,16 @@ const NO_VALUES: &str = "[]";
 /// doesn't let a step commit, [`Error::NotMigrated`](crate::Error::NotMigrated), the error of an
 /// `erase` or a `clear`, or the database's error.
 pub async fn erase(person: impl Display) -> laravel::Result<()> {
+    erase_and_tell(person).await.map(drop)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Known {
+    Yes,
+    No,
+}
+
+pub(crate) async fn erase_and_tell(person: impl Display) -> laravel::Result<Known> {
     if db::in_transaction()? {
         return Err(Error::ErasureInTransaction.into());
     }
@@ -96,6 +106,11 @@ pub async fn erase(person: impl Display) -> laravel::Result<()> {
         }
     }
     projectors_of(&events)?;
+    let known = if events.is_empty() && !has_a_row(tenant, person).await? {
+        Known::No
+    } else {
+        Known::Yes
+    };
     committed(tenant, person, Step::Close).await?;
     for redaction in redactions() {
         redacts(redaction, tenant, person, true).await?;
@@ -106,7 +121,7 @@ pub async fn erase(person: impl Display) -> laravel::Result<()> {
     while has_a_value(tenant, person).await? {
         committed(tenant, person, Step::Delete).await?;
     }
-    Ok(())
+    Ok(known)
 }
 
 #[derive(Clone, Copy)]
@@ -210,6 +225,13 @@ async fn has_a_value(tenant: &str, person: &str) -> laravel::Result<bool> {
         .filter(of_the_person(tenant, person))
         .limit(1);
     Ok(!read::<String>(value).await?.is_empty())
+}
+
+async fn has_a_row(tenant: &str, person: &str) -> laravel::Result<bool> {
+    let row = db::table(PEOPLE)
+        .select(["person"])
+        .filter(col(COLUMN).eq(tenant) & col("person").eq(person));
+    Ok(!read::<String>(row).await?.is_empty())
 }
 
 async fn close(tenant: &str, person: &str) -> laravel::Result<()> {

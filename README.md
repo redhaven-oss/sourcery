@@ -29,25 +29,7 @@ serde = { version = "1", features = ["derive"] }
 
 Your application's `laravel-rust` selects the database driver, and Sourcery uses it.
 
-Add a migration that creates the tables of the events, such as `database/migrations/2026_01_01_000000_create_sourcery_tables.rs`:
-
-```rust,ignore
-redhaven_sourcery::create_tables!();
-```
-
-Add a second migration that adds columns to them, such as `database/migrations/2026_01_01_000001_add_sourcery_event_details.rs`:
-
-```rust,ignore
-redhaven_sourcery::add_event_details!();
-```
-
-Add a third migration that creates the tables of the reactions and the snapshots, such as `database/migrations/2026_01_01_000002_add_sourcery_reactions_and_snapshots.rs`:
-
-```rust,ignore
-redhaven_sourcery::add_reactions_and_snapshots!();
-```
-
-Add the provider to the application, then run `laravel migrate`:
+Add the provider to the application:
 
 ```rust,ignore
 Application::configure()
@@ -55,6 +37,15 @@ Application::configure()
         providers.add(redhaven_sourcery::SourceryServiceProvider);
     })
 ```
+
+Then write Sourcery's migrations, and run them:
+
+```console
+$ laravel sourcery:install
+$ laravel migrate
+```
+
+After an update of Sourcery, run both again. `sourcery:install` writes only the migrations that your application lacks.
 
 ## Events, commands, and a projector
 
@@ -159,12 +150,6 @@ Use `sync` when users must see their own change on the next page, and the projec
 - `recorded.position` is `None`. Use `recorded.id` or `recorded.version`.
 - A tenant that is there when you add `sync` shows its first change a moment later. While processes of the older program still run, that can take 5 minutes. During a build or a replay, old streams show their changes later.
 
-It needs one more migration, such as `database/migrations/2026_01_01_000004_add_sourcery_sync_projectors.rs`:
-
-```rust,ignore
-redhaven_sourcery::add_sync_projectors!();
-```
-
 You can add or remove `sync` at any time, with no replay. From Sourcery 0.4, `recorded.position` is now an `Option`. While a process of 0.4 runs, ask it for no replay. After a rollback to 0.4, such a projector stands still, with a report, until you replay it.
 
 ## A reactor
@@ -182,7 +167,7 @@ async fn order_mail(event: OrderEvent, recorded: &Recorded) -> laravel::Result<(
 - No event is lost. An event whose handler fails runs again, 10 times in all. Then it is in the queue's failed jobs, and `laravel queue:retry` runs it again.
 - An effect repeats only when a process stops, runs out of time, or loses the database between the effect and the record of it, or when the handler fails after the effect. No library can close that gap, so give a payment service `recorded.id` as the idempotency key.
 - The order of the events isn't kept, and a handler has 60 seconds.
-- A new reactor handles new events only, and a reactor never replays.
+- A new reactor handles the events since the first web server, queue worker, or `sourcery:work` with it started. An event that another command appended before that is an old one. A reactor never replays.
 
 ## Who did it
 
@@ -263,11 +248,7 @@ struct OrderPlaced {
 OrderPlaced { total, email: Personal::new(customer.id, email) }
 ```
 
-The event keeps the person's ID, so use a key of your own, and never an email address. The value lies in the table `sourcery_personal_values`, and `event.email.get()` gives it back as an `Option`: `None` when the table has it no more. In a test, `Personal::erased(customer.id)` is such a value. It needs one more migration, such as `database/migrations/2026_01_01_000003_add_sourcery_personal_values.rs`:
-
-```rust,ignore
-redhaven_sourcery::add_personal_values!();
-```
+The event keeps the person's ID, so use a key of your own, and never an email address. The value lies in the table `sourcery_personal_values`, and `event.email.get()` gives it back as an `Option`: `None` when the table has it no more. In a test, `Personal::erased(customer.id)` is such a value.
 
 When a person asks for it, erase their data:
 
@@ -275,7 +256,7 @@ When a person asks for it, erase their data:
 redhaven_sourcery::personal::erase(customer.id).await?;
 ```
 
-Or run `laravel sourcery:erase 42 --tenant=acme`. It deletes the values and the saved states that held them, and closes the person for ever. It also cleans your projections, so tell each projector how:
+Or run `laravel sourcery:erase 42 --tenant=acme`. It deletes the values and the saved states that held them, and closes the person for ever. When Sourcery had no data of the person, the command warns you, as after a typing error. The erasure also cleans your projections, so tell each projector how:
 
 ```rust,ignore
 #[projector(name = "orders", erase = forget)]
@@ -292,6 +273,7 @@ async fn forget(tenant: &str, person: &str) -> laravel::Result<()> {
 }
 ```
 
+- `clear` and `erase` run in the scope of the tenant, as the handler does. So the scopes of your tenancy package work in them.
 - A projector without `erase` runs its `clear`, and writes its tables again from the first event. One with neither stops the erasure before anything changed.
 - When an erasure stops in the middle, run it again.
 - An older event that holds a plain value changes only when you write a function for it, with `#[event(name = "order.placed", redact = redact_placed)]`. It is the one thing that changes a stored event. A replay then reads the blank value, so link your rows by an ID, and never by an email address.
@@ -321,7 +303,7 @@ redhaven_sourcery::testing::project().await?;
 assert_eq!(db::table("orders").count().await?, 1);
 ```
 
-`redhaven_sourcery::testing::react` runs the reactors, with no queue. `redhaven_sourcery::testing::given` tests a command without a database.
+`redhaven_sourcery::testing::react` runs the reactors, with no queue. `redhaven_sourcery::testing::given` tests a command without a database. To store an event of an older shape in a test, see [`Event`](https://docs.rs/redhaven-sourcery/latest/redhaven_sourcery/trait.Event.html#an-older-event-in-a-test).
 
 ## In production
 
@@ -336,7 +318,7 @@ assert_eq!(db::table("orders").count().await?, 1);
 - `SOURCERY_VISITS` sets how many tenants run at once in a process: 8 by default. On SQLite, one runs at a time. Keep 8 when the database is near. When it is in another zone or region, try 16 to 32. Each visit uses a database connection, and too many near the database slow the saves. More visits do nothing for one tenant.
 - Sourcery reports what needs you through `laravel::report`, and each report names its fix: a projector that failed 10 times and stopped, a handler that runs too long, projections that fall behind, no process that runs the projectors, and no queue worker that runs the reactors.
 - `laravel sourcery:restart` starts a stopped projector again.
-- After a fix of a projector, raise its revision, as in `#[projector(name = "orders", revision = 2, clear = clear_orders)]`. Sourcery then writes its tables again for each tenant, in the background. `clear_orders` deletes the tenant's rows. `laravel sourcery:replay` does the same without a change of the code. Each process must run Sourcery 0.2 before you raise the first revision.
+- After a fix of a projector, raise its revision, as in `#[projector(name = "orders", revision = 2, clear = clear_orders)]`. Sourcery then writes its tables again for each tenant, in the background. `clear_orders` deletes the tenant's rows. `laravel sourcery:replay` does the same without a change of the code, and begins within about 10 seconds. Each process must run Sourcery 0.2 before you raise the first revision.
 
 ## Not there yet
 

@@ -2791,7 +2791,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-sourcery"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "inventory",
  "laravel-rust",
@@ -2806,7 +2806,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-sourcery-macros"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "proc-macro2",
  "quote",

@@ -20,11 +20,11 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::build::{self, Builder, Job, Request};
-use crate::erase::erase;
+use crate::erase::{Known, erase_and_tell};
 use crate::error::{Error, Reach};
 use crate::lease::{self, Lease, Plan, Step, Watch};
 use crate::list::List;
-use crate::make::{MakeAggregate, MakeProjector, MakeReactor};
+use crate::make::{Install, MakeAggregate, MakeProjector, MakeReactor};
 use crate::order::{self, End, LIMITS, Limits, Positioned, SLOT};
 use crate::projector::{
     self, Ended, Lane, Part, Projector, Ran, Together, of_the_environment, wait,
@@ -177,7 +177,7 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// Each minute at most, each process reports [`Error::RoundStopped`] for its rounds of a projector
 /// that ended in a lock wait, sat idle, or ran 20 seconds.
 ///
-/// It adds eight commands. `sourcery:work` is a worker: it visits tenants until it is stopped.
+/// It adds nine commands. `sourcery:work` is a worker: it visits tenants until it is stopped.
 /// `sourcery:restart <projector> [tenant]` enters the tenant through the tenancy package, clears
 /// the failure and the stop of the projector's checkpoint there, and signals the tenant, so that
 /// the next visit runs the projector. Without a tenant, it restarts the projector for no tenant.
@@ -188,7 +188,8 @@ const MARIADB_LIMITS: &str = "SET SESSION innodb_lock_wait_timeout = 10, lock_wa
 /// `--tenant`. `sourcery:list [--json]` lists each projector and each reactor of the program.
 /// `make:aggregate <name>`, `make:projector <name> <aggregate>`, and
 /// `make:reactor <name> <aggregate>` each write the file of a new one in `src/`, as the [crate
-/// docs](crate#commands-that-write-code) say.
+/// docs](crate#commands-that-write-code) say. `sourcery:install` writes the migrations that the
+/// application lacks.
 pub struct SourceryServiceProvider;
 
 impl ServiceProvider for SourceryServiceProvider {
@@ -228,6 +229,7 @@ impl ServiceProvider for SourceryServiceProvider {
         app.commands().add::<Replay>();
         app.commands().add::<Erase>();
         app.commands().add::<List>();
+        app.commands().add::<Install>();
         app.commands().add::<MakeAggregate>();
         app.commands().add::<MakeProjector>();
         app.commands().add::<MakeReactor>();
@@ -336,8 +338,9 @@ impl Replay {
             None => replay_each(projector).await?,
         };
         console.line(format!(
-            "Asked for a replay of `{projector}` for {tenants} tenants; the background runs it, \
-             and a tenant's tables keep their rows until its replay begins."
+            "Asked for a replay of `{projector}` for {tenants} tenants; the background begins it \
+             within about 10 seconds when it builds nothing else, and a tenant's tables keep \
+             their rows until its replay begins."
         ));
         Ok(())
     }
@@ -370,8 +373,8 @@ impl Erase {
             )));
         }
         let tenant = self.tenant.unwrap_or_default();
-        let (reached, erased) = in_tenant(&tenant, erase(person.clone())).await;
-        match (reached?, erased) {
+        let (reached, erased) = in_tenant(&tenant, erase_and_tell(person.clone())).await;
+        let known = match (reached?, erased) {
             (Reached::Yes, Some(erased)) => erased?,
             (Reached::Gone, _) => {
                 return Err(laravel::Error::msg(format!(
@@ -384,12 +387,19 @@ impl Erase {
                      `sourcery:erase {person} --tenant={tenant}` again"
                 )));
             }
-        }
-        console.line(if tenant.is_empty() {
-            format!("Erased the person `{person}` of no tenant.")
+        };
+        let of = if tenant.is_empty() {
+            "no tenant".to_owned()
         } else {
-            format!("Erased the person `{person}` of the tenant `{tenant}`.")
-        });
+            format!("the tenant `{tenant}`")
+        };
+        match known {
+            Known::Yes => console.line(format!("Erased the person `{person}` of {of}.")),
+            Known::No => console.warn(format!(
+                "Sourcery had no data of a person `{person}` of {of}, so check the ID. The ID is \
+                 closed now. If it was wrong, delete its row of `sourcery_people`."
+            )),
+        }
         Ok(())
     }
 }

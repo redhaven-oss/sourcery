@@ -208,6 +208,45 @@ use serde::de::DeserializeOwned;
 /// }
 /// ```
 ///
+/// # An older event in a test
+///
+/// The example above tests a conversion without a database. To store an event of an older shape, for
+/// a test of a page or a projector, write an aggregate with the same stored name for the test. Its
+/// event set names the old struct:
+///
+/// ```no_run
+/// use redhaven_sourcery::{Aggregate, Event, EventSet, stream};
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Event, Serialize, Deserialize)]
+/// #[event(name = "order.placed")]
+/// struct OrderPlacedV1 {
+///     total: u64,
+/// }
+///
+/// #[derive(EventSet)]
+/// enum OldOrderEvent {
+///     Placed(OrderPlacedV1),
+/// }
+///
+/// #[derive(Default)]
+/// struct OldOrder;
+///
+/// impl Aggregate for OldOrder {
+///     const NAME: &'static str = "order";
+///     type Event = OldOrderEvent;
+///
+///     fn apply(&mut self, _: &OldOrderEvent) {}
+/// }
+///
+/// # async fn example() -> laravel::Result<()> {
+/// stream::<OldOrder>("7")
+///     .execute(|_| Ok::<_, laravel::Error>(vec![OrderPlacedV1 { total: 2500 }.into()]))
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
+///
 /// # Older events with personal data
 ///
 /// A new field with data of a person is a [`Personal`](crate::Personal), so its value never lies in

@@ -1408,9 +1408,42 @@ async fn sourcery_erase_erases_a_person_of_a_tenant_or_of_none() {
             .assert_successful()
             .assert_output_contains("Erased the person `ann` of the tenant `acme`.");
         assert_eq!(found_of("ann").await?, [""; 0]);
+        command("sourcery:erase ann")
+            .await
+            .assert_successful()
+            .assert_output_contains("Erased the person `ann` of no tenant.");
         command("sourcery:erase ann@example.com")
             .await
             .assert_failed();
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
+async fn sourcery_erase_warns_of_a_person_that_the_tenant_has_no_data_of() {
+    deployed("erase_unknown", None, async |app| {
+        append("acme", "1", vec![booked("ann")]).await?;
+        for (tenant, of) in [("", "no tenant"), ("globex", "the tenant `globex`")] {
+            let run = async {
+                app.command(&format!("sourcery:erase ann --tenant={tenant}"))
+                    .await
+            };
+            let result = bounded("the erasure", "a batch comes again", run).await;
+            result.assert_successful();
+            result.assert_error_output_contains(&format!(
+                "Sourcery had no data of a person `ann` of {of}, so check the ID."
+            ));
+            assert_eq!(result.output(), "");
+            assert_eq!(people(tenant).await?, [("ann".to_owned(), true)]);
+        }
+        assert_eq!(people("acme").await?, [("ann".to_owned(), false)]);
+
+        let text = secret("bob");
+        append("acme", "2", vec![Remarked { text }.into()]).await?;
+        let run = async { app.command("sourcery:erase bob --tenant=acme").await };
+        let result = bounded("the erasure", "a batch comes again", run).await;
+        result.assert_output_contains("Erased the person `bob` of the tenant `acme`.");
         Ok(())
     })
     .await;

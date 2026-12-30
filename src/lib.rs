@@ -13,12 +13,13 @@
 //! today's struct each time it reads it. [`Event`] says how a struct changes. One thing changes a
 //! stored event: the `redact` that you write for the [erasure of a person](#erase-a-person).
 //!
-//! The database keeps each stream, in the table `sourcery_events`. A migration of the application
-//! creates Sourcery's tables with [`create_tables!`], on the database that the migration runs on. A
-//! second migration adds columns to them with [`add_event_details!`]. A third one creates the tables
-//! of the reactions and the snapshots with [`add_reactions_and_snapshots!`]. An application with
-//! [personal data](#personal-data) adds [`add_personal_values!`]. One with a
-//! [synchronous projector](#synchronous-projectors) adds [`add_sync_projectors!`].
+//! The database keeps each stream, in the table `sourcery_events`. Migrations of the application
+//! create Sourcery's tables, on the database that they run on. `laravel sourcery:install` writes
+//! each one that the application lacks to `database/migrations`: [`create_tables!`],
+//! [`add_event_details!`], [`add_reactions_and_snapshots!`], [`add_personal_values!`] for
+//! [personal data](#personal-data), and [`add_sync_projectors!`] for
+//! [synchronous projectors](#synchronous-projectors). Run it again after an update of Sourcery.
+//!
 //! Add [`SourceryServiceProvider`] to the application's providers. Its own migration creates the
 //! tables of the poller, and it runs the step, the projectors, and the reactors in the background.
 //! [`stream`] names a stream. Its [`state`](Stream::state) reads the events, and
@@ -537,7 +538,8 @@
 //! - The revision is an integer from 1, and 1 without the argument. A revision over 1 needs `clear`.
 //! - `clear` deletes the tenant's rows of each table that the projector writes. The rules of the
 //!   handler hold for it too: it writes through `laravel::db`, on the default connection, and does
-//!   nothing outside the database. It can run more than once.
+//!   nothing outside the database. It can run more than once. It runs in the scope of the tenant, as
+//!   the handler does.
 //! - The first round of a replay is one transaction. It runs `clear`, then the handler on the first
 //!   200 events at most, and moves the checkpoint there. So the readers of a tenant with 200 events
 //!   or fewer go straight from the old tables to the new ones.
@@ -569,7 +571,8 @@
 //!
 //! `laravel sourcery:replay sales` asks for the same replay with no change to the code, as for
 //! damaged tables. It asks for each tenant that has a checkpoint of the projector, or for one with
-//! `--tenant=acme`. It only marks the checkpoints, and the background replays them. When the command
+//! `--tenant=acme`. It only marks the checkpoints, and the background replays them. It looks for
+//! them each 10 seconds when it builds nothing. When the command
 //! ends early, run it again: a tenant that already replayed then replays once more. The projector
 //! needs `clear`.
 //!
@@ -624,8 +627,9 @@
 //!   its `correlation_id`. The other [`metadata`] doesn't pass on.
 //! - A reactor that appends events that it handles itself goes on until its command returns no
 //!   events.
-//! - A new reactor handles the events that were appended since the program with it first ran, also
-//!   in a tenant that is created later. It never handles an older event. `sourcery_reactors` holds
+//! - A new reactor handles the events that were appended since the first web server, queue worker,
+//!   or `sourcery:work` with it started, also in a tenant that is created later. Another command,
+//!   such as a seeder, doesn't start it. It never handles an older event. `sourcery_reactors` holds
 //!   the time.
 //! - A reactor never replays, because each effect would repeat: [`Error::ReactorReplay`]. It has no
 //!   revision and no `clear`. A reactor with a new stored name is a new reactor.
@@ -867,7 +871,9 @@
 //!   tables are incomplete until then. A projector with neither stops the erasure with
 //!   [`Error::NoErase`] before anything changed.
 //! - The rules of `clear` hold for `erase` too: it writes through `laravel::db`, does nothing outside
-//!   the database, and can run more than once.
+//!   the database, runs in the scope of the tenant, and can run more than once.
+//! - The command warns when Sourcery had no data of the person, as after a typing error. It closes
+//!   the ID all the same. If the ID was wrong, delete its row of `sourcery_people`.
 //! - It deletes the stored error of each of those projectors, and of each reactor of those event
 //!   types, because an error can quote a value.
 //! - An older event can hold a plain value, from before its field was a `Personal`. The erasure

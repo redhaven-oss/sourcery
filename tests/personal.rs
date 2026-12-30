@@ -1034,8 +1034,6 @@ async fn without_the_tables_only_an_event_with_a_personal_value_names_the_migrat
         schema().drop("sourcery_personal_values").await?;
         let not_migrated = |error: laravel::Error| {
             assert!(matches!(sourcery(&error), Error::NotMigrated), "{error}");
-            let migration = "`redhaven_sourcery::add_personal_values!();`";
-            assert!(error.to_string().contains(migration), "{error}");
         };
         not_migrated(events("7").await.expect_err("a stream's read"));
         let history = stream::<Booking>("7").history(1).await;

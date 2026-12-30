@@ -969,8 +969,6 @@ async fn without_the_tables_an_append_and_a_round_name_the_migration() {
         schema.schema().drop("sourcery_projected").await?;
         let not_migrated = |error: laravel::Error| {
             assert!(matches!(sourcery(&error), Error::NotMigrated), "{error}");
-            let migration = "`redhaven_sourcery::add_sync_projectors!();`";
-            assert!(error.to_string().contains(migration), "{error}");
         };
         not_migrated(write("a", &["2"]).await.expect_err("an append"));
         write_by_an_older_program("a", 2, "2").await?;

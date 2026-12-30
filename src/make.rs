@@ -5,15 +5,28 @@
 )]
 
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
 
 use laravel::ErrorContext;
 use laravel::console::{Console, clap};
 use laravel::str::Str;
+use laravel::time::ToSpan;
 
 use crate::projector::projectors;
 
 const LIBRARY: &str = "src/lib.rs";
+const MIGRATIONS: &str = "database/migrations";
+const EACH_MIGRATION: [(&str, &str); 5] = [
+    ("create_tables", "create_sourcery_tables"),
+    ("add_event_details", "add_sourcery_event_details"),
+    (
+        "add_reactions_and_snapshots",
+        "add_sourcery_reactions_and_snapshots",
+    ),
+    ("add_personal_values", "add_sourcery_personal_values"),
+    ("add_sync_projectors", "add_sourcery_sync_projectors"),
+];
 const RUSTFMT_WIDTH: usize = 100;
 const KEYWORDS: [&str; 51] = [
     "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
@@ -106,6 +119,85 @@ impl MakeReactor {
     }
 }
 
+#[derive(clap::Parser)]
+#[command(
+    name = "sourcery:install",
+    about = "Creates each migration of Sourcery that the application lacks"
+)]
+pub(crate) struct Install {}
+
+#[laravel::console::command]
+impl Install {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        let base = folder_of_the_code("sourcery:install")?;
+        let mut code = String::new();
+        read_each(&base.join(MIGRATIONS), &mut code)
+            .with_context(|| format!("failed to read `{MIGRATIONS}`"))?;
+        let mut at = laravel::now();
+        let mut has_each = true;
+        for (migration, name) in EACH_MIGRATION {
+            if code.contains(&format!("{migration}!(")) {
+                continue;
+            }
+            has_each = false;
+            let path = format!("{MIGRATIONS}/{}_{name}.rs", at.strftime("%Y_%m_%d_%H%M%S"));
+            write_new(
+                &base.join(&path),
+                &format!("redhaven_sourcery::{migration}!();\n"),
+            )
+            .with_context(|| format!("failed to write `{path}`"))?;
+            console.success(format!("Created the migration at `{path}`."));
+            at = at.checked_add(1.second())?;
+        }
+        console.info(if has_each {
+            "The application has each migration of Sourcery already."
+        } else {
+            "Run `laravel migrate` next."
+        });
+        Ok(())
+    }
+}
+
+fn read_each(folder: &Path, code: &mut String) -> io::Result<()> {
+    let entries = match fs::read_dir(folder) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.is_dir() {
+            read_each(&path, code)?;
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            for line in fs::read_to_string(&path)?.lines() {
+                code.extend(line.split("//").next());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn folder_of_the_code(command: &str) -> laravel::Result<PathBuf> {
+    let base = laravel::config().app.base_path.clone();
+    if !base.join(LIBRARY).exists() {
+        return Err(laravel::Error::msg(format!(
+            "there is no `{LIBRARY}` in `{}`; run `{command}` where the code of the application is",
+            base.display()
+        )));
+    }
+    Ok(base)
+}
+
+fn write_new(file: &Path, code: &str) -> io::Result<()> {
+    if let Some(folder) = file.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(file)?
+        .write_all(code.as_bytes())
+}
+
 struct Name {
     snake: String,
     pascal: String,
@@ -155,16 +247,9 @@ fn make_handler(
 }
 
 fn create(console: &mut Console, kind: &str, name: &Name, code: &str) -> laravel::Result<()> {
-    let base = laravel::config().app.base_path.clone();
+    let base = folder_of_the_code(&format!("make:{kind}"))?;
     let folder = format!("{kind}s");
     let path = format!("src/{folder}/{}.rs", name.snake);
-    if !base.join(LIBRARY).exists() {
-        return Err(laravel::Error::msg(format!(
-            "there is no `{LIBRARY}` in `{}`; run `make:{kind}` where the code of the application \
-             is",
-            base.display()
-        )));
-    }
     if base.join(&path).exists() {
         return Err(laravel::Error::msg(format!(
             "`{path}` exists already; give the {kind} another name, or delete the file"
@@ -187,15 +272,7 @@ fn create(console: &mut Console, kind: &str, name: &Name, code: &str) -> laravel
         }
     }
 
-    let write = || {
-        fs::create_dir_all(base.join("src").join(&folder))?;
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(base.join(&path))?
-            .write_all(code.as_bytes())
-    };
-    write().with_context(|| format!("failed to write `{path}`"))?;
+    write_new(&base.join(&path), code).with_context(|| format!("failed to write `{path}`"))?;
     console.success(format!("Created the {kind} at `{path}`."));
     for (file, module, line) in missing {
         let append = || {
