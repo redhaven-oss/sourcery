@@ -1,0 +1,11 @@
+{% macro money(money) %}{{ money.cents // 100 }}.{{ "%02d"|format(money.cents % 100) }} {{ money.currency }}{% endmacro %}
+
+{% macro field(name, label, type="text", step=none) %}
+    <p>
+        <label for="{{ name }}">{{ label }}</label>
+        <input id="{{ name }}" name="{{ name }}" type="{{ type }}" value="{{ old(name, "") }}" required
+            {% if step %}step="{{ step }}" min="{{ step }}"{% endif %}
+            {% if error(name) %}aria-invalid="true" aria-describedby="{{ name }}-error"{% endif %}>
+        {% if error(name) %}<span class="error" id="{{ name }}-error">{{ error(name) }}</span>{% endif %}
+    </p>
+{% endmacro %}

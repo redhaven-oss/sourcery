@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>{% block title %}{% endblock %} - {{ app_name }}</title>
+        <link rel="icon" href="/favicon.ico">
+        <link rel="stylesheet" href="/app.css">
+    </head>
+    <body>
+        {% if staff is defined %}
+            <header>
+                <nav aria-label="Main">
+                    <a href="/orders">Orders</a>
+                    <a href="/sales">Sales</a>
+                    <a href="/customers">Customers</a>
+                </nav>
+                <p>{{ shop }}: you are {{ staff|capitalize }}. <a href="/staff">Change</a></p>
+            </header>
+        {% endif %}
+        <main>
+            {% if session("status") %}<p class="notice" role="status">{{ session("status") }}</p>{% endif %}
+            {% if session("refused") %}<p class="notice refused" role="alert">{{ session("refused") }}</p>{% endif %}
+            <h1>{{ self.title() }}</h1>
+            {% block content %}{% endblock %}
+        </main>
+    </body>
+</html>

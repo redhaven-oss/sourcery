@@ -1,0 +1,39 @@
+{% extends "layouts.app" %}
+
+{% block title %}Customers{% endblock %}
+
+{% block content %}
+    <table>
+        <caption>Customers with personal data</caption>
+        <thead>
+            <tr>
+                <th scope="col">Name</th>
+                <th scope="col">Email</th>
+                <th scope="col" class="number">Orders</th>
+                <th scope="col">Personal data</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for customer in customers %}
+                <tr>
+                    <td>{{ customer.name }}</td>
+                    <td>{{ customer.email }}</td>
+                    <td class="number">{{ customer.orders }}</td>
+                    <td>
+                        <details>
+                            <summary>Erase {{ customer.name }}</summary>
+                            <p>The orders stay. The name and the address are gone for ever.</p>
+                            <form method="POST" action="{{ route("customers::destroy", customer) }}">
+                                {{ csrf_field() }}
+                                <input type="hidden" name="_method" value="DELETE">
+                                <button>Erase for ever</button>
+                            </form>
+                        </details>
+                    </td>
+                </tr>
+            {% else %}
+                <tr><td colspan="4">No customers.</td></tr>
+            {% endfor %}
+        </tbody>
+    </table>
+{% endblock %}

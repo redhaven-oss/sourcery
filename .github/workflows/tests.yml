@@ -96,6 +96,37 @@ jobs:
         env:
           SOURCERY_TEST_DATABASE: mariadb://root:secret@127.0.0.1:3307/sourcery
 
+  # The example app, a package of its own outside the workspace.
+  showcase:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/showcase
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: secret
+          POSTGRES_DB: showcase
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: examples/showcase
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - name: The tests on SQLite
+        run: cargo test
+      - name: The tests on PostgreSQL
+        run: cargo test
+        env:
+          DATABASE_URL: postgres://postgres:secret@127.0.0.1:5432/showcase
+
   # The mutants in the pull request's own lines, on each database. Each shard tests a quarter of
   # them, so the four run at the same time.
   mutants:
@@ -162,7 +193,7 @@ jobs:
   # The branch rules ask for this job alone, so a new job counts when `needs` names it.
   passed:
     if: always()
-    needs: [semver, rules, tests, mutants]
+    needs: [semver, rules, tests, showcase, mutants]
     runs-on: ubuntu-latest
     steps:
       - run: jq -e 'all(.result == "success" or .result == "skipped")' <<<"$NEEDS"

@@ -1,0 +1,103 @@
+:root {
+    color-scheme: light dark;
+    font: 1rem/1.5 system-ui, sans-serif;
+}
+
+body {
+    max-width: 56rem;
+    margin: 0 auto;
+    padding: 1rem;
+}
+
+header,
+nav,
+.actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 1rem;
+}
+
+header {
+    justify-content: space-between;
+    border-bottom: 1px solid;
+}
+
+.fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+    align-items: start;
+    gap: 1rem;
+    margin-bottom: 2rem;
+}
+
+.fields p {
+    margin: 0;
+}
+
+/* Beside the inputs, below the height of a label. */
+.fields button {
+    margin-top: 1.5rem;
+}
+
+label,
+.error {
+    display: block;
+}
+
+input,
+select,
+button {
+    box-sizing: border-box;
+    padding: 0.5rem 0.75rem;
+    font: inherit;
+}
+
+.fields input,
+.fields select {
+    width: 100%;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+caption {
+    text-align: left;
+    font-weight: bold;
+}
+
+th,
+td {
+    padding: 0.5rem;
+    border-bottom: 1px solid;
+    text-align: left;
+    vertical-align: top;
+}
+
+.number {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+dt {
+    font-weight: bold;
+}
+
+dd {
+    margin: 0 0 0.5rem;
+}
+
+.notice {
+    padding: 0.75rem;
+    border-left: 0.25rem solid light-dark(#1a7f37, #3fb950);
+}
+
+.refused {
+    border-color: light-dark(#b42318, #ff7b72);
+}
+
+.error {
+    color: light-dark(#b42318, #ff7b72);
+}
