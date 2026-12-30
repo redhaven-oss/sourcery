@@ -1,8 +1,8 @@
 name: Mutants
 
 # Every mutant of the crate, on each database. A pull request tests only the mutants in its own
-# lines, in tests.yml. Each shard tests an eighth of the mutants, to stay inside the time limit of
-# a job.
+# lines, in tests.yml. Each shard tests a sixteenth of the mutants, to stay inside the time limit
+# of a job.
 on:
   schedule:
     # Mondays at 5:00 AM EST, which is 6:00 AM EDT.
@@ -16,11 +16,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     env:
       # Git's empty tree. The diff from it holds each line of the crate.
       MUTANTS_BASE: 4b825dc642cb6eb9a060e54bf8d69288fbee4904
-      SHARD: ${{ matrix.shard }}/8
+      SHARD: ${{ matrix.shard }}/16
     services:
       postgres:
         image: postgres:17
