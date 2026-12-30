@@ -1416,6 +1416,30 @@ async fn a_slot_with_nothing_due_waits_a_second_for_a_signal_and_visits_it() {
         .await;
 }
 
+/// The time between two polls counts from the end of the first. So a slot whose polls take longer
+/// than that time still visits.
+#[laravel::test]
+async fn a_slot_whose_polls_take_longer_than_the_time_between_two_still_visits() {
+    let deployment = Deployment::new("poller_slow_polls");
+    let app = deployment.configure().create();
+    deployment
+        .run(app.clone(), async || {
+            append_in("slow_polls").await?;
+            take(&app).await;
+            db::manager().before_executing(|query| {
+                let sql = query.sql.to_ascii_lowercase();
+                if sql.starts_with("select") && sql.contains("sourcery_signals") {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Ok(())
+            });
+            slot(&app, 0).await;
+            assert_eq!(ran_for("slow_polls").len(), 3);
+            Ok(())
+        })
+        .await;
+}
+
 #[laravel::test]
 async fn a_claim_that_fails_returns_the_database_s_error_and_claims_nothing() {
     let deployment = Deployment::new("poller_claim_error");
