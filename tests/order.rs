@@ -864,6 +864,21 @@ fn on_the_end_of_a_page(lock: &Held) -> bool {
     lock.key.contains("supremum")
 }
 
+/// Drains each tenant, and empties the table `sourcery_unpositioned` of the rows that are deleted
+/// already. Those stay in their pages until the server's purge removes them. It then merges a page
+/// into the next one, and moves a step's lock on the end of that page to the first record of the
+/// next one.
+async fn start_with_no_old_rows() -> laravel::Result<()> {
+    for of in ["acme", "globex", "initech", ""] {
+        drain(of).await?;
+    }
+    db::default_connection()?
+        .query("TRUNCATE TABLE sourcery_unpositioned")
+        .statement()
+        .await?;
+    Ok(())
+}
+
 #[laravel::test]
 async fn a_step_of_a_batch_that_is_the_whole_table_locks_its_rows_alone_and_waits_for_no_append() {
     let deployment = Deployment::new("order_locks");
@@ -885,9 +900,7 @@ async fn a_step_of_a_batch_that_is_the_whole_table_locks_its_rows_alone_and_wait
                 .flat_map(|size| [(size, 1, false), (size, 2, false), (size, 1, true), (size, 2, true)])
             {
                 let case = format!("{size} rows of acme, of {tenants} tenants, an open append: {open}");
-                for of in ["acme", "globex", "initech", ""] {
-                    drain(of).await?;
-                }
+                start_with_no_old_rows().await?;
                 append("acme", "7", size).await?;
                 if tenants == 2 {
                     append("globex", "7", size).await?;
