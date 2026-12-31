@@ -947,8 +947,8 @@
 //!
 //! A tenancy package runs each piece of work in a tenant, or in central, which is work for the
 //! platform and for no tenant. It says so through the crate `redhaven-tenant-contract`, which
-//! Sourcery reads. Sourcery needs Tenantry 0.15 or later. Tenantry 0.12.1 can't let Sourcery's
-//! poller run work in its tenants: an application with it fails to boot with [`Error::NoVisits`],
+//! Sourcery reads. Sourcery needs a Tenantry with the same `laravel-rust` version. Tenantry 0.12.1
+//! can't let Sourcery's poller run work in its tenants: an application with it fails to boot with [`Error::NoVisits`],
 //! before any SQL. A Tenantry before 0.12.1 says nothing through `redhaven-tenant-contract`. Adding
 //! a crate doesn't update the lock file, so an application that already has Tenantry can keep an
 //! earlier one when it adds Sourcery. The provider of an earlier Tenantry sets a section of the
