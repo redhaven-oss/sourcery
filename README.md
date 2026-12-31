@@ -132,13 +132,10 @@ The aggregate comes with an event, a command, and a test. A projector or a [reac
 
 ## A synchronous projector
 
-A projector runs in the background, a moment after the command. With `sync`, it runs inside `execute`, in the same transaction:
+A projector runs in the background, a moment after the command. With `sync`, it runs inside `execute`, in the same transaction. The handler stays the same:
 
 ```rust,ignore
 #[projector(name = "orders", sync)]
-async fn orders(event: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
-    // ...
-}
 ```
 
 Use `sync` when users must see their own change on the next page, and the projector is quick. Use the background for the rest.
@@ -194,12 +191,15 @@ let page = stream::<Order>(id).history(50).await?;
 for past in &page {
     let user: Option<i64> = past.metadata("user_id");
     match &past.event {
-        Ok(OrderEvent::Placed(placed)) => println!("{} {user:?} placed {}", past.appended_at, placed.total),
+        Ok(OrderEvent::Placed(placed)) => {
+            println!("{} {user:?} placed {}", past.appended_at, placed.total);
+        }
         Err(_) => println!("{} an event that this version can't show", past.appended_at),
     }
 }
 if let Some(last) = page.last() {
     let older = stream::<Order>(id).history_before(last.version, 50).await?;
+    println!("the next page has {} events", older.len());
 }
 ```
 
@@ -283,7 +283,17 @@ Or run `laravel sourcery:erase 42 --tenant=acme`. It deletes the values and the 
 ```rust,ignore
 #[projector(name = "orders", erase = forget)]
 async fn orders(event: OrderEvent, recorded: &Recorded) -> laravel::Result<()> {
-    // ...
+    let OrderEvent::Placed(placed) = event;
+    db::table("orders")
+        .insert(values! {
+            tenant_id: recorded.tenant.as_str(),
+            id: recorded.stream_id.as_str(),
+            total: placed.total,
+            customer_id: placed.email.person(),
+            email: placed.email.get(),
+        })
+        .await?;
+    Ok(())
 }
 
 async fn forget(tenant: &str, person: &str) -> laravel::Result<()> {
@@ -304,13 +314,10 @@ async fn forget(tenant: &str, person: &str) -> laravel::Result<()> {
 
 ## Snapshots
 
-A stream of 1,000 small events loads in a few milliseconds, so most aggregates need no snapshots. For streams of thousands of events, derive `PartialEq`, `Serialize`, and `Deserialize` on the aggregate, and add one line:
+A stream of 1,000 small events loads in a few milliseconds, so most aggregates need no snapshots. For streams of thousands of events, derive `PartialEq`, `Serialize`, and `Deserialize` on the aggregate, and add one line to its `impl Aggregate`:
 
 ```rust,ignore
-impl Aggregate for Account {
-    const SNAPSHOTS: Option<Snapshots<Self>> = Snapshots::ON;
-    // ...
-}
+const SNAPSHOTS: Option<Snapshots<Self>> = Snapshots::ON;
 ```
 
 Sourcery then saves the state each 1,000 events, and loads only the events after it. After a deploy, each long stream loads in full once. You can delete the rows of `sourcery_snapshots` at any time. When you change stored events by hand, delete the snapshot of their stream too.
