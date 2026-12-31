@@ -14,7 +14,7 @@ export CARGO_TARGET_DIR="$PWD/target"
 
 # Each folder of code in any of the repositories that share this file. Git passes over the others.
 paths=(src crates contract adapters rules tests database build.rs with-tenantry prototypes examples
-  compile-errors test-sftp Cargo.toml clippy.toml rust-toolchain.toml scripts)
+  compile-errors test-sftp readme README.md Cargo.toml clippy.toml rust-toolchain.toml scripts)
 if grep -rqsF --exclude-dir=target 'changed by cargo-mutants' src crates contract/src adapters; then
   # cargo-mutants is testing a mutant in place, and puts the code back after it.
   exit 0

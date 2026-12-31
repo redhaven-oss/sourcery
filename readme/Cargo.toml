@@ -1,0 +1,21 @@
+[package]
+name = "redhaven-sourcery-readme"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The Rust examples of Sourcery's README, compiled. Never published."
+license.workspace = true
+repository.workspace = true
+# `tests/examples.rs` checks that each Rust example of `README.md` is in this crate, token for token.
+publish = false
+
+# Its library is empty, and needs nothing. So a build of the workspace's libraries, such as
+# `cargo doc` in `scripts/check`, builds no driver for it.
+[dev-dependencies]
+laravel-rust = { version = "0.7", default-features = false, features = ["database-sqlite"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+redhaven-sourcery = { path = ".." }
+serde = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true

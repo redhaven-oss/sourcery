@@ -1,9 +1,10 @@
 # Each crate of `crates/` is a member, and a default member, so that `cargo test` runs its tests.
 # So is `with-tenantry`, which holds the tests of Sourcery with Tenantry, and is never published.
 # So is `compile-errors`, which holds the tests of the compile errors, and is never published.
+# So is `readme`, which holds the Rust examples of the README, and is never published.
 [workspace]
-members = ["crates/macros", "compile-errors", "with-tenantry"]
-default-members = [".", "crates/macros", "compile-errors", "with-tenantry"]
+members = ["crates/macros", "compile-errors", "readme", "with-tenantry"]
+default-members = [".", "crates/macros", "compile-errors", "readme", "with-tenantry"]
 # The showcase app is a package of its own, with its own lock file and build folder.
 exclude = ["examples/showcase"]
 

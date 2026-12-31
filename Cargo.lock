@@ -3059,6 +3059,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "redhaven-sourcery-readme"
+version = "0.7.4"
+dependencies = [
+ "laravel-rust",
+ "proc-macro2",
+ "redhaven-sourcery",
+ "serde",
+]
+
+[[package]]
 name = "redhaven-sourcery-with-tenantry"
 version = "0.7.4"
 dependencies = [
