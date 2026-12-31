@@ -41,6 +41,7 @@ use std::sync::{Mutex, PoisonError};
 
 use laravel::context;
 use laravel::str::Uuid;
+use laravel::time::Timestamp;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -51,6 +52,7 @@ use crate::marker;
 const VALUES: &str = "sourcery.metadata";
 pub(crate) const CORRELATION_ID: &str = "correlation_id";
 const CAUSATION_ID: &str = "causation_id";
+pub(crate) const IMPORTED_AT: &str = "sourcery_imported_at";
 
 static CHANGES: Mutex<()> = Mutex::new(());
 
@@ -60,6 +62,10 @@ pub(crate) struct Metadata(pub(crate) Option<Value>);
 impl Metadata {
     pub(crate) fn get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
         T::deserialize(self.0.as_ref()?.get(key)?).ok()
+    }
+
+    pub(crate) fn imported_at(&self) -> Option<Timestamp> {
+        self.get(IMPORTED_AT)
     }
 }
 
@@ -136,6 +142,15 @@ pub fn add(key: &str, value: impl Serialize) {
 
 pub(crate) fn of_an_append() -> Value {
     changed(|_| ())
+}
+
+pub(crate) fn of_an_import() -> Value {
+    let mut metadata = of_an_append();
+    if let Some(values) = metadata.as_object_mut() {
+        let now = laravel::now().timestamp().to_string();
+        values.insert(IMPORTED_AT.to_owned(), now.into());
+    }
+    metadata
 }
 
 pub(crate) async fn caused_by<T>(

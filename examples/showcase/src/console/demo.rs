@@ -1,10 +1,11 @@
 use laravel::console::{Console, command};
 use laravel::db;
-use redhaven_sourcery::{Aggregate, EventSet, Personal, metadata, stream};
+use laravel::time::Timestamp;
+use redhaven_sourcery::{Aggregate, EventSet, Imported, Personal, metadata, stream};
 use redhaven_tenantry::{TenantId, TenantModel, run, tenants};
 use serde_json::json;
 
-use crate::aggregates::order::{Order, OrderPlaced, OrderPlacedV1};
+use crate::aggregates::order::{Order, OrderPaid, OrderPlaced, OrderPlacedV1, OrderShipped};
 use crate::models::OrderSummary;
 use crate::money::{Currency, Money};
 use crate::staff::Staff;
@@ -35,6 +36,8 @@ async fn orders() -> laravel::Result<()> {
     if OrderSummary::ours().exists().await? {
         return Ok(());
     }
+
+    import().await?;
 
     metadata::add("staff", Staff::Ada);
     stream::<OldOrder>("demo-1")
@@ -74,6 +77,33 @@ async fn orders() -> laravel::Result<()> {
     }
     stream::<Order>("demo-2").execute(Order::pay).await?;
 
+    Ok(())
+}
+
+/// An order of the shop's system before this app, with its real days. No reactor sees it, so its
+/// customer gets no mail.
+async fn import() -> laravel::Result<()> {
+    let at = |text: &str| text.parse::<Timestamp>();
+    let total = Money {
+        cents: 1800,
+        currency: Currency::Usd,
+    };
+    let placed = OrderPlaced {
+        name: Personal::new("demo-ines", "Ines Costa".to_owned()),
+        email: Personal::new("demo-ines", "ines@example.com".to_owned()),
+        item: "Milk jug".to_owned(),
+        total,
+    };
+    let imported = stream::<Order>("old-1")
+        .import([
+            (at("2019-11-28T15:20:00Z")?, placed.into()),
+            (at("2019-11-29T09:05:00Z")?, OrderPaid { amount: total }.into()),
+            (at("2019-12-02T13:40:00Z")?, OrderShipped {}.into()),
+        ])
+        .await?;
+    if imported == Imported::StreamExists {
+        return Err(laravel::Error::msg("the order `old-1` is there already"));
+    }
     Ok(())
 }
 

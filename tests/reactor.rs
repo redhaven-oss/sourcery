@@ -19,7 +19,9 @@ use laravel::str::Uuid;
 use laravel::testing::prelude::*;
 use laravel::time::{Timestamp, ToSpan};
 use redhaven_sourcery::__private::{Ended, LIMITS, Limits, Poller, Ran, React};
-use redhaven_sourcery::{Error, EventSet, Recorded, metadata, projector, reactor, stream};
+use redhaven_sourcery::{
+    Error, EventSet, Imported, Recorded, metadata, projector, reactor, stream,
+};
 use tokio::sync::Notify;
 
 mod queue_tables {
@@ -846,6 +848,48 @@ async fn a_new_reactor_starts_at_the_first_new_event_of_an_old_tenant_and_reads_
             1,
             "the first event of a later tenant"
         );
+        Ok(())
+    })
+    .await;
+}
+
+/// Imports `placed` events with the time `at` to the stream `id` of `tenant`.
+async fn import(tenant: &str, id: &str, placed: u64, at: Timestamp) -> laravel::Result<()> {
+    let events = (1..=placed).map(|total| (at, OrderPlaced { total }.into()));
+    let stream = stream::<Order>(id);
+    let import = stream.import(events.collect::<Vec<_>>());
+    let done = redhaven_tenant_contract::enter(scope(tenant), import).await?;
+    assert_eq!(done, Imported::Done);
+    drain(tenant).await
+}
+
+#[laravel::test]
+async fn no_reactor_handles_an_imported_event_and_a_new_one_finds_the_new_events_before_it() {
+    deployed("reactor_import", async |app| {
+        let old = Timestamp::now().checked_sub(24.hours())?;
+        let start = Timestamp::now().checked_sub(1.hour())?;
+        place("import", "1", 300).await?;
+        age("import", 298, Timestamp::now()).await?;
+        // More than the first page of the walk back, so that a page holds imported events alone.
+        import("import", "2", 250, old).await?;
+        import("import", "3", 1, Timestamp::now()).await?;
+        started(&app).await?;
+        db::table("sourcery_reactors")
+            .update(values! { started_at: start })
+            .await?;
+
+        while run("mail", "import", LIMITS).await?.end != Ended::Done {}
+
+        let positions = async || {
+            let rows = reactions("import").await?;
+            Ok::<_, laravel::Error>(rows.iter().map(|row| row.position).collect::<Vec<_>>())
+        };
+        assert_eq!(positions().await?, [299, 300]);
+
+        import("import", "4", 1, Timestamp::now()).await?;
+        place("import", "4", 1).await?;
+        while run("mail", "import", LIMITS).await?.end != Ended::Done {}
+        assert_eq!(positions().await?, [299, 300, 553]);
         Ok(())
     })
     .await;

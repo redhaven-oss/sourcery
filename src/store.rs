@@ -48,7 +48,7 @@ const EVENTS_OF_ONE_READ_OF_VALUES: usize = 500;
 /// | `version` | The event's version: its place in its stream, from 1 |
 /// | `event` | The event's stored name, of 128 characters at most |
 /// | `payload` | The event's payload, as JSON |
-/// | `appended_at` | When the event was appended, from `laravel::now()` |
+/// | `appended_at` | When the event was appended, from `laravel::now()`. For an imported event, the time that [`import`](crate::Stream::import) got |
 ///
 /// A unique index on `tenant_id`, `aggregate`, `stream_id`, and `version` stops two writers of one
 /// version. So two tenants never conflict. On MySQL and MariaDB, the four text columns compare each
@@ -589,6 +589,16 @@ pub struct Stream<A> {
 #[non_exhaustive]
 pub struct Executed {}
 
+/// What [`Stream::import`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "an import leaves a stream that has events already as it is, and only this says so"]
+pub enum Imported {
+    /// The stream has the events now.
+    Done,
+    /// The stream had events already, and the import changed nothing.
+    StreamExists,
+}
+
 /// An event of a stream's history, from [`Stream::history`] and [`Stream::history_before`].
 ///
 /// It has no position. The newest events have none yet: a step gives it to them after the append.
@@ -602,8 +612,12 @@ pub struct PastEvent<E> {
     /// The event's version: its place in its stream, from 1.
     pub version: i64,
     /// When the event was appended, from `laravel::now()` on the application's server. A later
-    /// version can have an earlier time, as when the clocks of two servers differ.
+    /// version can have an earlier time, as when the clocks of two servers differ. For an imported
+    /// event, it is the time that [`import`](Stream::import) got.
     pub appended_at: Timestamp,
+    /// When [`import`](Stream::import) brought the event in. `None` for an event that
+    /// [`execute`](Stream::execute) appended.
+    pub imported_at: Option<Timestamp>,
     /// The event, as today's struct. Or why this program can't read it: [`Error::UnknownEvent`],
     /// [`Error::NewerShape`], or [`Error::InvalidPayload`]. The text of the last one can quote a
     /// value of the payload, also a personal one.
@@ -764,6 +778,97 @@ impl<A: Aggregate> Stream<A> {
     where
         E: Into<laravel::Error>,
     {
+        self.append(command, None).await?;
+        Ok(Executed {})
+    }
+
+    /// Appends the events of an older system as a new stream, each with the time at which it
+    /// happened.
+    ///
+    /// ```no_run
+    /// # use laravel::time::Timestamp;
+    /// # use redhaven_sourcery::{Aggregate, Event, EventSet, Imported, stream};
+    /// # use serde::{Deserialize, Serialize};
+    /// # #[derive(Event, Serialize, Deserialize)]
+    /// # #[event(name = "order.placed")]
+    /// # struct OrderPlaced { total: u64 }
+    /// # #[derive(Event, Serialize, Deserialize)]
+    /// # #[event(name = "order.shipped")]
+    /// # struct OrderShipped {}
+    /// # #[derive(EventSet)]
+    /// # enum OrderEvent { Placed(OrderPlaced), Shipped(OrderShipped) }
+    /// # #[derive(Default)]
+    /// # struct Order;
+    /// # impl Aggregate for Order {
+    /// #     const NAME: &'static str = "order";
+    /// #     type Event = OrderEvent;
+    /// #     fn apply(&mut self, _: &OrderEvent) {}
+    /// # }
+    /// # struct Old { id: i64, total: u64, placed_at: Timestamp, shipped_at: Timestamp }
+    /// # async fn example(old: Old) -> laravel::Result<()> {
+    /// let imported = stream::<Order>(old.id)
+    ///     .import([
+    ///         (old.placed_at, OrderPlaced { total: old.total }.into()),
+    ///         (old.shipped_at, OrderShipped {}.into()),
+    ///     ])
+    ///     .await?;
+    /// if imported == Imported::StreamExists {
+    ///     println!("the order {} is there already", old.id);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The time is the event's `appended_at`, in [`Recorded`](crate::Recorded::appended_at) and in
+    /// [`PastEvent`]. Their `imported_at` is the time of the import.
+    ///
+    /// No reactor handles an imported event, and none does later. Each projector handles it.
+    ///
+    /// The import has all the events or none, in one transaction. A stream that has events already
+    /// stays as it is: [`Imported::StreamExists`]. So an import of many streams that stopped can run
+    /// again from its start.
+    ///
+    /// The rest is as in [`execute`](Self::execute): the metadata, the synchronous projectors, the
+    /// conflicts, and a transaction of the caller.
+    ///
+    /// The [crate docs](crate#import-old-data) say how to import many streams.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ImportFromTheFuture`], and the errors of [`execute`](Self::execute), without those
+    /// of a command.
+    pub async fn import(
+        &self,
+        events: impl IntoIterator<Item = (Timestamp, A::Event)>,
+    ) -> laravel::Result<Imported> {
+        let events: Vec<_> = events.into_iter().collect();
+        let now = laravel::now().timestamp();
+        if let Some((version, (at, _))) = (1..).zip(&events).find(|(_, (at, _))| *at > now) {
+            return Err(Error::ImportFromTheFuture {
+                aggregate: A::NAME,
+                id: self.id.clone(),
+                version,
+                appended_at: *at,
+            }
+            .into());
+        }
+        let command = |_: &A| Ok::<_, laravel::Error>(Vec::new());
+        let appended = self.append(command, Some(&events)).await?;
+        Ok(if appended || events.is_empty() {
+            Imported::Done
+        } else {
+            Imported::StreamExists
+        })
+    }
+
+    async fn append<E>(
+        &self,
+        command: impl Fn(&A) -> Result<Vec<A::Event>, E>,
+        import: Option<&[(Timestamp, A::Event)]>,
+    ) -> laravel::Result<bool>
+    where
+        E: Into<laravel::Error>,
+    {
         let tenant = self.check()?;
         if let Some(projector) = projector::synchronous_handler() {
             return Err(Error::ExecuteInSyncProjector { projector }.into());
@@ -787,20 +892,21 @@ impl<A: Aggregate> Stream<A> {
             let mut hold = Hold::default();
             let mut unsaved = None;
             let done = db::transaction(async |_| {
-                if self
+                let appended = self
                     .decide(
                         &command,
+                        import,
                         &tenant,
                         build.as_deref(),
                         [&added, &handling],
                         &mut unsaved,
                     )
-                    .await?
-                {
+                    .await?;
+                if appended {
                     hold.last(tenant.as_str(), Work::Stream(A::NAME), !owned)
                         .await?;
                 }
-                Ok(Executed {})
+                Ok(appended)
             })
             .await;
             match hold.after(done) {
@@ -832,11 +938,11 @@ impl<A: Aggregate> Stream<A> {
                     }
                     .into());
                 }
-                Ok(executed) => {
+                Ok(appended) => {
                     if let Some(unsaved) = unsaved {
                         unsaved.save().await;
                     }
-                    return Ok(executed);
+                    return Ok(appended);
                 }
                 failed => return failed,
             }
@@ -943,12 +1049,16 @@ impl<A: Aggregate> Stream<A> {
             order::migrated(marker::put_back(json.collect(), same_events, columns).await)?;
         }
         let past = rows.into_iter().map(
-            |(id, version, appended_at, metadata, event, payload, shape)| PastEvent {
-                id,
-                version,
-                appended_at,
-                event: read::<A>(event, shape, payload),
-                metadata: Metadata(metadata),
+            |(id, version, appended_at, metadata, event, payload, shape)| {
+                let metadata = Metadata(metadata);
+                PastEvent {
+                    id,
+                    version,
+                    appended_at,
+                    imported_at: metadata.imported_at(),
+                    event: read::<A>(event, shape, payload),
+                    metadata,
+                }
             },
         );
         Ok(past.collect())
@@ -1052,9 +1162,19 @@ impl<A: Aggregate> Stream<A> {
         })
     }
 
+    async fn exists(&self, tenant: &Tenant) -> laravel::Result<bool> {
+        let events = db::table(EVENTS).filter(
+            col(COLUMN).eq(tenant.as_str())
+                & col("aggregate").eq(A::NAME)
+                & col("stream_id").eq(self.id.as_str()),
+        );
+        order::migrated(events.use_write_connection().exists().await)
+    }
+
     async fn decide<E>(
         &self,
         command: &impl Fn(&A) -> Result<Vec<A::Event>, E>,
+        import: Option<&[(Timestamp, A::Event)]>,
         tenant: &Tenant,
         build: Option<&str>,
         [added, handling]: [&AtomicBool; 2],
@@ -1063,19 +1183,33 @@ impl<A: Aggregate> Stream<A> {
     where
         E: Into<laravel::Error>,
     {
-        let loaded = self.load(tenant, build).await?;
-        *unsaved = loaded.unsaved;
-        let events = command(&loaded.state).map_err(Into::into)?;
+        let decided;
+        let (version, events): (i64, Vec<(Timestamp, &A::Event)>) = if let Some(import) = import {
+            if self.exists(tenant).await? {
+                return Ok(false);
+            }
+            (0, import.iter().map(|(at, event)| (*at, event)).collect())
+        } else {
+            let loaded = self.load(tenant, build).await?;
+            *unsaved = loaded.unsaved;
+            decided = command(&loaded.state).map_err(Into::into)?;
+            let now = laravel::now().timestamp();
+            let events = decided.iter().map(|event| (now, event));
+            (loaded.version, events.collect())
+        };
         if events.is_empty() {
             return Ok(false);
         }
-        let appended_at = laravel::now().timestamp();
-        let mut metadata = metadata::of_an_append();
+        let mut metadata = if import.is_some() {
+            metadata::of_an_import()
+        } else {
+            metadata::of_an_append()
+        };
         let mut of_metadata = Values::new();
         marker::take_out(&mut metadata, &mut of_metadata);
         let mut of_events = vec![of_metadata.clone(); events.len()];
         let mut payloads = Vec::with_capacity(events.len());
-        for (event, values) in events.iter().zip(&mut of_events) {
+        for ((_, event), values) in events.iter().zip(&mut of_events) {
             let payload = marker::json(|| event.payload());
             let mut payload = payload.map_err(|source| Error::InvalidEvent {
                 aggregate: A::NAME,
@@ -1092,9 +1226,11 @@ impl<A: Aggregate> Stream<A> {
         let mut appended = Vec::new();
         let mut rows = Vec::with_capacity(events.len());
         let mut ids = Vec::with_capacity(events.len());
-        let versions = loaded.version + 1..;
+        let versions = version + 1..;
         let written = payloads.into_iter().zip(&of_events);
-        for ((version, event), (payload, values)) in versions.zip(&events).zip(written) {
+        for ((version, (appended_at, event)), (payload, values)) in
+            versions.zip(events).zip(written)
+        {
             let id = laravel::str::uuid7();
             ids.push(id);
             if !synchronous.is_empty() {

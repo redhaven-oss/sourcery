@@ -1,4 +1,5 @@
 use laravel::errors::Status;
+use laravel::time::Timestamp;
 
 /// The work that a scope error is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -467,6 +468,22 @@ pub enum Error {
     ExecuteInSyncProjector {
         /// The stored name of the projector.
         projector: &'static str,
+    },
+    /// [`import`](crate::Stream::import) got an event with a time in the future. Nothing was
+    /// imported.
+    #[error(
+        "the event {version} of the import into the stream `{id}` of the aggregate `{aggregate}` has \
+         the time {appended_at}, which is in the future; give the time at which it happened"
+    )]
+    ImportFromTheFuture {
+        /// The stored name of the aggregate.
+        aggregate: &'static str,
+        /// The ID of the stream.
+        id: String,
+        /// The event's place in the import, from 1.
+        version: i64,
+        /// The time that it got.
+        appended_at: Timestamp,
     },
     /// A projector names an event, and the payload of an event of that stored name doesn't
     /// deserialize into its struct. It is a failure of the projector at the event.

@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use crate::error::{Cause, Error, Work};
 use crate::event::{self, Event, EventSet};
 use crate::gate;
-use crate::metadata::Metadata;
+use crate::metadata::{IMPORTED_AT, Metadata};
 use crate::order::{self, Hold, LIMITS, Limits, Ordered};
 use crate::stop;
 use crate::tenant::{
@@ -77,8 +77,12 @@ pub struct Recorded {
     pub position: Option<i64>,
     /// When the event was appended, from `laravel::now()` on the application's server. It doesn't
     /// follow the order of the positions: a later position can have an earlier time, as when the
-    /// clocks of two servers differ.
+    /// clocks of two servers differ. For an imported event, it is the time that
+    /// [`import`](crate::Stream::import) got.
     pub appended_at: Timestamp,
+    /// When [`import`](crate::Stream::import) brought the event in. `None` for an event that
+    /// [`execute`](crate::Stream::execute) appended.
+    pub imported_at: Option<Timestamp>,
     metadata: Metadata,
 }
 
@@ -217,6 +221,7 @@ impl Projector {
             version: 0,
             position: None,
             appended_at: laravel::now().timestamp(),
+            imported_at: None,
             metadata: Metadata(None),
         };
         match (self.handle)(NO_EVENT, 0, serde_json::Value::Null, &recorded) {
@@ -1207,7 +1212,7 @@ impl Reactions {
 
     fn add(&mut self, reactor: &Projector, tenant: &str, ordered: &Ordered) -> laravel::Result<()> {
         let old = self.started_at.is_some_and(|at| ordered.appended_at < at);
-        if old || !self.names.contains(&ordered.event.as_str()) {
+        if old || is_imported(ordered) || !self.names.contains(&ordered.event.as_str()) {
             return Ok(());
         }
         let (aggregate, event) = (&ordered.aggregate, &ordered.event);
@@ -1227,6 +1232,11 @@ impl Reactions {
     async fn insert(self) -> laravel::Result<()> {
         insert_reactions(self.rows).await
     }
+}
+
+fn is_imported(ordered: &Ordered) -> bool {
+    let metadata = ordered.metadata.as_ref();
+    metadata.is_some_and(|metadata| metadata.get(IMPORTED_AT).is_some())
 }
 
 async fn insert_reactions(rows: Vec<Values>) -> laravel::Result<()> {
@@ -1613,6 +1623,7 @@ pub(crate) struct Stored {
 
 pub(crate) fn apart(projector: &Projector, tenant: &str, ordered: Ordered) -> (Recorded, Stored) {
     let position = positioned(&ordered);
+    let metadata = Metadata(ordered.metadata);
     let recorded = Recorded {
         id: ordered.id,
         tenant: tenant.to_owned(),
@@ -1621,7 +1632,8 @@ pub(crate) fn apart(projector: &Projector, tenant: &str, ordered: Ordered) -> (R
         version: ordered.version,
         position: position.filter(|_| !projector.sync),
         appended_at: ordered.appended_at,
-        metadata: Metadata(ordered.metadata),
+        imported_at: metadata.imported_at(),
+        metadata,
     };
     let stored = Stored {
         event: ordered.event,
@@ -2109,7 +2121,8 @@ async fn appended_since(
             col(at(COLUMN)).eq(tenant)
                 & col(at("position")).gt(after)
                 & col(at("position")).le(to)
-                & col(format!("{EVENTS}.appended_at")).ge(started_at),
+                & (col(format!("{EVENTS}.appended_at")).ge(started_at)
+                    | col(format!("{EVENTS}.metadata->{IMPORTED_AT}")).json_has_key()),
         )
         .use_write_connection()
         .exists()
@@ -2233,8 +2246,23 @@ async fn project_each(
         return Ok(());
     }
     db::table(CHECKPOINTS).insert(new).await?;
-    for event in &mut events {
-        event.appended_at = appended_at;
+    if is_imported(first) {
+        let stored: Vec<Timestamp> = db::table(EVENTS)
+            .filter(
+                col(COLUMN).eq(tenant)
+                    & col("aggregate").eq(first.aggregate.as_str())
+                    & col("stream_id").eq(first.stream_id.as_str()),
+            )
+            .order_by("version")
+            .pluck("appended_at")
+            .await?;
+        for (event, appended_at) in events.iter_mut().zip(stored) {
+            event.appended_at = appended_at;
+        }
+    } else {
+        for event in &mut events {
+            event.appended_at = appended_at;
+        }
     }
     handling.store(true, Ordering::Relaxed);
     let mut marks = Vec::new();
