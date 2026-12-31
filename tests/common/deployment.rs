@@ -177,6 +177,10 @@ pub async fn snapshot_isolation() -> laravel::Result<bool> {
 /// The database's own report tells, so no step waits for a time. It runs outside a transaction:
 /// PostgreSQL shows a transaction one view of `pg_stat_activity`. `InnoDB` refreshes `INNODB_TRX`
 /// only after 100 milliseconds without a read, so the report is `SHOW ENGINE INNODB STATUS`.
+///
+/// A statement with `SKIP LOCKED` never waits, and MariaDB shows it as waiting for the moment in
+/// which it finds the lock. So it doesn't count. If it did wait, the caller's work would never end,
+/// and this function would panic.
 pub async fn lock_waits(waiting: usize) -> laravel::Result<()> {
     assert!(!db::in_transaction()?);
     for _ in 0..100_000 {
@@ -201,6 +205,7 @@ pub async fn waiting_transactions() -> laravel::Result<usize> {
 
     Ok(transactions
         .filter(|transaction| transaction.contains("LOCK WAIT") && transaction.contains(&tables))
+        .filter(|transaction| !transaction.to_lowercase().contains("skip locked"))
         .count())
 }
 
