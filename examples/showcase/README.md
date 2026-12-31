@@ -55,6 +55,7 @@ The tests are in `tests/`.
 | History of a stream | `src/http/handlers/orders.rs` | `/orders/{id}` | `orders.rs`: `the_history_shows_who_did_what` |
 | Personal data, and its erasure | `src/aggregates/order.rs`, `src/http/handlers/customers.rs`, `src/projectors/orders.rs` | `/customers` | `customers.rs`: `an_erased_customer_is_gone_and_the_order_stays` |
 | Event that changed its shape | `src/aggregates/order.rs`, `src/console/demo.rs` | The order "Coffee beans, 1 kg" | `demo.rs`: `an_order_of_the_older_shape_reads_as_one_in_euros` |
+| Import of an old order, with its real days | `src/console/demo.rs` | The order "Milk jug", and `/sales` | `demo.rs`: `an_imported_order_keeps_its_days_and_mails_nobody` |
 | Tenants | `src/app.rs`, `src/models/order_summary.rs` | `localhost:8000` | `shops.rs`: `a_shop_never_sees_or_changes_the_order_of_another` |
 | Demo data | `src/console/demo.rs` | `demo:install` | `demo.rs`: `demo_install_can_run_twice` |
 

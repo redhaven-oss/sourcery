@@ -769,6 +769,26 @@
 //! For a screen across streams, such as everything that one user did, keep a table with a
 //! [projector](#projectors).
 //!
+//! # Import old data
+//!
+//! [`Stream::import`] brings the data of an older system in, one stream at a time. Each event gets
+//! the time at which it happened, so a table of the sales of each day is right for the old days too.
+//!
+//! - The [`appended_at`](Recorded::appended_at) of an imported event is that time. Its
+//!   [`imported_at`](Recorded::imported_at) is the time of the import, and it is `None` for each
+//!   other event.
+//! - No reactor handles an imported event, so no old order sends a mail. A reactor that is new later
+//!   skips it too.
+//! - Each projector handles an imported event as any other, also in a replay.
+//! - A stream that has events already stays as it is. So an import that stopped can run again from
+//!   its start.
+//! - The order across streams is the order of the import. Import the oldest first when a projector
+//!   needs it.
+//! - Finish the deploy of a program with Sourcery 0.7.4 before the import. A process with an older
+//!   Sourcery lets its reactors handle an imported event whose time is after their start.
+//! - The background projects the events in their order, so new events of the tenant wait behind a
+//!   large import. Run it at a quiet time.
+//!
 //! # Personal data
 //!
 //! An event stays for ever. So a name, an email address, or another value that belongs to a person
@@ -1063,7 +1083,7 @@ pub use self::event::{Event, EventSet, projector, reactor};
 pub use self::marker::Personal;
 pub use self::poller::SourceryServiceProvider;
 pub use self::projector::Recorded;
-pub use self::store::{Executed, PastEvent, Stream, stream};
+pub use self::store::{Executed, Imported, PastEvent, Stream, stream};
 
 pub mod personal {
     //! Values that belong to a person, such as a name or an email address, which an event refers to and

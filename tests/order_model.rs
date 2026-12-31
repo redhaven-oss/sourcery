@@ -342,10 +342,13 @@ const AWAITS: &[(&str, &[&str])] = &[
     ("order::rows_from", &["get"]),
     (
         "store::Stream::decide",
-        &["load", "admit", "insert", "add", "add", "signal", "project"],
+        &[
+            "exists", "load", "admit", "insert", "add", "add", "signal", "project",
+        ],
     ),
+    ("store::Stream::exists", &["exists"]),
     (
-        "store::Stream::execute",
+        "store::Stream::append",
         &[
             "watch",
             "build",
@@ -573,13 +576,14 @@ impl Work {
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum At {
     /// The read of the stream's events: `store::Stream::load`, in `store::Stream::decide`, in a
-    /// transaction of `store::Stream::execute`.
+    /// transaction of `store::Stream::append`. An import reads whether there is one instead, without
+    /// a lock too: `store::Stream::exists`.
     Load,
     /// The insert of the events, in `store::Stream::decide`.
     InsertEvents,
     /// The insert of a row without a position for each event, in `order::add`.
     Add,
-    /// The commit of the append's transaction, in `store::Stream::execute`.
+    /// The commit of the append's transaction, in `store::Stream::append`.
     CommitAppend,
     /// The read of whether the tenant has a row without a position: `order::has_work`, in
     /// `order::position`. Without one, the step ends.

@@ -840,6 +840,43 @@ async fn a_handler_gets_in_an_append_what_it_gets_in_the_background() {
 }
 
 #[laravel::test]
+async fn a_handler_gets_the_time_of_each_imported_event_in_the_import_and_in_a_replay() {
+    deployed("sync_import", None, async |_| {
+        write("a", &["1"]).await?;
+        // More digits than each database keeps.
+        let times = [
+            "2015-03-01T10:00:00.123456789Z",
+            "2016-04-02T11:30:00.987654321Z",
+        ];
+        let events = times.map(|at| {
+            let written = Written {
+                what: "old".to_owned(),
+                by: Personal::new("ann", "Ann".to_owned()),
+            };
+            (at.parse().unwrap(), written.into())
+        });
+        let done = stream::<Note>("b").import(events).await?;
+        assert_eq!(done, redhaven_sourcery::Imported::Done);
+
+        let imported = whole_rows().await?;
+        assert_eq!(imported.len(), 3);
+        assert!(
+            imported[1].3.starts_with("2015-03-01T10:00:00"),
+            "{imported:?}"
+        );
+        assert!(
+            imported[2].3.starts_with("2016-04-02T11:30:0"),
+            "{imported:?}"
+        );
+        replay("notes").await?;
+        project().await?;
+        assert_eq!(whole_rows().await?, imported);
+        Ok(())
+    })
+    .await;
+}
+
+#[laravel::test]
 async fn an_append_in_a_transaction_projects_in_it_and_a_rollback_takes_all_back() {
     deployed("sync_joined", None, async |_| {
         let done: laravel::Result<()> = db::transaction(async |_| {

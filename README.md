@@ -233,6 +233,28 @@ async fn clear_activity(tenant: &str) -> laravel::Result<()> {
 
 With `clear`, you can change what the table holds and write it again from the first event. An erasure of a person does the same, unless the projector has an `erase`.
 
+## Import old data
+
+`import` brings an order of an older system in as a new stream. Each event keeps the time at which it happened:
+
+```rust,ignore
+let imported = stream::<Order>(old.id)
+    .import([
+        (old.placed_at, OrderPlaced { total: old.total }.into()),
+        (old.shipped_at, OrderShipped {}.into()),
+    ])
+    .await?;
+if imported == Imported::StreamExists {
+    println!("the order {} is there already", old.id);
+}
+```
+
+- `appended_at` is the time that you give, so your projectors put each old sale on its own day. `imported_at` is the time of the import, and it is `None` for each other event.
+- No reactor handles an imported event, so no old order sends a mail.
+- A stream that has events already stays as it is. So an import that stopped can run again from its start.
+- Finish the deploy of a program with Sourcery 0.7.4 first. The reactors of an older one can handle an imported event.
+- New events of the tenant wait behind a large import in the background, so run it at a quiet time.
+
 ## Personal data
 
 An event stays for ever, so a value that belongs to a person never goes in it as it is. Give the value the type `Personal`, and say whose it is:
