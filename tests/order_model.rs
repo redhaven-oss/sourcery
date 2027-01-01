@@ -308,7 +308,7 @@ const LOCKS: &[(&str, &str, &[&str])] = &[
 const AWAITS: &[(&str, &[&str])] = &[
     ("order::add", &["insert"]),
     ("order::claim", &["select_as", "get"]),
-    ("order::create", &["transaction(insert)", "insert", "last"]),
+    ("order::create", &["transaction(last)", "insert", "last"]),
     ("order::exists", &["exists"]),
     ("order::has_work", &["exists"]),
     ("order::in_order", &["put_back"]),
@@ -352,7 +352,7 @@ const AWAITS: &[(&str, &[&str])] = &[
         &[
             "watch",
             "build",
-            "transaction(decide)",
+            "transaction(Ok)",
             "decide",
             "last",
             "sleep",
