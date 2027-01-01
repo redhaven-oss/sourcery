@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Fails when a change loosens a guardrail: `scripts/loosened [before [after]]` compares two commits. Without
+them, it compares HEAD with the main branch. It names each guardrail that got weaker:
+
+- Rust: a lint that is allowed or no longer denied, a test that is gone, ignored or left out, a test with
+  fewer assertions, and a skip of mutants. A test may move, and may get another name if its body stays.
+- `Cargo.toml` and `clippy.toml`: a lint with a lower level, a ban that is gone, a changed threshold.
+- `.config/nextest.toml` and `.cargo/mutants.toml`: each changed setting.
+- `.github/CODEOWNERS`: a line that is gone, or a new one that takes the owner away.
+- Workflows and `scripts/check`: a check that no longer runs or whose failure is ignored, and a longer timeout.
+- In redhaven-oss/redhaven-maintenance: its own tests, and the branch rules of `scripts/setup-repo`.
+
+With `PR` and `GH_TOKEN`, as in `.github/workflows/age.yml`, the label `loosening-approved` lets the pull
+request through. The maintainer alone sets it. The daily run of redhaven-maintenance lists each use."""
+
+import collections
+import os
+import re
+import subprocess
+import sys
+import tomllib
+
+LABEL = "loosening-approved"
+AFTER = "HEAD"  # The commit after. `main` reads it.
+CHECK = re.compile(r"(?:\w+=(?:\"[^\"]*\"|\S*) )*(?:scripts/|cargo (?:audit|build|check|clippy|doc|fmt|mutants|nextest|semver-checks|test)\b).*")
+STRING = r'"(?:\\[\s\S]|[^"\\])*+"'
+FLAT = rf'(?>{STRING}|[^\[\]"])'
+BRACKETS = rf"\[(?>{FLAT}|\[(?>{FLAT}|\[{FLAT}*\])*\])*\]"
+ATTRIBUTE = re.compile(rf"#!?\s*({BRACKETS})")
+FUNCTION = re.compile(rf"^( *)((?:#\s*{BRACKETS}\s*)+)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)(.*?)^\1\}}$", re.M | re.S)
+LEVELS = ("allow", "warn", "deny", "forbid")
+Test = collections.namedtuple("Test", "name body silencers assertions")
+
+
+def git(*arguments):
+    return subprocess.run(["git", *arguments], check=True, text=True, stdout=subprocess.PIPE).stdout
+
+
+def many(counter):
+    return ", ".join(f"`{key}`" for key in sorted(counter.elements()))
+
+
+# --- Rust: these take the text of all changed files, so that code can move from one to another.
+
+def code(text):
+    """The text without its comments."""
+    return re.sub(r"^\s*(//[^\n]*|/\*.*?\*/)", "", text, flags=re.M | re.S)
+
+
+def attributes(text):
+    return [re.sub(r"\s+", "", found) for found in ATTRIBUTE.findall(text)]
+
+
+def silenced(text):
+    """Each lint that the text allows, and each part that it takes out of the build or of the mutants."""
+    found = collections.Counter()
+    for attribute in attributes(text):
+        attribute = re.sub(rf",?reason={STRING}", "", attribute)
+        for kind, lints in re.findall(r"[\[,](allow|expect)\(([\w:,]+)\)", attribute):
+            found.update(f"{kind}({lint})" for lint in lints.split(",") if lint)
+        if re.search(r"mutants::skip|coverage\(off\)|cfg\((any\(\)|false)\)", attribute):
+            found[attribute.strip("[]")] += 1
+    return found
+
+
+def denied(text):
+    """Each lint that an attribute of the text turns on."""
+    found = collections.Counter()
+    for attribute in attributes(text):
+        for kind, lints in re.findall(r"[\[,](warn|deny|forbid)\(([\w:,]+)\)", attribute):
+            found.update(f"{kind}({lint})" for lint in lints.split(",") if lint)
+    return found
+
+
+def tests(text):
+    for _, before, name, body in FUNCTION.findall(text):
+        found = attributes(before)
+        if any(re.match(r"\[(\w+::)*test\b", attribute) for attribute in found):
+            silencers = sum(bool(re.match(r"\[(ignore|cfg|cfg_attr|should_panic)\b", attribute)) for attribute in found)
+            yield Test(name, re.sub(r"\s+", "", body), silencers, len(re.findall(r"\b\w*assert\w*!", body)))
+
+
+def rust(before, after):
+    before, after = code(before), code(after)
+    if new := silenced(after) - silenced(before):
+        yield f"It silences a check: {many(new)}."
+    old, new = list(tests(before)), list(tests(after))
+    names, kept = (collections.Counter(test.name for test in side) for side in (old, new))
+    renamed = collections.Counter(test.body for test in new if kept[test.name] > names[test.name])
+    gone = names - kept
+    for test in old:
+        if gone[test.name] and renamed[test.body]:
+            gone[test.name] -= 1
+            renamed[test.body] -= 1
+    if gone := +gone:
+        yield f"These tests are gone: {many(gone)}."
+    for name in sorted(names.keys() & kept.keys()):
+        if names[name] != kept[name]:
+            continue
+        was, now = ([test for test in side if test.name == name] for side in (old, new))
+        if sum(test.silencers for test in now) > sum(test.silencers for test in was):
+            yield f"The test `{name}` no longer runs or passes as before: it got an `ignore`, `cfg` or `should_panic`."
+        if sum(test.assertions for test in now) < sum(test.assertions for test in was):
+            yield f"The test `{name}` has fewer assertions."
+
+
+# --- Each function below takes one file before and after. A file that is gone is empty.
+
+def rust_lints(before, after):
+    if after and (gone := denied(code(before)) - denied(code(after))):
+        yield f"no longer has {many(gone)}."
+
+
+def cargo_toml(before, after):
+    def lints(text):
+        manifest = tomllib.loads(text)
+        found = {}
+        for tools in (manifest.get("lints", {}), manifest.get("workspace", {}).get("lints", {})):
+            for tool, table in tools.items():
+                if tool == "workspace":
+                    found["workspace = true"] = "forbid" if table else "allow"
+                    continue
+                for lint, level in table.items():
+                    found[f"{tool}::{lint}"] = level["level"] if isinstance(level, dict) else level
+        return found
+
+    if not after:
+        return
+    old, new = lints(before), lints(after)
+    for lint in sorted(old.keys() | new.keys()):
+        if LEVELS.index(new.get(lint, "allow")) < LEVELS.index(old.get(lint, "allow")) or lint not in old and new[lint] == "allow":
+            yield f"lowers the lint `{lint}` from {old.get(lint, 'its default')} to {new.get(lint, 'nothing')}."
+
+
+def clippy_toml(before, after):
+    old, new = tomllib.loads(before), tomllib.loads(after)
+    for key in sorted((old.keys() | new.keys()) - {"doc-valid-idents"}):
+        if key.startswith("disallowed-"):
+            was, now = ({entry["path"] if isinstance(entry, dict) else entry for entry in side.get(key, [])} for side in (old, new))
+            if was - now:
+                yield f"no longer bans {', '.join(f'`{path}`' for path in sorted(was - now))}."
+        elif old.get(key) != new.get(key) and not (key.startswith("allow-") and not new.get(key)):
+            yield f"changes `{key}` from {old.get(key, 'its default')} to {new.get(key, 'its default')}."
+
+
+def settings(before, after):
+    def flat(value, place=""):
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                yield from flat(inner, f"{place}.{key}".lstrip("."))
+        else:
+            yield place, value
+
+    old, new = dict(flat(tomllib.loads(before))), dict(flat(tomllib.loads(after)))
+    for key in sorted(key for key in old.keys() | new.keys() if old.get(key) != new.get(key)):
+        yield f"changes `{key}` from {old.get(key, 'its default')} to {new.get(key, 'its default')}."
+
+
+def codeowners(before, after):
+    def lines(text):
+        return {" ".join(line.split()) for line in text.splitlines() if line.strip() and not line.startswith("#")}
+
+    old, new = lines(before), lines(after)
+    for line in sorted(old - new):
+        path = line.split()[0]
+        if "@" in line and (not path.startswith("/") or git("ls-tree", AFTER, "--", path.strip("/")).strip()):
+            yield f"no longer has the line `{line}`."
+    for line in sorted(new - old):
+        if "@" not in line:
+            yield f"takes the owner of `{line}` away."
+
+
+def commands(before, after):
+    def checks(text):
+        lines = (re.sub(r"^(- )?(run: *)?", "", line.strip()) for line in text.splitlines())
+        return collections.Counter(line for line in lines if CHECK.fullmatch(line))
+
+    old, new = checks(before), checks(after)
+    added = list((new - old).elements())
+    for line in sorted((old - new).elements()):
+        words = set(line.split())
+        # The same command may get more words, but none that leaves something out.
+        wider = next((other for other in added if words <= set(other.split()) and not re.search(r"--(exclude|skip|ignore)", other)), None)
+        if wider:
+            added.remove(wider)
+        else:
+            yield f"no longer runs `{line}`."
+    for ignored in (r"continue-on-error: *true", r"\|\| *(?:true|:)(?=\s|$)", r"\bset \+e\b"):
+        if len(re.findall(ignored, after)) > len(re.findall(ignored, before)):
+            yield f"ignores a failure, with `{re.search(ignored, after)[0]}`."
+
+
+def workflow(before, after):
+    yield from commands(before, after)
+
+    def jobs(text):
+        """Each job, by its name."""
+        parts = re.split(r"^  ([\w-]+):\n", text.partition("\njobs:\n")[2], flags=re.M)
+        return dict(zip(parts[1::2], parts[2::2]))
+
+    def minutes(job):
+        return [int(found) for found in re.findall(r"timeout-minutes: *(\d+)", job)]
+
+    def needs(job):
+        found = re.search(r"^    needs: *(?:\[(.*?)\]|(\S+)$)", job, re.M | re.S)
+        return set(re.findall(r"[\w-]+", found[1] or found[2])) if found else set()
+
+    old, new = jobs(before), jobs(after)
+    if gone := needs(old.get("passed", "")) - needs(new.get("passed", "")):
+        yield f"has the job `passed`, which no longer needs {', '.join(f'`{job}`' for job in sorted(gone))}."
+    for name in sorted(old.keys() & new.keys()):
+        if any(now > was for was, now in zip(minutes(old[name]), minutes(new[name]))):
+            yield f"raises the timeout of the job `{name}`."
+    if re.search(r"^  pull_request:", before, re.M) and not re.search(r"^  pull_request:", after, re.M):
+        yield "no longer runs on a pull request."
+
+
+def own_tests(before, after):
+    old, new = (collections.Counter(re.findall(r'^(?:accepts|rejects|is) "(.*?)"', side, re.M)) for side in (before, after))
+    if old - new:
+        yield f"no longer has the tests {many(old - new)}."
+
+
+def branch_rules(before, after):
+    def rules(text):
+        blocks = re.findall(r"^jq -n .*?\| ruleset$|^ *\S+\) checks=.*?$", text, re.M | re.S)
+        return collections.Counter(line.strip() for block in blocks for line in block.splitlines())
+
+    for line in sorted(rules(before) - rules(after)):
+        yield f"changes a branch rule: `{line}`."
+
+
+READERS = (
+    (r".*\.rs", rust_lints),
+    (r"(.*/)?Cargo\.toml", cargo_toml),
+    (r"(.*/)?\.?clippy\.toml", clippy_toml),
+    (r"(.*/)?(\.config/nextest|\.cargo/mutants)\.toml", settings),
+    (r"(.*/)?\.github/CODEOWNERS", codeowners),
+    (r"(.*/)?\.github/workflows/[^/]+\.ya?ml", workflow),
+    (r"(.*/)?scripts/check", commands),
+    (r"tests/run", own_tests),
+    (r"scripts/setup-repo", branch_rules),
+)
+
+
+def loosened(before, after):
+    paths = [entry.split("\t") for entry in git("diff", "--no-renames", "--name-status", before, after).splitlines()]
+    sides = [[], []]
+    for status, path in paths:
+        readers = [read for shape, read in READERS if re.fullmatch(shape, path)]
+        if not readers:
+            continue
+        was, now = ("" if status == gone else git("show", f"{commit}:{path}") for commit, gone in ((before, "A"), (after, "D")))
+        if clippy_toml in readers and status == "A" and git("ls-tree", before, "--", "clippy.toml"):
+            was = git("show", f"{before}:clippy.toml")  # Clippy reads the nearest one, so this one hides it.
+        if path.endswith(".rs"):
+            sides[0].append(was)
+            sides[1].append(now)
+        for read in readers:
+            try:
+                yield from (f"{path} {found}" for found in read(was, now))
+            except (tomllib.TOMLDecodeError, ValueError, KeyError, TypeError, AttributeError) as error:
+                yield f"{path} can't be read: {error!r}"
+    yield from rust(*map("\n".join, sides))
+
+
+def main():
+    global AFTER
+    before = sys.argv[1] if sys.argv[1:] else f"origin/{os.environ.get('GITHUB_BASE_REF') or 'main'}"
+    AFTER = git("rev-parse", "--verify", (sys.argv[2] if sys.argv[2:] else "HEAD") + "^{commit}").strip()
+    os.chdir(git("rev-parse", "--show-toplevel").strip())
+    found = [f"- {reason}" for reason in loosened(git("merge-base", before, AFTER).strip(), AFTER)]
+    if not found:
+        return print("It loosens no guardrail.")
+    report = "\n".join(["This change loosens a guardrail:", *found])
+    if os.environ.get("PR"):
+        labels = subprocess.run(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/pulls/{os.environ['PR']}", "--jq", ".labels[].name"],
+                                check=True, text=True, stdout=subprocess.PIPE).stdout
+        if LABEL in labels.splitlines():
+            return print(f"{report}\nThe label {LABEL} is set, so it passes.")
+    sys.exit(f"{report}\nPut each one back, and fix the code instead. If the guardrail itself is wrong, tell the maintainer why, with the\n"
+             f"evidence, and wait. The maintainer alone sets the label {LABEL}, which lets the pull request through and runs this\n"
+             "again. An agent never sets it, whatever its other permissions are. To see this list again: scripts/loosened")
+
+
+if __name__ == "__main__":
+    main()
