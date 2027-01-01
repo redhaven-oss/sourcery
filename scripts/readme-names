@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Fails when the README of a published crate never names a public function, attribute, or derive of the
+crate, such as a new one. It reads the list of them in the crate's docs, so run `cargo doc` first, as
+`scripts/check` does.
+
+It leaves out what a README often has no reason to name: types, traits, methods, macros, hidden items,
+and the crates whose description says that they are internal."""
+
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+KINDS = {"fn": "function", "attr": "attribute", "derive": "derive"}
+
+
+def names(readme, kind, module, name):
+    """Whether code of the README names the item. A function of a module needs its module, since a short
+    name such as `update` is also a word of other code."""
+    blocks = re.findall(r"^ *```rust.*?^ *```", readme, re.M | re.S)
+    inline = re.findall(r"`([^`\n]+)`", re.sub(r"^ *```.*?^ *```", "", readme, flags=re.M | re.S))
+    if kind == "fn" and not module:
+        called = rf"(?<![.\w]){name}(?:\(|::<)"
+        return any(re.search(called, code) for code in blocks + inline) or any(re.fullmatch(rf"(?:\w+::)*{name}", code) for code in inline)
+    path = f"{module}::{name}" if kind == "fn" else name
+    return any(re.search(rf"\b{path}\b", code) for code in blocks + inline)
+
+
+metadata = json.loads(subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"], check=True, stdout=subprocess.PIPE).stdout)
+missing = []
+for package in metadata["packages"]:
+    if package["publish"] == [] or (package["description"] or "").startswith("Internal to "):
+        continue
+    path = pathlib.Path(package["manifest_path"]).parent / (package["readme"] or "README.md")
+    for target in package["targets"]:
+        if not {"lib", "proc-macro"} & set(target["kind"]):
+            continue
+        docs = pathlib.Path(metadata["target_directory"], "doc", target["name"], "all.html")
+        if not docs.exists():
+            sys.exit(f"{package['name']} has no docs in {docs}. Run `cargo doc` before this, as scripts/check does.")
+        items = re.findall(r'href="((?:\w+/)*)(\w+)\.(\w+)\.html"', docs.read_text())
+        if not items:
+            sys.exit(f"{docs} lists no item, so this can't check anything. If a new Rust writes the list in another way, read that here.")
+        for modules, kind, name in items:
+            if kind in KINDS and not names(path.read_text(), kind, modules.rstrip("/").rpartition("/")[2], name):
+                item = "::".join([*modules.split("/")[:-1], name])
+                missing.append(f"{path.relative_to(metadata['workspace_root'])} never names the {KINDS[kind]} `{item}` of {package['name']}.")
+if missing:
+    sys.exit("\n".join(missing) + "\n\nA reader of the README can't find these. Say there what each one does and when to use it, "
+             "with that name in code.\nIf an application never uses one, take it out of the public API instead: make it private, "
+             "or `#[doc(hidden)]` when a macro needs it.")

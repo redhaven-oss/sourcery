@@ -332,7 +332,7 @@ redhaven_sourcery::testing::project().await?;
 assert_eq!(db::table("orders").count().await?, 1);
 ```
 
-`redhaven_sourcery::testing::react` runs the reactors, with no queue. `redhaven_sourcery::testing::given` tests a command without a database. To store an event of an older shape in a test, see [`Event`](https://docs.rs/redhaven-sourcery/latest/redhaven_sourcery/trait.Event.html#an-older-event-in-a-test).
+`redhaven_sourcery::testing::react` runs the reactors, with no queue. `redhaven_sourcery::testing::given` tests a command without a database. `redhaven_sourcery::fold` builds an aggregate's state from a list of events, also without one. To store an event of an older shape in a test, see [`Event`](https://docs.rs/redhaven-sourcery/latest/redhaven_sourcery/trait.Event.html#an-older-event-in-a-test).
 
 ## In production
 

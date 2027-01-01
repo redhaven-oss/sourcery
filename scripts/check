@@ -10,4 +10,6 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 # The library alone, without the dev-dependencies, as `cargo publish` builds it.
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features database-sqlite
+# Each README names each public function, attribute and derive of its crate. It reads the docs.
+scripts/readme-names
 cargo test
