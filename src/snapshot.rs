@@ -38,6 +38,10 @@ pub(crate) async fn build<A: Aggregate>() -> laravel::Result<Option<String>> {
             if !cfg!(target_os = "linux") {
                 return a_new_build();
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the thread reads the file of the program, which is of no tenant"
+            )]
             let read = tokio::task::spawn_blocking(|| {
                 File::open(RUNNING_PROGRAM).and_then(|file| fingerprint(BufReader::new(file)))
             });

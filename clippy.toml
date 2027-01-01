@@ -2,3 +2,23 @@ allow-expect-in-tests = true
 allow-indexing-slicing-in-tests = true
 allow-panic-in-tests = true
 allow-unwrap-in-tests = true
+
+# A task or a thread starts outside every tenant: `redhaven_tenant_contract::current()` is `Outside`
+# in it, and Sourcery then refuses the work. An exemption is `#[expect(.., reason = ..)]` on the one
+# statement, and its reason says where the work gets its tenant.
+disallowed-methods = [
+    { path = "laravel::task::spawn", reason = "the task loses the tenant. In src/, give the task the tenant as a value, and run its work in `in_tenant` of `src/tenant.rs`. In a test, use `common::spawn`, or `redhaven_tenantry::spawn` with Tenantry: both carry it" },
+    { path = "laravel::task::background", reason = "the task loses the tenant. In src/, give the task the tenant as a value, and run its work in `in_tenant` of `src/tenant.rs`. In a test, use `common::spawn`, or `redhaven_tenantry::spawn` with Tenantry: both carry it" },
+    { path = "laravel::task::spawn_blocking", reason = "the thread loses the tenant. Read what it needs before it starts, and give it plain values" },
+    { path = "tokio::task::spawn", reason = "the task loses the tenant and the application. In src/, give the task the tenant as a value, and run its work in `in_tenant` of `src/tenant.rs`. In a test, use `common::spawn`, or `redhaven_tenantry::spawn` with Tenantry: both carry them" },
+    { path = "tokio::task::spawn_blocking", reason = "the thread loses the tenant and the application. Read what it needs before it starts, and give it plain values" },
+    { path = "tokio::task::JoinSet::spawn", reason = "the task loses the tenant and the application. In src/, give the task the tenant as a value, and run its work in `in_tenant` of `src/tenant.rs`. In a test, use `common::spawn`, or `redhaven_tenantry::spawn` with Tenantry: both carry them" },
+    { path = "tokio::runtime::Handle::spawn", reason = "the task loses the tenant and the application. In src/, give the task the tenant as a value, and run its work in `in_tenant` of `src/tenant.rs`. In a test, use `common::spawn`, or `redhaven_tenantry::spawn` with Tenantry: both carry them" },
+    { path = "tokio::runtime::Runtime::spawn", reason = "the task loses the tenant and the application. In src/, give the task the tenant as a value, and run its work in `in_tenant` of `src/tenant.rs`. In a test, use `common::spawn`, or `redhaven_tenantry::spawn` with Tenantry: both carry them" },
+    { path = "std::thread::spawn", reason = "the thread loses the tenant and the application. In src/, `Poller::dispatch` of `src/poller.rs` runs work on the thread of a slot. In a test, use `common::thread`, whose work enters an application and its tenant itself" },
+    { path = "std::thread::Builder::spawn", reason = "the thread loses the tenant and the application. In src/, `Poller::dispatch` of `src/poller.rs` runs work on the thread of a slot. In a test, use `common::thread`, whose work enters an application and its tenant itself" },
+]
+
+disallowed-types = [
+    { path = "laravel::db::AssertSqlSafe", reason = "it sends text as SQL with no bound values. Build the statement with the query builder of `laravel::db`, or write it with `db::query!`: both bind each value. In a test that writes its own SQL, use `common::sql`. `SQL_TEXT` in `tests/architecture.rs` lists the files that send text" },
+]

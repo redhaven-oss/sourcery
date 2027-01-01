@@ -157,7 +157,7 @@ async fn hold_the_domain(
     tenant: &str,
 ) -> laravel::Result<(tokio::task::JoinHandle<laravel::Result<()>>, Arc<Notify>)> {
     let (holding, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let task = laravel::task::spawn({
+    let task = redhaven_tenantry::spawn({
         let (holding, release) = (Arc::clone(&holding), Arc::clone(&release));
         let tenant = tenant.to_owned();
         central(move || {
@@ -187,7 +187,7 @@ async fn during_the_delete<T>(
     writers: impl AsyncFnOnce() -> laravel::Result<T>,
 ) -> laravel::Result<T> {
     let (holder, release) = hold_the_domain(tenant).await?;
-    let delete = laravel::task::spawn(tenants::delete(tenant_id(tenant)));
+    let delete = redhaven_tenantry::spawn(tenants::delete(tenant_id(tenant)));
     let waits = central(|| until_a_lock_waits(&delete)).await?;
     let domains = match db::default_connection()?.driver() {
         Driver::Postgres => "transactionid",
@@ -382,8 +382,8 @@ async fn each_writer_during_the_delete_of_its_tenant_writes_nothing_and_no_row_o
                         .expect_err("the delete holds the head");
                     assert!(error.to_string().contains("stayed busy"), "{error}");
                     let clears = [
-                        laravel::task::spawn(run(acme(), || restart("c_failing"))),
-                        laravel::task::spawn(run(acme(), async || {
+                        redhaven_tenantry::spawn(run(acme(), || restart("c_failing"))),
+                        redhaven_tenantry::spawn(run(acme(), async || {
                             replay("b_sales").await.map(drop)
                         })),
                     ];
@@ -457,7 +457,7 @@ async fn the_delete_waits_at_the_gate_for_a_joined_append_that_held_and_then_del
                 append("acme", 1).await?;
 
                 let (held, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-                let writer = laravel::task::spawn({
+                let writer = redhaven_tenantry::spawn({
                     let (held, release) = (Arc::clone(&held), Arc::clone(&release));
                     run(tenant_id("acme"), move || {
                         db::transaction(async move |_| {
@@ -469,7 +469,7 @@ async fn the_delete_waits_at_the_gate_for_a_joined_append_that_held_and_then_del
                     })
                 });
                 held.notified().await;
-                let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
+                let delete = redhaven_tenantry::spawn(tenants::delete(tenant_id("acme")));
                 let waits = central(|| until_a_lock_waits(&delete)).await?;
                 release.notify_one();
                 writer.await??;
@@ -512,7 +512,7 @@ async fn a_joined_append_whose_snapshot_is_older_than_the_delete_returns_the_ser
                 create("acme").await?;
                 append("acme", 1).await?;
                 let (read, deleted) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-                let writer = laravel::task::spawn({
+                let writer = redhaven_tenantry::spawn({
                     let (read, deleted) = (Arc::clone(&read), Arc::clone(&deleted));
                     run(tenant_id("acme"), move || async move {
                         db::transaction(async |_| {
@@ -574,7 +574,7 @@ fn on_another_thread(
     work: impl AsyncFnOnce() -> laravel::Result<()> + Send + 'static,
 ) -> laravel::Result<()> {
     let app = app.clone();
-    std::thread::spawn(move || {
+    common::thread(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -734,7 +734,7 @@ async fn an_erasure_against_the_delete_of_its_tenant_leaves_no_row() {
                 }
                 let of_ann = during_the_delete("acme", async || {
                     held_back(erase("new").await, "acme", Work::Erasure);
-                    Ok(laravel::task::spawn(erase("ann")))
+                    Ok(redhaven_tenantry::spawn(erase("ann")))
                 })
                 .await?;
                 // It waits for the delete of the person's row, or it reads after the delete.
@@ -785,7 +785,7 @@ async fn the_delete_waits_for_an_append_that_locked_its_person_before_it_holds_a
                         }
                         let (waits, waiting) = mpsc::channel();
                         let app = other.clone();
-                        *deleting = Some(std::thread::spawn(move || {
+                        *deleting = Some(common::thread(move || {
                             on_another_thread(&app, async move || {
                                 let deletes = Arc::new(Mutex::new(Vec::new()));
                                 db::manager().before_executing({
@@ -799,7 +799,7 @@ async fn the_delete_waits_for_an_append_that_locked_its_person_before_it_holds_a
                                     }
                                 });
                                 let delete =
-                                    laravel::task::spawn(tenants::delete(tenant_id("acme")));
+                                    redhaven_tenantry::spawn(tenants::delete(tenant_id("acme")));
                                 let of = central(|| until_a_lock_waits(&delete)).await?;
                                 let deletes = std::mem::take(&mut *deletes.lock().unwrap());
                                 waits.send((of, deletes)).unwrap();
@@ -850,7 +850,7 @@ impl Beside {
     fn start(app: Application) -> Self {
         let (statements, to_run) = mpsc::channel::<&'static str>();
         let (done, ran) = mpsc::channel();
-        std::thread::spawn(move || {
+        common::thread(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -862,7 +862,7 @@ impl Beside {
                             break;
                         }
                         let statement = db::default_connection()?
-                            .query(db::AssertSqlSafe(sql.to_owned()))
+                            .query(common::sql(sql.to_owned()))
                             .statement()
                             .await
                             .map(drop);
@@ -1014,7 +1014,7 @@ async fn hold_the_first_checkpoint(
     })
     .await?;
     let (holding, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let task = laravel::task::spawn({
+    let task = redhaven_tenantry::spawn({
         let (holding, release) = (Arc::clone(&holding), Arc::clone(&release));
         central(move || {
             db::transaction(async move |_| {
@@ -1067,7 +1067,7 @@ async fn a_checkpoint_created_after_the_gate_lock_is_held_back_before_its_round_
                 run(tenant_id("acme"), || position(LIMITS)).await?;
 
                 let (holder, release) = hold_the_first_checkpoint("acme").await?;
-                let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
+                let delete = redhaven_tenantry::spawn(tenants::delete(tenant_id("acme")));
                 let waits = central(|| until_a_lock_waits(&delete)).await?;
                 let checkpoints = match driver {
                     Driver::Postgres => "transactionid",
@@ -1156,37 +1156,37 @@ async fn writers_at_repeatable_read_against_the_delete_at_repeatable_read_leave_
                     let writers = [
                         (
                             "append",
-                            laravel::task::spawn(run(acme(), || async {
+                            redhaven_tenantry::spawn(run(acme(), || async {
                                 stream::<Order>("7").execute(placed(4)).await.map(|_| 0)
                             })),
                         ),
                         (
                             "step",
-                            laravel::task::spawn(run(acme(), || async {
+                            redhaven_tenantry::spawn(run(acme(), || async {
                                 position(LIMITS).await.map(|positioned| positioned.events)
                             })),
                         ),
                         (
                             "b_sales",
-                            laravel::task::spawn(run(acme(), || async {
+                            redhaven_tenantry::spawn(run(acme(), || async {
                                 project("b_sales", LIMITS).await.map(|ran| ran.events)
                             })),
                         ),
                         (
                             "d_new",
-                            laravel::task::spawn(run(acme(), || async {
+                            redhaven_tenantry::spawn(run(acme(), || async {
                                 project("d_new", LIMITS).await.map(|ran| ran.events)
                             })),
                         ),
                         (
                             "c_failing",
-                            laravel::task::spawn(run(acme(), || async {
+                            redhaven_tenantry::spawn(run(acme(), || async {
                                 project("c_failing", LIMITS).await.map(|ran| ran.events)
                             })),
                         ),
                         (
                             "restart",
-                            laravel::task::spawn(run(acme(), || async {
+                            redhaven_tenantry::spawn(run(acme(), || async {
                                 restart("c_failing").await.map(|()| 0)
                             })),
                         ),

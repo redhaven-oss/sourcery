@@ -536,7 +536,7 @@ async fn an_event_appended_during_the_last_round_of_a_build_is_handled_once_by_a
         poller(&app, without_a_pause).await;
         let gate = gate_at("race", 3);
         let ticks = app.clone();
-        let mut build = laravel::task::spawn(async move { slot(&ticks, 0).await });
+        let mut build = common::spawn(async move { slot(&ticks, 0).await });
         signalled(&gate.entered, &mut build).await;
         append("race", 1).await?;
         slot(&app, 1).await;
@@ -762,7 +762,7 @@ async fn the_first_of_4_slots_builds_first_and_the_others_only_visit() {
         poller(&app, without_a_pause).await;
         let gate = gate_at("a", 1);
         let ticks = app.clone();
-        let mut build = laravel::task::spawn(async move { slot(&ticks, 0).await });
+        let mut build = common::spawn(async move { slot(&ticks, 0).await });
         signalled(&gate.entered, &mut build).await;
         for _ in 0..3 {
             slot(&app, 1).await;

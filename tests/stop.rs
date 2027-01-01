@@ -224,7 +224,7 @@ async fn watched_slot(app: &Application, poller: &Poller) {
 
 fn watch(poller: &Poller) -> tokio::task::JoinHandle<()> {
     let poller = poller.clone();
-    laravel::task::spawn(async move {
+    common::spawn(async move {
         loop {
             poller.watch_parts_at(Instant::now());
             laravel::task::sleep(MS(20)).await;
@@ -405,7 +405,7 @@ async fn the_count_of_a_stopped_round_waits_for_the_lock_of_its_checkpoint() {
                 times.cancel = MS(1_500);
             })
             .await;
-            let locker = laravel::task::spawn(async {
+            let locker = common::spawn(async {
                 until("the round starts", async || {
                     Ok(!started_by("a_work", "stop_queue").is_empty())
                 })
@@ -692,7 +692,7 @@ async fn a_handler_that_never_returns_stops_its_projector_and_gives_the_lease_aw
             poller.work(std::future::ready(())).await?;
             let failures = fail_records(2);
             let watchdog = watch(&poller);
-            let hanging = laravel::task::spawn({
+            let hanging = common::spawn({
                 let app = app.clone();
                 async move { app.tick("sourcery:slot:0").await }
             });
@@ -840,7 +840,7 @@ async fn a_step_that_never_returns_is_a_failing_visit_and_gives_the_lease_away()
                 }
             });
             let watchdog = watch(&poller);
-            let hanging = laravel::task::spawn({
+            let hanging = common::spawn({
                 let app = app.clone();
                 async move { app.tick("sourcery:slot:0").await }
             });

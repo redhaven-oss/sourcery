@@ -180,6 +180,10 @@ pub(crate) async fn watch() {
     if !watch.watched().due(now) {
         return;
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the check of the lease has no tenant"
+    )]
     drop(laravel::task::background(
         async move { seen(&watch, now).await },
     ));

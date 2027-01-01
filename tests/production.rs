@@ -155,7 +155,7 @@ struct Holder {
 /// open until it is released. Then it commits, or rolls back.
 async fn hold(commit: bool) -> Holder {
     let (held, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let mut writer = laravel::task::spawn({
+    let mut writer = common::spawn({
         let (held, release) = (Arc::clone(&held), Arc::clone(&release));
         async move {
             let done = db::transaction(async |_| {
@@ -188,7 +188,7 @@ impl Holder {
 
     /// Releases B once `waiting` other transactions wait for its lock.
     fn release_when(self, waiting: usize) -> tokio::task::JoinHandle<laravel::Result<()>> {
-        laravel::task::spawn(async move {
+        common::spawn(async move {
             lock_waits(waiting).await?;
             self.release().await
         })
@@ -218,7 +218,7 @@ async fn the_insert_of_a_second_writer_of_a_version_fails_with_the_error_of_its_
 
             // B appends version 2 and commits after A reads the stream. Then A inserts version 2.
             let (read, appended) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-            let mut caller = laravel::task::spawn({
+            let mut caller = common::spawn({
                 let (read, appended) = (Arc::clone(&read), Arc::clone(&appended));
                 async move {
                     let mut error = None;
@@ -243,8 +243,7 @@ async fn the_insert_of_a_second_writer_of_a_version_fails_with_the_error_of_its_
             // B holds version 3 in an open transaction when A, which read the stream, inserts it.
             let holder = hold_version(3).await;
             let waits = !snapshot_isolation().await?;
-            let released =
-                waits.then(|| laravel::task::spawn(release_when_waiting(holder.1.clone())));
+            let released = waits.then(|| common::spawn(release_when_waiting(holder.1.clone())));
             let mut error = None;
             let _ = db::transaction(async |_| {
                 versions("7").await?;
@@ -286,7 +285,7 @@ async fn the_insert_of_a_second_writer_of_a_version_fails_with_the_error_of_its_
 /// A transaction of its own holds `version` of the stream `7`, until the `Notify` wakes it.
 async fn hold_version(version: i64) -> (tokio::task::JoinHandle<laravel::Result<()>>, Arc<Notify>) {
     let (held, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let mut writer = laravel::task::spawn({
+    let mut writer = common::spawn({
         let (held, release) = (Arc::clone(&held), Arc::clone(&release));
         async move {
             db::transaction(async |_| {
@@ -380,7 +379,7 @@ async fn inside_a_transaction_that_read_the_stream_execute_reads_what_the_transa
                 .execute(|order| order.place(100))
                 .await?;
             let (read, appended) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-            let mut caller = laravel::task::spawn({
+            let mut caller = common::spawn({
                 let (read, appended) = (Arc::clone(&read), Arc::clone(&appended));
                 async move {
                     db::transaction(async |_| {
@@ -491,7 +490,7 @@ async fn execute_runs_the_command_again_after_a_deadlock_of_two_waiting_writers(
             let waiting: Vec<_> = (0..2)
                 .map(|_| {
                     let runs = Arc::clone(&runs);
-                    laravel::task::spawn(async move {
+                    common::spawn(async move {
                         stream::<Order>("7")
                             .execute(counted(&runs, |order| order.place(1)))
                             .await
@@ -544,7 +543,7 @@ async fn another_connection_sees_events_once_they_commit_and_never_after_a_rollb
         .run(deployment.configure().create(), async || {
             for (id, commit) in [("7", true), ("8", false)] {
                 let (appended, finish) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-                let mut writer = laravel::task::spawn({
+                let mut writer = common::spawn({
                     let (appended, finish) = (Arc::clone(&appended), Arc::clone(&finish));
                     async move {
                         let done = db::transaction(async |_| {

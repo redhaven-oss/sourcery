@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use laravel::db::{self, AssertSqlSafe, DatabaseError, Driver, ErrorKind, col, values};
+use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
 
@@ -385,9 +385,13 @@ async fn round_of(
     })
 }
 
-fn by_the_primary_key_alone(start: &str, end: &str, keys: &[i64]) -> AssertSqlSafe<String> {
+#[expect(
+    clippy::disallowed_types,
+    reason = "the query builder has no `FORCE INDEX`; the text holds constants and marks, and binds each value"
+)]
+fn by_the_primary_key_alone(start: &str, end: &str, keys: &[i64]) -> db::AssertSqlSafe<String> {
     let marks = vec!["?"; keys.len()].join(", ");
-    AssertSqlSafe(format!(
+    db::AssertSqlSafe(format!(
         "{start} `{UNPOSITIONED}` AS `u` FORCE INDEX (PRIMARY) WHERE `u`.`{COLUMN}` = ? AND \
          `u`.`id` IN ({marks}){end}"
     ))

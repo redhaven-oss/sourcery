@@ -17,7 +17,7 @@ use common::deployment::{
 use common::scoped::{position, read, round};
 use common::{Order, OrderEvent, OrderPlaced, attempts, sourcery};
 use laravel::config::database::ConnectionConfig;
-use laravel::db::{self, AssertSqlSafe, DatabaseError, Driver, ErrorKind, col, values};
+use laravel::db::{self, DatabaseError, Driver, ErrorKind, col, values};
 use laravel::str::Uuid;
 use redhaven_sourcery::__private::{End, Limits, Positioned, Round};
 use redhaven_sourcery::{Error, stream};
@@ -268,7 +268,7 @@ async fn many_writers_and_steps_at_once_give_each_event_one_position_in_the_orde
             let mut readers = Vec::new();
             for of in ["", "acme"] {
                 let writing = Arc::clone(&writing);
-                readers.push(laravel::task::spawn(async move {
+                readers.push(common::spawn(async move {
                     let mut reader = Reader::of(of);
                     while writing.load(Ordering::Acquire) {
                         reader.next(3).await?;
@@ -280,7 +280,7 @@ async fn many_writers_and_steps_at_once_give_each_event_one_position_in_the_orde
                 .map(|step| {
                     let writing = Arc::clone(&writing);
                     let of = if step % 2 == 0 { "" } else { "acme" };
-                    laravel::task::spawn(async move {
+                    common::spawn(async move {
                         let mut events = 0;
                         while writing.load(Ordering::Acquire) {
                             events += position(of, rounds_of(2)).await?.events;
@@ -339,7 +339,7 @@ struct HeldAppend {
 
 async fn hold_append(id: &'static str) -> HeldAppend {
     let (held, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let mut task = laravel::task::spawn({
+    let mut task = common::spawn({
         let (held, release) = (Arc::clone(&held), Arc::clone(&release));
         async move {
             db::transaction(async |_| {
@@ -386,7 +386,7 @@ async fn hold_step(tenant: &'static str, events: u64) -> HeldStep {
     create_head(tenant).await.unwrap();
     let (held, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let connection = Arc::new(Mutex::new(None));
-    let mut task = laravel::task::spawn({
+    let mut task = common::spawn({
         let (held, release) = (Arc::clone(&held), Arc::clone(&release));
         let connection = Arc::clone(&connection);
         async move {
@@ -689,7 +689,7 @@ async fn locks_of(connection: i64) -> laravel::Result<Vec<Held>> {
             // MySQL gives no key for a record whose page left its memory. A read brings it back.
             if let Some((table, index, ..)) = rows.iter().find(|(.., key)| key.is_none()) {
                 let sql = format!("SELECT * FROM {table} FORCE INDEX (`{index}`)");
-                let read = db::default_connection()?.query(AssertSqlSafe(sql));
+                let read = db::default_connection()?.query(common::sql(sql));
                 read.select().await?;
                 continue;
             }
@@ -808,7 +808,7 @@ async fn plans_of(
         let connection = db::default_connection()?;
         let explain = keys.iter().fold(
             connection
-                .query(AssertSqlSafe(format!("EXPLAIN {sql}")))
+                .query(common::sql(format!("EXPLAIN {sql}")))
                 .bind("acme"),
             |query, key| query.bind(*key),
         );
@@ -1076,7 +1076,7 @@ async fn an_insert_below_a_key_of_a_round_waits_only_at_the_end_of_a_page_and_on
 async fn range_delete_locks(key: i64) -> laravel::Result<Vec<Held>> {
     let (held, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let connection = Arc::new(Mutex::new(None));
-    let mut task = laravel::task::spawn({
+    let mut task = common::spawn({
         let (held, release) = (Arc::clone(&held), Arc::clone(&release));
         let connection = Arc::clone(&connection);
         async move {
@@ -1227,7 +1227,7 @@ async fn a_round_whose_row_another_writer_holds_changes_nothing_and_waits_for_no
             let keys = unpositioned("").await?;
             let before = everything().await?;
             let (deleting, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-            let mut deleter = laravel::task::spawn({
+            let mut deleter = common::spawn({
                 let (deleting, release) = (Arc::clone(&deleting), Arc::clone(&release));
                 let key = keys[1].0;
                 async move {
@@ -1344,7 +1344,7 @@ async fn delete_tenant_at(
     isolation: Isolation,
 ) -> TenantDelete {
     let (paused, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let mut task = laravel::task::spawn({
+    let mut task = common::spawn({
         let (paused, release) = (Arc::clone(&paused), Arc::clone(&release));
         async move {
             db::transaction(async |_| {
@@ -1473,7 +1473,7 @@ async fn during(work: Beside, [s, _, v]: [&'static str; 3]) -> laravel::Result<D
         };
     }
     let of = if work == Beside::StepBefore { s } else { v };
-    let mut step = laravel::task::spawn(async move { position(of, LIMITS).await });
+    let mut step = common::spawn(async move { position(of, LIMITS).await });
     tokio::select! {
         done = &mut step => {
             let done = done??;
@@ -1626,7 +1626,7 @@ async fn a_deadlock_with_the_delete_of_the_tenant_beside_it_ends_the_round_as_bu
             let before = rows_of("s").await?;
 
             let delete = delete_tenant("t", TENANTRY_ORDER, 3).await;
-            let mut step = laravel::task::spawn(async { position("s", LIMITS).await });
+            let mut step = common::spawn(async { position("s", LIMITS).await });
             if innodb {
                 tokio::select! {
                     done = &mut step => panic!("the step waits at its positions: {done:?}"),
@@ -1687,7 +1687,7 @@ async fn on_postgresql_a_round_that_the_database_ends_in_a_deadlock_is_busy_and_
             append("s", "7", 2).await?;
             let before = rows_of("s").await?;
             let (held, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-            let mut writer = laravel::task::spawn({
+            let mut writer = common::spawn({
                 let (held, go) = (Arc::clone(&held), Arc::clone(&go));
                 async move {
                     db::transaction(async |_| {
@@ -1718,7 +1718,7 @@ async fn on_postgresql_a_round_that_the_database_ends_in_a_deadlock_is_busy_and_
             });
             signalled(&held, &mut writer).await;
 
-            let mut step = laravel::task::spawn(async { position("s", LIMITS).await });
+            let mut step = common::spawn(async { position("s", LIMITS).await });
             tokio::select! {
                 done = &mut step => panic!("the round waits for the other writer's position: {done:?}"),
                 waited = lock_waits(1) => waited?,
@@ -1879,7 +1879,7 @@ async fn churn(name: &'static str, seconds: u64) {
                 .flat_map(|of| [(of, LIMITS), (of, limits(3, 5, Duration::from_millis(50)))])
             {
                 let writing = Arc::clone(&writing);
-                steps.push(laravel::task::spawn(async move {
+                steps.push(common::spawn(async move {
                     let mut errors = Vec::new();
                     while writing.load(Ordering::Acquire) {
                         if let Err(error) = position(of, limits).await {
@@ -1903,7 +1903,7 @@ async fn churn(name: &'static str, seconds: u64) {
                 }
                 errors
             });
-            let beside = laravel::task::spawn(async move {
+            let beside = common::spawn(async move {
                 let mut errors = Vec::new();
                 for cycle in (0..).take_while(|_| Instant::now() < deadline) {
                     for of in ["acmd", "acme1", "acmf"] {
@@ -2060,7 +2060,7 @@ async fn the_delete_of_a_tenant_waits_for_a_step_that_holds_its_rows_and_then_de
                 append(tenant, "7", 3).await?;
                 let held = hold_step(tenant, 10).await;
 
-                let mut delete = laravel::task::spawn(async move {
+                let mut delete = common::spawn(async move {
                     db::transaction(async |_| {
                         for table in order {
                             db::table(table)
@@ -2243,7 +2243,7 @@ async fn a_round_inside_the_caller_s_transaction_returns_the_error_that_ended_th
             append("", "old", 2).await?;
             let (viewed, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
             let said = Arc::new(Mutex::new(None));
-            let mut caller = laravel::task::spawn({
+            let mut caller = common::spawn({
                 let (viewed, go, said) = (Arc::clone(&viewed), Arc::clone(&go), Arc::clone(&said));
                 async move {
                     db::transaction(async |_| {
@@ -2315,7 +2315,7 @@ async fn a_step_whose_head_another_writer_creates_at_the_same_moment_still_moves
             }
             append("acme", "7", 2).await?;
             let (created, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-            let mut creator = laravel::task::spawn({
+            let mut creator = common::spawn({
                 let (created, release) = (Arc::clone(&created), Arc::clone(&release));
                 async move {
                     db::transaction(async |_| {
@@ -2330,7 +2330,7 @@ async fn a_step_whose_head_another_writer_creates_at_the_same_moment_still_moves
                 }
             });
             signalled(&created, &mut creator).await;
-            let step = laravel::task::spawn(async { position("acme", LIMITS).await });
+            let step = common::spawn(async { position("acme", LIMITS).await });
             lock_waits(1).await?;
             release.notify_one();
             creator.await??;

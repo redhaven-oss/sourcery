@@ -403,7 +403,7 @@ async fn readers_of_a_small_tenant_go_straight_from_the_old_rows_to_the_new_ones
             return Ok(());
         }
         let gate = gate_at("reads", 3);
-        let mut replays = laravel::task::spawn(run("daily", "reads", LIMITS));
+        let mut replays = common::spawn(run("daily", "reads", LIMITS));
         signalled(&gate.entered, &mut replays).await;
         assert_eq!(rows("reads").await?, all(3, 1));
         assert_eq!(
@@ -723,7 +723,7 @@ fn before_the_second_transaction<W: Future<Output = laravel::Result<()>>>(
         *started += 1;
         if *started == 2 {
             let work = work.clone();
-            let other = std::thread::spawn(move || {
+            let other = common::thread(move || {
                 laravel::testing::__run(async move {
                     app(deployment).scope(async || work().await).await
                 })
@@ -1001,9 +1001,9 @@ async fn a_replay_asked_for_during_a_round_or_a_build_starts_from_the_first_even
         append("again", 1).await?;
         position("again", LIMITS).await?;
         let gate = gate_at("again", 251);
-        let mut round = laravel::task::spawn(run("daily", "again", LIMITS));
+        let mut round = common::spawn(run("daily", "again", LIMITS));
         signalled(&gate.entered, &mut round).await;
-        let asked = laravel::task::spawn(replay("daily", "again"));
+        let asked = common::spawn(replay("daily", "again"));
         common::deployment::lock_waits(1).await?;
         gate.release.notify_one();
         assert_eq!(round.await??, ran(1, Ended::Done));

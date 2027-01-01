@@ -4,7 +4,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use laravel::db::{self, AssertSqlSafe, DatabaseError};
+use laravel::db::{self, DatabaseError};
 use tokio::sync::Notify;
 
 use crate::error::{Cause, Error};
@@ -350,14 +350,14 @@ async fn send(what: &str, session: Option<Session>, reply: Duration) -> bool {
     let sent = async {
         let control = db::connection(CONTROL)?;
         if let Some(began) = began {
-            let sql = AssertSqlSafe(format!(
+            let sql = db::AssertSqlSafe(format!(
                 "SELECT pg_{what}_backend(pid) FROM pg_stat_activity WHERE pid = {id} AND \
                  CAST(EXTRACT(EPOCH FROM xact_start) * 1000000 AS BIGINT) = {began}"
             ));
             return control.query(sql).select().await.map(drop);
         }
         let query = if what == "cancel" { "QUERY " } else { "" };
-        let sql = AssertSqlSafe(format!("KILL {query}{id}"));
+        let sql = db::AssertSqlSafe(format!("KILL {query}{id}"));
         control.query(sql).unprepared().await.map(drop)
     };
     laravel::task::timeout(reply, sent)
@@ -559,6 +559,10 @@ mod tests {
         let killer = slot.clone();
         let (_, part) = bounded(slot.run(short(), async {
             let kill = kill(&slot);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the kill of a session has no tenant"
+            )]
             tokio::spawn(async move {
                 laravel::task::sleep(Duration::from_millis(50)).await;
                 killer.kill(kill).await;

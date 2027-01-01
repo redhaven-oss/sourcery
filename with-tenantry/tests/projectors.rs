@@ -299,12 +299,12 @@ async fn delete_during_a_round(
     append("acme", "7", 2).await?;
 
     let gate = gate_at("acme", at).await?;
-    let round = laravel::task::spawn(run(tenant_id("acme"), || project("sales", LIMITS)));
+    let round = redhaven_tenantry::spawn(run(tenant_id("acme"), || project("sales", LIMITS)));
     tokio::select! {
         () = gate.entered.notified() => {}
         () = laravel::task::sleep(GATE_WAIT) => panic!("the round never reached {at}: {round:?}"),
     }
-    let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
+    let delete = redhaven_tenantry::spawn(tenants::delete(tenant_id("acme")));
     until_a_transaction_waits(&delete, "sourcery_checkpoints").await?;
     gate.release.notify_one();
     let ran = round.await?;
@@ -418,7 +418,7 @@ async fn first_run_during_the_delete() -> laravel::Result<(laravel::Result<Ran>,
     create("acme", Mode::OneDatabase).await?;
     append("acme", "7", 3).await?;
     let (holding, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let domain = laravel::task::spawn({
+    let domain = redhaven_tenantry::spawn({
         let (holding, release) = (Arc::clone(&holding), Arc::clone(&release));
         central(move || {
             db::transaction(async move |_| {
@@ -435,10 +435,10 @@ async fn first_run_during_the_delete() -> laravel::Result<(laravel::Result<Ran>,
         })
     });
     holding.notified().await;
-    let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
+    let delete = redhaven_tenantry::spawn(tenants::delete(tenant_id("acme")));
     until_a_transaction_waits(&delete, "domains").await?;
 
-    let mut during = laravel::task::spawn(run(tenant_id("acme"), || project("sales", LIMITS)));
+    let mut during = redhaven_tenantry::spawn(run(tenant_id("acme"), || project("sales", LIMITS)));
     let ended_during_the_delete = tokio::select! {
         ran = &mut during => Some(ran?),
         () = laravel::task::sleep(Duration::from_millis(500)) => None,
@@ -713,12 +713,13 @@ async fn the_delete_of_a_tenant_during_its_build_leaves_no_row() {
             append("acme", "7", 3).await?;
             with_the_lease(&ticks).await?;
             let gate = gate_at("acme", 2).await?;
-            let build = laravel::task::spawn(async move { ticks.tick("sourcery:slot:0").await });
+            let build =
+                redhaven_tenantry::spawn(async move { ticks.tick("sourcery:slot:0").await });
             tokio::select! {
                 () = gate.entered.notified() => {}
                 () = laravel::task::sleep(GATE_WAIT) => panic!("the build never began: {build:?}"),
             }
-            let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
+            let delete = redhaven_tenantry::spawn(tenants::delete(tenant_id("acme")));
             until_a_transaction_waits(&delete, "sourcery_checkpoints").await?;
             gate.release.notify_one();
             build.await??;

@@ -255,10 +255,18 @@ async fn a_task_that_loses_the_scope_is_outside_and_writes_nothing() -> laravel:
     let attempts = attempts();
 
     let (framework, plain) = redhaven_tenant_contract::enter(tenant("acme"), async {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test shows that the framework's spawn loses the tenant"
+        )]
         let framework = laravel::task::spawn(async {
             let executed = stream::<Order>("7").execute(|order| order.place(1)).await;
             (executed.err(), stream::<Order>("7").state().await.err())
         });
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test shows that Tokio's spawn loses the tenant"
+        )]
         let plain = tokio::spawn(async {
             let executed = stream::<Order>("7").execute(|order| order.place(1)).await;
             (executed.err(), stream::<Order>("7").state().await.err())
@@ -369,7 +377,7 @@ async fn a_writer_neither_waits_for_nor_conflicts_with_an_open_append_of_another
             }
             // A, in acme, holds version 1 of the stream `7` in an open transaction.
             let (held, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-            let mut holder = laravel::task::spawn({
+            let mut holder = common::spawn({
                 let (held, release) = (Arc::clone(&held), Arc::clone(&release));
                 let append_and_wait = async move {
                     db::transaction(async |_| {
@@ -386,7 +394,7 @@ async fn a_writer_neither_waits_for_nor_conflicts_with_an_open_append_of_another
 
             // B, in globex, appends version 1 of the stream `7` while A's append is open.
             let runs = Arc::new(AtomicUsize::new(0));
-            let writer = laravel::task::spawn({
+            let writer = common::spawn({
                 let runs = Arc::clone(&runs);
                 let execute = async move {
                     stream::<Order>("7")

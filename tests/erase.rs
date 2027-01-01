@@ -449,7 +449,7 @@ async fn deployed(
                      NULL, person VARCHAR(128) NOT NULL, text VARCHAR(255), PRIMARY KEY \
                      (tenant_id, position))"
                 );
-                let sql = db::AssertSqlSafe(sql);
+                let sql = common::sql(sql);
                 db::default_connection()?.query(sql).statement().await?;
             }
             Box::pin(test(other)).await
@@ -473,7 +473,7 @@ async fn found(text: &str) -> laravel::Result<Vec<String>> {
                 "SELECT COUNT(*) FROM {quote}{table}{quote} \
                  WHERE CAST({quote}{column}{quote} AS {kind}) LIKE '%{text}%'"
             );
-            let rows = connection.query(db::AssertSqlSafe(sql)).scalar::<i64>();
+            let rows = connection.query(common::sql(sql)).scalar::<i64>();
             if rows.await? > Some(0) {
                 found.push(format!("{table}.{column}"));
             }
@@ -1487,7 +1487,7 @@ async fn a_reaction_that_read_its_event_before_the_erasure_ends_after_it_and_a_l
                     .update(values! { attempts: 9_i32 })
                     .await?;
                 let gate = gate_at(&format!("mails-{tenant}"));
-                let mut worker = laravel::task::spawn(work(app.clone()));
+                let mut worker = common::spawn(work(app.clone()));
                 signalled(&gate.entered, &mut worker).await;
 
                 // The erasure stops after the close. The values are still in their table then.
@@ -1552,12 +1552,12 @@ async fn an_erasure_waits_for_the_round_that_read_the_old_values() {
             position(&tenant, LIMITS).await?;
             run("emails", &tenant, LIMITS).await?;
             let gate = gate_at(&tenant);
-            let mut round = laravel::task::spawn({
+            let mut round = common::spawn({
                 let tenant = tenant.clone();
                 async move { run("guests", &tenant, LIMITS).await }
             });
             signalled(&gate.entered, &mut round).await;
-            let erasure = laravel::task::spawn({
+            let erasure = common::spawn({
                 let tenant = tenant.clone();
                 async move { erase(&tenant, "ann").await }
             });
@@ -1734,7 +1734,7 @@ async fn an_erasure_waits_for_an_open_append_and_takes_its_value() {
             append("acme", "0", vec![booked("ann")]).await?;
             for person in ["ann", "new"] {
                 let (open, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-                let mut writer = laravel::task::spawn({
+                let mut writer = common::spawn({
                     let (open, release) = (Arc::clone(&open), Arc::clone(&release));
                     async move {
                         db::transaction(async |_| {
@@ -1747,7 +1747,7 @@ async fn an_erasure_waits_for_an_open_append_and_takes_its_value() {
                     }
                 });
                 signalled(&open, &mut writer).await;
-                let erasure = laravel::task::spawn(async move { erase("acme", person).await });
+                let erasure = common::spawn(async move { erase("acme", person).await });
                 // MariaDB's snapshot isolation ends the insert of a new person's row at once.
                 let gives_up = driver() == Driver::MariaDb && person == "new";
                 if !gives_up {
@@ -1783,9 +1783,9 @@ async fn two_people_of_one_older_event_erased_at_once_both_lose_their_data() {
                         return Ok(());
                     }
                     let (app, (waits, waiting)) = (other.clone(), mpsc::channel());
-                    *second = Some(std::thread::spawn(move || {
+                    *second = Some(common::thread(move || {
                         on_another_thread(&app, async move || {
-                            let bob = laravel::task::spawn(erase("acme", "bob"));
+                            let bob = common::spawn(erase("acme", "bob"));
                             until_a_lock_waits_or(|| bob.is_finished()).await?;
                             waits.send(()).unwrap();
                             bob.await?

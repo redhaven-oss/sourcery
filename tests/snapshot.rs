@@ -505,7 +505,7 @@ async fn a_load_whose_transaction_rolled_back_in_another_task_gives_its_state() 
         let mut task = None;
         let rolled_back: laravel::Result<()> = db::transaction(async |_| {
             let release = Arc::clone(&release);
-            task = Some(laravel::task::spawn(async move {
+            task = Some(common::spawn(async move {
                 release.notified().await;
                 load().await
             }));
@@ -725,7 +725,7 @@ async fn a_save_waits_2_seconds_for_a_lock_and_no_longer() {
         load().await?;
         credit([4, 5, 6]).await?;
         let (locked, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let holder = laravel::task::spawn({
+        let holder = common::spawn({
             let (locked, release) = (Arc::clone(&locked), Arc::clone(&release));
             async move {
                 db::transaction(async |_| {

@@ -224,7 +224,7 @@ async fn hold_run(projector: &'static str, tenant: &'static str, position: i64) 
         .lock()
         .unwrap()
         .push((tenant.to_owned(), position, Arc::clone(&gate)));
-    let mut task = laravel::task::spawn(run(projector, tenant, LIMITS));
+    let mut task = common::spawn(run(projector, tenant, LIMITS));
     signalled(&gate.entered, &mut task).await;
     let connection = *gate.connection.lock().unwrap();
 
@@ -1133,7 +1133,7 @@ async fn killed(_: Sales, recorded: &Recorded) -> laravel::Result<()> {
             _ => format!("KILL {}", connection_id().await?),
         };
         db::default_connection()?
-            .query(db::AssertSqlSafe(sql))
+            .query(common::sql(sql))
             .statement()
             .await?;
     }
@@ -1260,7 +1260,7 @@ struct HeldStep {
 
 async fn hold_step(tenant: &'static str) -> HeldStep {
     let (held, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let mut task = laravel::task::spawn({
+    let mut task = common::spawn({
         let (held, release) = (Arc::clone(&held), Arc::clone(&release));
         async move {
             db::transaction(async |_| {
@@ -1279,7 +1279,7 @@ async fn hold_step(tenant: &'static str) -> HeldStep {
 /// An append of `tenant` held open after its statements until it is released.
 async fn hold_append(tenant: &'static str) -> HeldStep {
     let (held, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let mut task = laravel::task::spawn({
+    let mut task = common::spawn({
         let (held, release) = (Arc::clone(&held), Arc::clone(&release));
         async move {
             db::transaction(async |_| {
@@ -1794,7 +1794,7 @@ async fn run_with_another_between(
 
 /// Runs `sales` for `tenant` to its end on a thread of its own, with an application of its own.
 fn run_to_the_end_elsewhere(deployment: &'static Deployment, tenant: &'static str) {
-    let other = std::thread::spawn(move || {
+    let other = common::thread(move || {
         laravel::testing::__run(async move {
             let other = app(deployment);
             other
