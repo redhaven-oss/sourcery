@@ -252,7 +252,7 @@ impl Visits {
     /// Runs a visit with a watchdog tick each 20 milliseconds beside it.
     async fn watched_moves(&self) -> Vec<usize> {
         let poller = self.poller.clone();
-        let watchdog = laravel::task::spawn(async move {
+        let watchdog = common::spawn(async move {
             loop {
                 poller.watch_parts_at(Instant::now());
                 laravel::task::sleep(MS(20)).await;
@@ -865,7 +865,7 @@ async fn a_checkpoint_that_another_transaction_holds_stays_out_and_stops_no_othe
             }
             append(tenant, 1).await?;
             let (locked, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-            let other = laravel::task::spawn({
+            let other = common::spawn({
                 let (locked, release) = (Arc::clone(&locked), Arc::clone(&release));
                 async move {
                     db::transaction(async |_| {
@@ -1043,7 +1043,7 @@ async fn a_hang_in_a_shared_round_stops_the_projector_at_work_alone() {
     visited(tenant, change, async |visits| {
         does(tenant, "c_three", Does::Hangs);
         append(tenant, 1).await?;
-        let releases = laravel::task::spawn({
+        let releases = common::spawn({
             let poller = visits.poller.clone();
             async move {
                 let begun = Instant::now();
@@ -1125,7 +1125,7 @@ async fn beside_older_processes_replays_and_restarts_each_event_is_handled_once_
             };
             let mut backwards = EACH;
             backwards.reverse();
-            let beside = laravel::task::spawn({
+            let beside = common::spawn({
                 let done = Arc::clone(&done);
                 async move {
                     let (first, second) = (Arc::clone(&done), Arc::clone(&done));

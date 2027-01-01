@@ -199,7 +199,7 @@ async fn create_tables() -> laravel::Result<()> {
         "CREATE TABLE hot (k VARCHAR(8) NOT NULL PRIMARY KEY, n BIGINT NOT NULL)",
     ] {
         connection
-            .query(laravel::db::AssertSqlSafe(table.to_owned()))
+            .query(common::sql(table.to_owned()))
             .statement()
             .await?;
     }
@@ -235,7 +235,7 @@ fn work(
     let mut tasks = Vec::new();
     for writer in 0..3 {
         let appended = Arc::clone(appended);
-        tasks.push(laravel::task::spawn(async move {
+        tasks.push(common::spawn(async move {
             let mut i = 0_u64;
             while goes_on(until) {
                 let id = format!("{writer}-{}", i % 5);
@@ -255,7 +255,7 @@ fn work(
             }
         }));
     }
-    tasks.push(laravel::task::spawn(async move {
+    tasks.push(common::spawn(async move {
         while goes_on(until) {
             match position(tenant, LIMITS).await {
                 Ok(positioned) => note(format!("step {:?}", positioned.end)),
@@ -265,7 +265,7 @@ fn work(
     }));
     for projector in PROJECTORS {
         for _ in 0..3 {
-            tasks.push(laravel::task::spawn(async move {
+            tasks.push(common::spawn(async move {
                 let limits = Limits::of(1 + random() % 9, 3, Duration::from_secs(1)).unwrap();
                 while goes_on(until) {
                     match run(projector, tenant, limits).await {

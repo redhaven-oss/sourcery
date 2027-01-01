@@ -237,10 +237,7 @@ async fn deployed(name: &'static str, test: impl AsyncFnOnce() -> laravel::Resul
                  NULL, added_by VARCHAR(60), old BOOLEAN NOT NULL)"
             );
             let connection = db::default_connection()?;
-            connection
-                .query(db::AssertSqlSafe(create))
-                .statement()
-                .await?;
+            connection.query(common::sql(create)).statement().await?;
             test().await
         })
         .await;
@@ -405,13 +402,13 @@ async fn appends_beside_rounds_replays_and_erasures_project_each_event_once() {
             let runners: Vec<_> = (0..2)
                 .map(|n| {
                     let work = background(seed * 100 + n, Arc::clone(&done));
-                    laravel::task::spawn(redhaven_tenant_contract::enter(scope(&tenant), work))
+                    common::spawn(redhaven_tenant_contract::enter(scope(&tenant), work))
                 })
                 .collect();
             let writers: Vec<_> = (0..4)
                 .map(|n| {
                     let work = writer(tenant.clone(), seed * 100 + 50 + n);
-                    laravel::task::spawn(redhaven_tenant_contract::enter(scope(&tenant), work))
+                    common::spawn(redhaven_tenant_contract::enter(scope(&tenant), work))
                 })
                 .collect();
             let work = async {

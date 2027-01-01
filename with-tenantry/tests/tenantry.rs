@@ -265,6 +265,10 @@ async fn tenantrys_spawn_keeps_the_tenant_and_the_framework_s_spawn_loses_it() {
                     let kept = redhaven_tenantry::spawn(async {
                         stream::<Order>("7").execute(placed(1)).await
                     });
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "the test shows that the framework's spawn loses the tenant"
+                    )]
                     let lost = laravel::task::spawn(async {
                         stream::<Order>("7").execute(placed(2)).await
                     });
@@ -520,7 +524,7 @@ async fn until_the_delete_waits(
 /// released.
 async fn hold_a_round_of_acme() -> (tokio::task::JoinHandle<laravel::Result<Round>>, Arc<Notify>) {
     let (held, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let task = laravel::task::spawn({
+    let task = redhaven_tenantry::spawn({
         let (held, release) = (Arc::clone(&held), Arc::clone(&release));
         async move {
             run(tenant_id("acme"), || {
@@ -556,7 +560,7 @@ async fn the_delete_of_a_tenant_waits_for_a_round_of_its_step_and_then_deletes_i
                 }
                 let (step, release) = hold_a_round_of_acme().await;
 
-                let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
+                let delete = redhaven_tenantry::spawn(tenants::delete(tenant_id("acme")));
                 let waits = central(|| until_a_lock_waits(&delete)).await?;
                 release.notify_one();
                 let step = step.await?;
@@ -604,7 +608,7 @@ async fn a_step_during_the_delete_of_its_tenant_ends_at_once_and_the_delete_neve
             run(tenant_id("acme"), || position(LIMITS)).await?;
             run(tenant_id("acme"), || execute::<Order>(3)).await?;
             let (holding, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-            let domain = laravel::task::spawn({
+            let domain = redhaven_tenantry::spawn({
                 let (holding, release) = (Arc::clone(&holding), Arc::clone(&release));
                 central(move || {
                     db::transaction(async move |_| {
@@ -622,7 +626,7 @@ async fn a_step_during_the_delete_of_its_tenant_ends_at_once_and_the_delete_neve
             });
             holding.notified().await;
 
-            let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
+            let delete = redhaven_tenantry::spawn(tenants::delete(tenant_id("acme")));
             until_the_delete_waits(&delete).await?;
             let during = tokio::select! {
                 during = run(tenant_id("acme"), || position(LIMITS)) => during?,

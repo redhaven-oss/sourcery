@@ -86,7 +86,7 @@ pub async fn gap(name: &'static str) {
         .run(app.clone(), async || {
             append(400).await?;
             HANDLED.lock().unwrap().clear();
-            let served = laravel::task::spawn(app.clone().serve("127.0.0.1:0"));
+            let served = crate::common::spawn(app.clone().serve("127.0.0.1:0"));
             let started = Instant::now();
             while HANDLED.lock().unwrap().len() < 400
                 && started.elapsed() < Duration::from_secs(120)
@@ -136,7 +136,7 @@ pub async fn idle(name: &'static str) {
     let app = deployment.configure().create();
     deployment
         .run(app.clone(), async || {
-            let served = laravel::task::spawn(app.clone().serve("127.0.0.1:0"));
+            let served = crate::common::spawn(app.clone().serve("127.0.0.1:0"));
             laravel::task::sleep(Duration::from_secs(10)).await;
             let poller = Poller::clone(&*app.resolve::<Poller>().await);
             assert!(poller.holds(), "the server took the free lease");

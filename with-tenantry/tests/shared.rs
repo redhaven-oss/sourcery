@@ -72,7 +72,7 @@ async fn the_delete_of_a_tenant_during_a_shared_round_leaves_no_row() {
             let poller = Poller::clone(&*ticks.resolve::<Poller>().await);
             poller.lease_at(Instant::now(), Duration::ZERO).await?;
 
-            let visit = laravel::task::spawn(async move {
+            let visit = redhaven_tenantry::spawn(async move {
                 // The first turn of a slot can be a build, and there is none.
                 ticks.tick("sourcery:slot:0").await?;
                 ticks.tick("sourcery:slot:0").await
@@ -81,7 +81,7 @@ async fn the_delete_of_a_tenant_during_a_shared_round_leaves_no_row() {
                 .await
                 .expect("the visit runs the handler");
             assert_eq!(RUNS.load(Ordering::Relaxed), 1, "the round is a shared one");
-            let delete = laravel::task::spawn(tenants::delete(tenant_id("acme")));
+            let delete = redhaven_tenantry::spawn(tenants::delete(tenant_id("acme")));
             until_a_transaction_waits(&delete, "sourcery_checkpoints").await?;
             RELEASE.notify_one();
             visit.await??;

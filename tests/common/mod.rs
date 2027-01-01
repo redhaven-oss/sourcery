@@ -381,6 +381,41 @@ pub fn sourcery(error: &laravel::Error) -> &redhaven_sourcery::Error {
         .unwrap_or_else(|| panic!("a Sourcery error, not: {error}"))
 }
 
+/// Spawns `work` as a task in the scope of the caller, as the spawn of a tenancy package does.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this is the spawn that carries the tenant"
+)]
+pub fn spawn<F>(work: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let scope = redhaven_tenant_contract::current();
+    laravel::task::spawn(redhaven_tenant_contract::enter(scope, work))
+}
+
+/// Runs `work` on a thread of its own, outside each application and each tenant. So `work` enters
+/// them itself.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a thread can't carry a scope, and its work enters one itself"
+)]
+pub fn thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    std::thread::spawn(work)
+}
+
+/// Marks the SQL that a test wrote as safe to send.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the test writes the whole text, and no value of a user is in it"
+)]
+pub fn sql(text: impl Into<String>) -> db::AssertSqlSafe<String> {
+    db::AssertSqlSafe(text.into())
+}
+
 /// How long one call of the library may take. The longest call of a healthy test takes 11 seconds:
 /// a visit in `tests/poller.rs` whose handler sleeps that long. On SQLite, a run under the load of
 /// `tests/load.rs` takes 4 seconds, most of them for the lock of the file.

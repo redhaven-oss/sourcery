@@ -369,7 +369,7 @@ async fn deployed_with(
                 "shared (id BIGINT PRIMARY KEY)".to_owned(),
             ] {
                 db::default_connection()?
-                    .query(db::AssertSqlSafe(format!("CREATE TABLE {table}")))
+                    .query(common::sql(format!("CREATE TABLE {table}")))
                     .statement()
                     .await?;
             }
@@ -1036,7 +1036,7 @@ async fn a_clearing_waits_for_an_open_append() {
             write("a", &["1"]).await?;
             project().await?;
             let (open, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-            let mut writer = laravel::task::spawn({
+            let mut writer = common::spawn({
                 let (open, release) = (Arc::clone(&open), Arc::clone(&release));
                 async move {
                     db::transaction(async |_| {
@@ -1051,7 +1051,7 @@ async fn a_clearing_waits_for_an_open_append() {
             });
             signalled(&open, &mut writer).await;
             assert!(replay("notes").await?);
-            let clearing = laravel::task::spawn(async { one_round("notes").await });
+            let clearing = common::spawn(async { one_round("notes").await });
             until_a_lock_waits_or(|| clearing.is_finished()).await?;
             assert!(!clearing.is_finished(), "{name}: the append is open");
             release.notify_one();
@@ -1086,7 +1086,7 @@ async fn a_clearing_goes_on_when_another_writer_creates_the_gate_at_the_same_mom
             db::table("sourcery_gates").delete().await?;
             set_revision("notes", 2).await?;
             let (open, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-            let mut writer = laravel::task::spawn({
+            let mut writer = common::spawn({
                 let (open, release) = (Arc::clone(&open), Arc::clone(&release));
                 async move {
                     db::transaction(async |_| {
@@ -1100,7 +1100,7 @@ async fn a_clearing_goes_on_when_another_writer_creates_the_gate_at_the_same_mom
                 }
             });
             signalled(&open, &mut writer).await;
-            let clearing = laravel::task::spawn(async { one_round("notes").await });
+            let clearing = common::spawn(async { one_round("notes").await });
             until_a_lock_waits_or(|| clearing.is_finished()).await?;
             assert!(!clearing.is_finished(), "{name}: the gate isn't committed");
             release.notify_one();
@@ -1133,7 +1133,7 @@ async fn an_append_beside_an_open_clearing_waits_for_nothing_and_leaves_its_even
             .await?;
             let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
             *CLEARING.lock().unwrap() = Some((Arc::clone(&entered), Arc::clone(&release)));
-            let mut clearing = laravel::task::spawn(held(async { personal::erase("ann").await }));
+            let mut clearing = common::spawn(held(async { personal::erase("ann").await }));
             signalled(&entered, &mut clearing).await;
             let command = |_: &Note| {
                 let (what, by) = ("1".to_owned(), Personal::erased("ann"));

@@ -87,7 +87,7 @@ async fn first(_: Placed, recorded: &Recorded) -> laravel::Result<()> {
         "drives" => {
             let (entered, blocks) = tokio::sync::oneshot::channel();
             let (done, frees) = std::sync::mpsc::channel();
-            let blocked = laravel::task::spawn(async move {
+            let blocked = common::spawn(async move {
                 entered.send(()).unwrap();
                 frees.recv_timeout(SECOND * 5).is_ok()
             });
@@ -689,7 +689,7 @@ async fn the_poller_projects_an_append_with_no_call_of_the_test() {
     let app = deployment.configure().create();
     deployment
         .run(app.clone(), async || {
-            let served = laravel::task::spawn(app.clone().serve("127.0.0.1:0"));
+            let served = common::spawn(app.clone().serve("127.0.0.1:0"));
             redhaven_tenant_contract::enter(
                 redhaven_tenant_contract::Current::Tenant("served".into()),
                 async { stream::<Order>("7").execute(|order| order.place(1)).await },
@@ -1227,7 +1227,7 @@ async fn a_take_that_read_a_beat_that_moved_before_its_update_takes_nothing() {
             let handle = tokio::runtime::Handle::current();
             let (sent, taken) = tokio::sync::oneshot::channel();
             let standby = second.clone();
-            std::thread::spawn(move || {
+            common::thread(move || {
                 let done = handle
                     .block_on(context.scope(standby.lease_at(start + SECOND * 20, Duration::ZERO)));
                 drop(sent.send(done.map(|()| standby.holds())));
@@ -1396,7 +1396,7 @@ async fn a_slot_with_nothing_due_waits_a_second_for_a_signal_and_visits_it() {
     deployment
         .run(app.clone(), async || {
             take(&app).await;
-            let tick = laravel::task::spawn({
+            let tick = common::spawn({
                 let app = app.clone();
                 async move { slot(&app, 0).await }
             });
@@ -1505,7 +1505,7 @@ async fn a_page_of_a_tenant_in_flight_blocks_no_other(tenant: &'static str, late
             })
             .await?;
             take(&app).await;
-            let visit = laravel::task::spawn({
+            let visit = common::spawn({
                 let app = app.clone();
                 async move { slot(&app, 0).await }
             });
@@ -1832,9 +1832,7 @@ async fn on_postgresql_a_poll_reads_the_scheduled_signals_up_to_the_clock_as_an_
                         .rev()
                         .fold(sql.clone(), |sql, n| sql.replace(&format!("${n}"), "0"));
                     let plan: Vec<(String,)> = db::default_connection()?
-                        .query(laravel::db::AssertSqlSafe(format!(
-                            "EXPLAIN (COSTS OFF) {sql}"
-                        )))
+                        .query(common::sql(format!("EXPLAIN (COSTS OFF) {sql}")))
                         .select_as()
                         .await?;
                     plans.push(plan.into_iter().map(|(line,)| line).collect::<Vec<_>>());

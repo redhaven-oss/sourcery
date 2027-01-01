@@ -99,7 +99,7 @@ async fn processes<const N: usize>(
                 Driver::Sqlite => "INTEGER PRIMARY KEY",
             };
             db::default_connection()?
-                .query(db::AssertSqlSafe(format!(
+                .query(common::sql(format!(
                     "CREATE TABLE worked (id {id}, projector VARCHAR(20) NOT NULL, tenant_id \
                      VARCHAR(63) NOT NULL, position BIGINT NOT NULL)"
                 )))
@@ -193,7 +193,7 @@ async fn time_passes() -> laravel::Result<()> {
 /// Starts a tick of slot 0 of `app`, and waits until its visit is in the handler of `gate`.
 async fn visit_in_progress(app: &Application, gate: &Gate) -> tokio::task::JoinHandle<()> {
     let app = app.clone();
-    let visit = laravel::task::spawn(async move { slot(&app, 0).await });
+    let visit = common::spawn(async move { slot(&app, 0).await });
     bounded(
         "the start of the handler",
         "no visit runs it",
@@ -567,7 +567,7 @@ async fn on_mysql_and_mariadb_a_poll_scans_no_table_for_the_tenants_that_wait() 
         for sql in polls {
             let (until, limit) = sql.rsplit_once("+ ?").expect("the end of the waits");
             let sql = format!("EXPLAIN FORMAT=JSON {until}+ 300000{limit}").replace('?', "0");
-            let plan: Vec<(String,)> = connection.query(db::AssertSqlSafe(sql)).select_as().await?;
+            let plan: Vec<(String,)> = connection.query(common::sql(sql)).select_as().await?;
             let plan = &plan[0].0;
             assert!(
                 !plan.contains(r#""access_type": "ALL""#),
@@ -725,7 +725,7 @@ fn repeat<F: Future<Output = ()> + Send>(
     step: impl Fn() -> F + Send + 'static,
 ) -> tokio::task::JoinHandle<()> {
     let ended = Arc::clone(ended);
-    laravel::task::spawn(async move {
+    common::spawn(async move {
         while !ended.load(Ordering::Relaxed) {
             step().await;
         }
@@ -781,7 +781,7 @@ async fn any_interleaving_of_workers_and_crashes_projects_each_event_once_in_ord
             }
         }));
         let appends = TENANTS.map(|tenant| {
-            laravel::task::spawn(async move {
+            common::spawn(async move {
                 for _ in 0..EVENTS {
                     append(tenant).await?;
                     laravel::task::sleep(MS(15)).await;
