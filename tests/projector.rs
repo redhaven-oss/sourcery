@@ -950,6 +950,7 @@ async fn a_deadlock_a_serialization_failure_and_mariadb_s_1020_end_the_round_as_
         ] {
             *next.lock().unwrap() = Some(server_error(&base, kind, number));
             assert_eq!(run("sales", "busy", LIMITS).await?, ran(0, Ended::Busy));
+            settled("busy").await?;
             assert_eq!(checkpoint_of("busy", "sales").await?, Checkpoint::at(0));
             assert_eq!(positions("busy", "sales").await?, [] as [i64; 0]);
         }
@@ -957,6 +958,7 @@ async fn a_deadlock_a_serialization_failure_and_mariadb_s_1020_end_the_round_as_
         let lost = server_error(&base, ErrorKind::LostConnection, None);
         *next.lock().unwrap() = Some(lost);
         let error = run("sales", "busy", LIMITS).await.unwrap_err();
+        settled("busy").await?;
         assert!(error.downcast_ref::<DatabaseError>().is_some(), "{error}");
         assert_eq!(checkpoint_of("busy", "sales").await?, Checkpoint::at(0));
 

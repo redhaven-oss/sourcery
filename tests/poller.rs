@@ -1594,7 +1594,9 @@ async fn project_runs_a_busy_round_again_3_times_and_then_names_the_part_that_st
                         })
                         .is_ok()
                     {
-                        return Err(common::server_error(&base, ErrorKind::Deadlock, Some(1213)));
+                        // With the number 1213, the framework closes the connection without a
+                        // rollback, and the next round can find its row still locked.
+                        return Err(common::server_error(&base, ErrorKind::Deadlock, None));
                     }
                     Ok(())
                 }
