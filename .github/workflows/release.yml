@@ -1,9 +1,10 @@
 name: Release
 
 # Publishes `redhaven-sourcery` to crates.io when main gets a version in `Cargo.toml` that crates.io
-# doesn't have, then tags the commit with `v` and the version. So a pull request that raises the
-# version releases it when it merges, and no one tags by hand. A push to main whose version crates.io
-# has publishes nothing, so a run that stopped can run again.
+# doesn't have, then tags the commit with `v` and the version, and writes the GitHub release of the tag.
+# So a pull request that raises the version releases it when it merges, and no one tags or writes a
+# release by hand. A push to main whose version crates.io has publishes nothing, so a run that stopped
+# can run again.
 #
 # `check` builds and tests, and has no key. `publish` has the key, and builds nothing, so no build
 # script runs beside the key. crates.io gives the key to this file in the environment `release` for 30
@@ -24,6 +25,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     outputs:
       new: ${{ steps.version.outputs.new }}
       version: ${{ steps.version.outputs.version }}
@@ -70,6 +72,7 @@ jobs:
     needs: check
     if: needs.check.outputs.new == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     environment: release
     permissions:
       contents: write
@@ -87,13 +90,8 @@ jobs:
         run: scripts/publish --no-verify
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.key.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
-      - name: Tag the release, unless the tag exists
+      - name: Tag the version, and write its GitHub release
+        run: scripts/tag-release "$TAG"
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: v${{ needs.check.outputs.version }}
-        run: |
-          if git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY" "refs/tags/$TAG" >/dev/null; then
-            echo "The tag $TAG exists already."
-          else
-            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
-          fi

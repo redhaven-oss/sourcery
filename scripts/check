@@ -5,6 +5,8 @@ cd "$(dirname "$0")/.."
 
 # The files that the Red Haven repositories share.
 scripts/shared-files
+# Each job has a time limit, and each workflow names its permissions.
+scripts/workflow-limits
 
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
