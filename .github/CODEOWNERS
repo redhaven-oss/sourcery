@@ -17,6 +17,7 @@
 
 # The rules of the module graph, the crates, and comments.
 /tests/architecture.rs        @therecluse26
+/tests/architecture/          @therecluse26
 
 # The rule that each Rust example of a README compiles.
 /readme/tests/examples.rs     @therecluse26
