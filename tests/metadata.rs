@@ -258,6 +258,10 @@ async fn two_tasks_that_add_at_the_same_moment_keep_each_value_and_agree_on_one_
         let tasks: Vec<_> = (0..TASKS)
             .map(|task| {
                 let start = Arc::clone(&start);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the metadata is the application's, and of no tenant"
+                )]
                 laravel::task::spawn_blocking(move || {
                     start.wait();
                     metadata::add(&task.to_string(), task);

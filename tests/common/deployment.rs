@@ -92,10 +92,7 @@ impl Deployment {
         };
         self.drop().await?;
         let create = format!("CREATE DATABASE {}", self.database());
-        server
-            .query(laravel::db::AssertSqlSafe(create))
-            .statement()
-            .await?;
+        server.query(super::sql(create)).statement().await?;
         server.close().await;
 
         Ok(())
@@ -110,10 +107,7 @@ impl Deployment {
             _ => "",
         };
         let drop = format!("DROP DATABASE IF EXISTS {}{force}", self.database());
-        server
-            .query(laravel::db::AssertSqlSafe(drop))
-            .statement()
-            .await?;
+        server.query(super::sql(drop)).statement().await?;
         server.close().await;
 
         Ok(())
@@ -141,7 +135,7 @@ where
         .into_iter()
         .map(|work| {
             let start = Arc::clone(&start);
-            laravel::task::spawn(async move {
+            super::spawn(async move {
                 start.wait().await;
                 work.await
             })
@@ -295,7 +289,7 @@ pub async fn tables_locked_by(connection: i64) -> laravel::Result<Vec<(String, S
         Driver::MariaDb => return mariadb_tables_locked_by(connection).await,
     };
     let mut locked: Vec<(String, String)> = db::default_connection()?
-        .query(laravel::db::AssertSqlSafe(sql))
+        .query(super::sql(sql))
         .select_as()
         .await?;
     locked.sort();
@@ -437,7 +431,7 @@ pub fn on_another_thread(
     work: impl AsyncFnOnce() -> laravel::Result<()> + Send + 'static,
 ) -> laravel::Result<()> {
     let app = app.clone();
-    std::thread::spawn(move || {
+    super::thread(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?

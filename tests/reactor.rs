@@ -614,7 +614,7 @@ async fn jobs_of_one_reaction_at_the_same_moment_have_one_effect() {
         run("mail", "together", LIMITS).await?;
         let row = reactions("together").await?.remove(0);
         let gate = gate_at("together");
-        let mut first = laravel::task::spawn({
+        let mut first = common::spawn({
             let (app, job) = (app.clone(), react("together", &row));
             async move { app.job(job).await }
         });
@@ -1018,7 +1018,7 @@ async fn a_reactor_gets_no_checkpoint_before_its_row_and_each_process_starts_it_
         first.queue_reactions_at(Instant::now()).await?;
         assert_eq!(rows().await?, [], "a process adds the rows once");
         let (wrote, inserts) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let mut other = laravel::task::spawn({
+        let mut other = common::spawn({
             let other = app_on(&deployment, "database");
             let (wrote, inserts) = (Arc::clone(&wrote), Arc::clone(&inserts));
             async move {
@@ -1343,7 +1343,7 @@ async fn each_event_has_its_effect_once_while_appends_the_poller_and_a_worker_ru
                 Ok::<_, laravel::Error>(())
             })
         });
-        let writers = laravel::task::spawn(together(appends.collect::<Vec<_>>()));
+        let writers = common::spawn(together(appends.collect::<Vec<_>>()));
 
         let started = Instant::now();
         loop {

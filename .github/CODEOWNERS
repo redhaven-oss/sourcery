@@ -15,8 +15,11 @@
 /Cargo.toml                   @therecluse26
 /src/lib.rs                   @therecluse26
 
-# The rules of the module graph, the crates, and comments.
+# The rules of the module graph, the crates, and comments. The model of the order and its `AWAITS`,
+# and the model of a synchronous projector.
 /tests/architecture.rs        @therecluse26
+/tests/order_model.rs         @therecluse26
+/tests/sync_model.rs          @therecluse26
 
 # The rule that each Rust example of a README compiles.
 /readme/tests/examples.rs     @therecluse26

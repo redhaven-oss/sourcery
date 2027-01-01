@@ -42,12 +42,14 @@ If you think a check is wrong, change it in a pull request of its own, and say w
 
 ## Pull requests
 
-Branch from `main`, and open the pull request against `main`. Merge a pull request when:
+Branch from `main`, and open the pull request against `main`. A pull request merges when:
 
-- One person other than its author approves it.
-- The owner in [`.github/CODEOWNERS`](.github/CODEOWNERS) approves it, if it changes a file that holds rules. The `rules` job of CI warns on each such file.
-- Each CI job passes: `tests`, `semver`, `rules`, and `mutants (0)` to `mutants (3)`. CI runs the tests on SQLite, PostgreSQL, MySQL, and MariaDB.
+- The owner in [`.github/CODEOWNERS`](.github/CODEOWNERS) approves it. The owner's own pull request needs no approval.
+- The `rules` job of CI warns on each file that holds rules. `.github/CODEOWNERS` names those files by their path.
+- Each CI job passes: `tests`, `showcase`, `semver`, `rules`, and `mutants (0)` to `mutants (3)`. CI runs the tests on SQLite, PostgreSQL, MySQL, and MariaDB.
 - Each review conversation is resolved.
+
+A push after an approval cancels the approval.
 
 Two rulesets of GitHub enforce these. `Checks` asks for the jobs `passed`, which needs each other job, and `age`. Nobody can bypass it. `Owner` asks for the approval. A pull request that changes only versions of other people's packages, or of Rust, needs no approval when each new version is at least 3 days old. A breaking version of a crate needs one when our public API has its types. The daily run's move to a new `laravel-rust` needs none either, and its merge publishes the new versions of our crates. Both can also hold a repair of our code that Claude made, and need no approval when no test is gone or silenced, and no file that `.github/CODEOWNERS` lists by its path changes. `age` checks this.
 

@@ -13,6 +13,27 @@ use serde::{Deserialize, Serialize};
 laravel::db::migrations!(pub fn app_migrations = "tests/migrations/app");
 redhaven_tenantry::tenant_migrations!(pub fn tenant_migrations = "tests/migrations/tenant");
 
+/// Runs `work` on a thread of its own, outside each application and each tenant. So `work` enters
+/// them itself.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a thread can't carry a scope, and its work enters one itself"
+)]
+pub fn thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    std::thread::spawn(work)
+}
+
+/// Marks the SQL that a test wrote as safe to send.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the test writes the whole text, and no value of a user is in it"
+)]
+pub fn sql(text: impl Into<String>) -> db::AssertSqlSafe<String> {
+    db::AssertSqlSafe(text.into())
+}
+
 #[derive(Event, Serialize, Deserialize, Debug, PartialEq)]
 #[event(name = "order.placed")]
 pub struct OrderPlaced {
@@ -343,10 +364,10 @@ impl Deployment {
                 _ => "",
             };
             let drop = format!("DROP DATABASE IF EXISTS {database}{force}");
-            server.query(db::AssertSqlSafe(drop)).statement().await?;
+            server.query(sql(drop)).statement().await?;
         }
         let create = format!("CREATE DATABASE {}", self.central());
-        server.query(db::AssertSqlSafe(create)).statement().await?;
+        server.query(sql(create)).statement().await?;
         server.close().await;
 
         Ok(())

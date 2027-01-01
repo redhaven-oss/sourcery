@@ -488,7 +488,12 @@ async fn reactions_tick(poller: Inject<Poller>) -> laravel::Result<()> {
 }
 
 async fn lease_tick(poller: Inject<Poller>) -> laravel::Result<()> {
-    if laravel::task::background(async { Ok(()) }).is_err() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the empty task only asks whether the application still takes work"
+    )]
+    let stops = laravel::task::background(async { Ok(()) }).is_err();
+    if stops {
         return poller.release().await;
     }
     let Some(wait) = laravel::foundation::host().as_ref().and_then(preference) else {
@@ -730,6 +735,10 @@ impl Poller {
             match slot.act(now) {
                 Act::Nothing => {}
                 Act::Kill(kill) => {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "the kill of a session has no tenant"
+                    )]
                     laravel::task::spawn(async move { slot.kill(kill).await });
                 }
                 Act::Hung(part) => {
@@ -752,6 +761,10 @@ impl Poller {
         }
         let owed = std::mem::take(&mut *self.owed());
         for stop in owed {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "`stop_hung` enters the tenant of the part"
+            )]
             laravel::task::spawn(self.clone().stop_hung(stop));
         }
         self.report_rounds(now, self.times().minute);
@@ -1128,6 +1141,10 @@ impl Poller {
         let own = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "this is the thread of a slot; each visit on it enters its own tenant"
+        )]
         std::thread::Builder::new()
             .name(format!("sourcery-slot-{n}"))
             .spawn(move || run_jobs(&own, jobs))?;
@@ -1950,6 +1967,10 @@ mod tests {
     const MS: fn(u64) -> Duration = Duration::from_millis;
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test shows which runtime polls a task; no task has a tenant"
+    )]
     fn a_visit_polls_in_the_application_s_runtime_and_the_tasks_of_the_slot_s_run_while_it_waits() {
         let (sent, received) = std::sync::mpsc::channel();
         std::thread::spawn(move || {

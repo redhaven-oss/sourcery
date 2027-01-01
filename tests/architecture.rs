@@ -138,6 +138,24 @@ const SURFACES: [(&str, &[&str], &str); 11] = [
     ),
 ];
 
+/// The only files that send text as SQL with `AssertSqlSafe`, and what the text of each holds.
+/// Clippy bans the type, but sees no call of it by its path, such as `db::AssertSqlSafe(text)`.
+const SQL_TEXT: [(&str, &str); 4] = [
+    (
+        "src/order.rs",
+        "constants and marks: the query builder has no `FORCE INDEX`",
+    ),
+    (
+        "src/stop.rs",
+        "the numbers of a session: `KILL` takes no bound value",
+    ),
+    ("tests/common/mod.rs", "the SQL of a test, in `sql`"),
+    (
+        "with-tenantry/tests/common/mod.rs",
+        "the SQL of a test with Tenantry, in `sql`",
+    ),
+];
+
 #[test]
 fn each_module_uses_only_the_modules_below_it() {
     let source = Source::read();
@@ -189,6 +207,94 @@ fn only_its_owners_use_each_framework_surface() {
         }
     }
     broken.dedup();
+
+    assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
+}
+
+#[test]
+fn only_the_files_of_sql_text_send_text_as_sql() {
+    let mut found = BTreeMap::new();
+    for folder in [
+        "src",
+        "crates",
+        "tests",
+        "readme",
+        "with-tenantry",
+        "examples",
+    ] {
+        for (file, text) in rust_files(folder) {
+            let mut paths = Paths::default();
+            paths.visit_file(&syn::parse_file(&text).expect("a file of the repository parses"));
+            for (path, line) in paths.found {
+                if path.last().is_some_and(|last| last == "AssertSqlSafe") {
+                    found.entry(file.clone()).or_insert(line);
+                }
+            }
+        }
+    }
+    let mut broken: Vec<_> = found
+        .iter()
+        .filter(|(file, _)| !SQL_TEXT.iter().any(|(listed, _)| listed == file))
+        .map(|(file, line)| {
+            format!(
+                "{file}:{line} uses `AssertSqlSafe`, which sends text as SQL with no bound values. \
+                 Build the statement with the query builder of `laravel::db`, or write it with \
+                 `db::query!`: both bind each value. A test that writes its own SQL calls \
+                 `common::sql`."
+            )
+        })
+        .collect();
+    broken.extend(
+        SQL_TEXT
+            .iter()
+            .filter(|(file, _)| !found.contains_key(*file))
+            .map(|(file, _)| {
+                format!(
+                    "{file} sends no text as SQL. Remove it from `SQL_TEXT` in \
+                     tests/architecture.rs."
+                )
+            }),
+    );
+
+    assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
+}
+
+#[test]
+fn codeowners_lists_each_model() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let owners = fs::read_to_string(format!("{root}/.github/CODEOWNERS"))
+        .expect(".github/CODEOWNERS is readable");
+    let rules: Vec<&str> = owners
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    let mut broken = Vec::new();
+    if rules.first() != Some(&"*") {
+        broken.push(
+            "The first rule of .github/CODEOWNERS isn't `*`. The owner reviews each pull request, \
+             and the last line that matches a file names its owner, so `*  @therecluse26` is \
+             first."
+                .to_owned(),
+        );
+    }
+    for (file, _) in rust_files("tests") {
+        if file.ends_with("_model.rs") && !rules.contains(&format!("/{file}").as_str()) {
+            broken.push(format!(
+                "/{file} isn't in .github/CODEOWNERS. A model holds rules of the crate, so the \
+                 `rules` job of CI warns when a pull request changes it. Add the line \
+                 `/{file}  @therecluse26` beside /tests/architecture.rs."
+            ));
+        }
+    }
+    for path in rules.iter().filter_map(|rule| rule.strip_prefix('/')) {
+        if !fs::exists(format!("{root}/{path}")).expect("the repository is readable") {
+            broken.push(format!(
+                "/{path} of .github/CODEOWNERS doesn't exist, so the line guards nothing. Give it \
+                 the new path of the file."
+            ));
+        }
+    }
 
     assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
 }
@@ -767,6 +873,27 @@ fn files() -> Vec<(String, String)> {
             .into_owned();
         let text = fs::read_to_string(&path).expect("a file of src/ is readable");
         files.push((module, text));
+    }
+    files
+}
+
+/// Each Rust file of `folder` and of the folders in it, as `tests/common/mod.rs`, with its text.
+fn rust_files(folder: &str) -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(format!("{}/{folder}", env!("CARGO_MANIFEST_DIR")))
+        .expect("a folder of the repository is readable")
+    {
+        let entry = entry.expect("a folder of the repository is readable");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = format!("{folder}/{name}");
+        if entry.path().is_dir() {
+            if name != "target" {
+                files.extend(rust_files(&path));
+            }
+        } else if entry.path().extension().is_some_and(|end| end == "rs") {
+            let text = fs::read_to_string(entry.path()).expect("a Rust file is readable");
+            files.push((path, text));
+        }
     }
     files
 }
