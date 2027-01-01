@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Tags the commit `GITHUB_SHA` and writes the GitHub release of the tag, each unless it exists:
+# `scripts/tag-release v0.2.0`. `.github/workflows/release.yml` runs it for each version that is on
+# crates.io, and needs `GH_TOKEN` with `contents: write`. The notes list the pull requests since the
+# version before. A package with a version of its own has a prefix, as `contract-v1.0.1`. Its release
+# never takes the name "Latest" from the releases of the repository's own package.
+set -euo pipefail
+
+tag=${1:?name the tag, such as v0.2.0}
+prefix=${tag%v*}v
+repository=$GITHUB_REPOSITORY
+
+tags=$(git ls-remote --tags --refs "https://github.com/$repository" "refs/tags/${prefix}[0-9]*" |
+  sed 's|.*refs/tags/||')
+if grep -qxF "$tag" <<<"$tags"; then
+  echo "The tag $tag exists already."
+else
+  gh api "repos/$repository/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA"
+fi
+
+if gh release view "$tag" --repo "$repository" >/dev/null 2>&1; then
+  echo "The release $tag exists already."
+  exit 0
+fi
+before=$(printf '%s\n%s\n' "$tags" "$tag" | sed '/^$/d' | sort -Vu | grep -xF -B1 "$tag" | head -n 1)
+options=(--repo "$repository" --verify-tag --title "$tag" --generate-notes)
+[ "$before" = "$tag" ] || options+=(--notes-start-tag "$before")
+[ "$prefix" = v ] || options+=(--latest=false)
+gh release create "$tag" "${options[@]}"

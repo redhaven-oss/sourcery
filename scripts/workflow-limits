@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""Fails when a job has no time limit, or a workflow names no permissions: `scripts/workflow-limits
+[folder]`. Without them, a job that hangs runs for six hours, and each job gets the rights that the
+settings of the repository give."""
+
+import pathlib
+import re
+import sys
+
+folder = pathlib.Path(sys.argv[1] if sys.argv[1:] else ".github/workflows")
+problems = []
+for path in sorted(folder.glob("*.y*ml")):
+    text = path.read_text()
+    if not re.search(r"^permissions:", text, re.MULTILINE):
+        problems.append(f"{path} names no `permissions`. Add them above `jobs:`, such as `contents: read`, and give a job that needs more its own.")
+    jobs = re.split(r"^  ([^\s#][^:]*):", re.split(r"^jobs:", text, flags=re.MULTILINE)[-1], flags=re.MULTILINE)[1:]
+    if not jobs:
+        problems.append(f"{path} has no job that this check can read. Indent each job with two spaces.")
+    for name, job in zip(jobs[::2], jobs[1::2], strict=True):
+        # GitHub allows no limit on a job that calls a workflow. The jobs of that workflow have their own.
+        if not re.search(r"^    (timeout-minutes|uses):", job, re.MULTILINE):
+            problems.append(f"{path} has the job `{name}` without a time limit. Add `timeout-minutes` to it, at about three times its longest run.")
+if not any(folder.glob("*.y*ml")):
+    problems.append(f"{folder} has no workflow.")
+if problems:
+    sys.exit("\n".join(problems))
