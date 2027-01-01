@@ -439,6 +439,58 @@ fn the_published_crate_never_depends_on_tenantry() {
 }
 
 #[test]
+fn no_text_names_the_first_tenantry_that_works() {
+    let readme = concat!(env!("CARGO_MANIFEST_DIR"), "/README.md");
+    let readme = fs::read_to_string(readme).expect("README.md is readable");
+    let mut texts = files();
+    texts.push(("README.md".to_owned(), readme));
+    let broken: Vec<_> = texts
+        .iter()
+        .flat_map(|(file, text)| {
+            first_tenantries(text)
+                .into_iter()
+                .map(move |found| format!("{file}: {found}"))
+        })
+        .collect();
+
+    assert!(
+        broken.is_empty(),
+        "\nA text names the first Tenantry that works with Sourcery:\n{}\nEach new `laravel-rust` \
+         makes that version wrong, and nothing updates it. Say \"a Tenantry with the same \
+         `laravel-rust` version\" instead.\n",
+        broken.join("\n"),
+    );
+}
+
+#[test]
+fn the_first_tenantry_is_found_across_lines_and_other_versions_are_not() {
+    let docs = "//! Sourcery needs Tenantry 0.15 or\n//! later. Tenantry 0.12.1 can't.";
+    assert_eq!(first_tenantries(docs), ["Tenantry 0.15 or later"]);
+    let error = "move to `redhaven-tenantry` \\\n    0.15 or later\"";
+    assert_eq!(first_tenantries(error), ["redhaven-tenantry 0.15 or later"]);
+    let other = "/// Each process runs Sourcery 0.2 or later. Tenantry does so or later.";
+    assert_eq!(first_tenantries(other), [] as [&str; 0]);
+}
+
+/// Each place of `text` that names a version of Tenantry "or later".
+fn first_tenantries(text: &str) -> Vec<String> {
+    let words: Vec<_> = text
+        .split_whitespace()
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|word| !word.is_empty())
+        .collect();
+    words
+        .windows(4)
+        .filter(|words| {
+            words[0].to_lowercase().ends_with("tenantry")
+                && words[1].starts_with(|c: char| c.is_ascii_digit())
+                && words[2..] == ["or", "later"]
+        })
+        .map(|words| words.join(" "))
+        .collect()
+}
+
+#[test]
 fn each_member_outside_crates_is_never_published() {
     let root = manifest(".");
     let members = root
