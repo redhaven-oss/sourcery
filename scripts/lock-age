@@ -248,7 +248,7 @@ def judge(found):
         return found
     try:
         when = published(*found)
-    except Exception:  # A version whose age nobody can tell isn't old enough, whatever the cause.
+    except Exception:  # noqa: BLE001 - a version whose age nobody can tell isn't old enough, whatever the cause.
         return f"The age of {found[1]} {found[2]} is unknown."
     return f"{found[1]} {found[2]} is from {when}." if when > OLDEST else None
 
@@ -287,7 +287,7 @@ def main():
     if any(CODE.search(path) for _, path in files):
         if author not in MAY_MOVE:
             reasons.add(f"It changes code, and {author} opened it.")
-        patch = subprocess.run(["scripts/patch-check", base, "HEAD", "*.rs", "*.md"], text=True, capture_output=True)
+        patch = subprocess.run(["scripts/patch-check", base, "HEAD", "*.rs", "*.md"], text=True, capture_output=True, check=False)
         if patch.returncode:
             reasons.add(f"Its repair of the code breaks a rule:\n{patch.stdout}{patch.stderr}")
     for status, path in files:

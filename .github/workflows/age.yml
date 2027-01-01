@@ -2,10 +2,11 @@ name: Age
 
 # Whether a pull request that changes no file with an owner may merge without the owner. See
 # `scripts/lock-age`. An approval runs it again. So does a new text of the pull request, which
-# the daily run of redhaven-maintenance writes each day until this passes.
+# the daily run of redhaven-maintenance writes each day until this passes. It also stops a pull
+# request that loosens a guardrail, until the maintainer sets a label. See `scripts/loosened`.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
   pull_request_review:
     types: [submitted, dismissed]
 
@@ -22,6 +23,15 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # The script of the main branch, so that a pull request can't change its own judge. The bot's
+      # copies of the shared files passed this in redhaven-maintenance, and `lock-age` judges the rest.
+      - if: github.event.pull_request.user.type != 'Bot'
+        run: |
+          git show "origin/main:scripts/loosened" > "$RUNNER_TEMP/loosened"
+          python3 "$RUNNER_TEMP/loosened"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
       - run: scripts/lock-age
         env:
           GH_TOKEN: ${{ github.token }}
