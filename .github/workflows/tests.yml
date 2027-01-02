@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - run: echo "## Files that hold rules" >> "$GITHUB_STEP_SUMMARY"
@@ -39,7 +39,7 @@ jobs:
     timeout-minutes: 60
     services:
       postgres:
-        image: postgres:17
+        image: postgres:19
         env:
           POSTGRES_PASSWORD: secret
           POSTGRES_DB: sourcery
@@ -48,7 +48,7 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 20
       mysql:
-        image: mysql:8.4
+        image: mysql:26.10
         env:
           MYSQL_ROOT_PASSWORD: secret
           MYSQL_DATABASE: sourcery
@@ -57,7 +57,7 @@ jobs:
           --health-cmd "mysqladmin ping -uroot -psecret"
           --health-interval 5s --health-timeout 5s --health-retries 20
       mariadb:
-        image: mariadb:11.7
+        image: mariadb:13.1
         env:
           MARIADB_ROOT_PASSWORD: secret
           MARIADB_DATABASE: sourcery
@@ -66,7 +66,7 @@ jobs:
           --health-cmd "healthcheck.sh --connect --innodb_initialized"
           --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Checks, and the tests on SQLite
@@ -108,7 +108,7 @@ jobs:
         working-directory: examples/showcase
     services:
       postgres:
-        image: postgres:17
+        image: postgres:19
         env:
           POSTGRES_PASSWORD: secret
           POSTGRES_DB: showcase
@@ -117,7 +117,7 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -145,7 +145,7 @@ jobs:
       SHARD: ${{ matrix.shard }}/4
     services:
       postgres:
-        image: postgres:17
+        image: postgres:19
         env:
           POSTGRES_PASSWORD: secret
           POSTGRES_DB: sourcery
@@ -154,7 +154,7 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 20
       mysql:
-        image: mysql:8.4
+        image: mysql:26.10
         env:
           MYSQL_ROOT_PASSWORD: secret
           MYSQL_DATABASE: sourcery
@@ -163,7 +163,7 @@ jobs:
           --health-cmd "mysqladmin ping -uroot -psecret"
           --health-interval 5s --health-timeout 5s --health-retries 20
       mariadb:
-        image: mariadb:11.7
+        image: mariadb:13.1
         env:
           MARIADB_ROOT_PASSWORD: secret
           MARIADB_DATABASE: sourcery
@@ -172,7 +172,7 @@ jobs:
           --health-cmd "healthcheck.sh --connect --innodb_initialized"
           --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - run: rustup toolchain install
