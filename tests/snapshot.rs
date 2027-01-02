@@ -5,7 +5,7 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use common::deployment::{Deployment, snapshot_isolation, together};
+use common::deployment::{Deployment, fails_at_an_open_row, together};
 use common::{bounded, sourcery, statements, unique_violation};
 use laravel::db::{self, Driver, ErrorKind, col, values};
 use redhaven_sourcery::__private::snapshots_after;
@@ -742,7 +742,7 @@ async fn a_save_waits_2_seconds_for_a_lock_and_no_longer() {
         assert_eq!(load().await?.credits, [1, 2, 3, 4, 5, 6]);
 
         let texts = reported.lock().unwrap().clone();
-        if snapshot_isolation().await? {
+        if fails_at_an_open_row().await? {
             assert_eq!(texts, [""; 0], "MariaDB gives up at once, with error 1020");
         } else {
             assert_eq!(texts.len(), 1, "{texts:?}");

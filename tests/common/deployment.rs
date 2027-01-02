@@ -167,6 +167,26 @@ pub async fn snapshot_isolation() -> laravel::Result<bool> {
     Ok(on == Some(1))
 }
 
+/// Whether a write that meets a row of another open transaction, after a read, fails at once with
+/// MariaDB's error 1020. MariaDB 11.7 does so with snapshot isolation. MariaDB 11.8 waits for the
+/// other transaction, as each other server does.
+pub async fn fails_at_an_open_row() -> laravel::Result<bool> {
+    if !snapshot_isolation().await? {
+        return Ok(false);
+    }
+    let version = db::default_connection()?
+        .query("SELECT CAST(VERSION() AS CHAR)")
+        .scalar::<String>()
+        .await?
+        .expect("the server names its version");
+    let version: Vec<u32> = version
+        .split('.')
+        .map_while(|part| part.parse().ok())
+        .collect();
+
+    Ok(version.as_slice() < [11, 8].as_slice())
+}
+
 /// Waits until `waiting` transactions of the test's database wait for a lock that another holds.
 /// The database's own report tells, so no step waits for a time. It runs outside a transaction:
 /// PostgreSQL shows a transaction one view of `pg_stat_activity`. `InnoDB` refreshes `INNODB_TRX`
