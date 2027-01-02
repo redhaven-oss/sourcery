@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 
-use common::deployment::{Deployment, driver, lock_waits, signalled, snapshot_isolation, together};
+use common::deployment::{
+    Deployment, driver, fails_at_an_open_row, lock_waits, signalled, together,
+};
 use common::{Order, OrderError, stored, write_row};
 use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, AfterCommitError, Driver, ErrorKind};
@@ -242,7 +244,7 @@ async fn the_insert_of_a_second_writer_of_a_version_fails_with_the_error_of_its_
 
             // B holds version 3 in an open transaction when A, which read the stream, inserts it.
             let holder = hold_version(3).await;
-            let waits = !snapshot_isolation().await?;
+            let waits = !fails_at_an_open_row().await?;
             let released = waits.then(|| common::spawn(release_when_waiting(holder.1.clone())));
             let mut error = None;
             let _ = db::transaction(async |_| {
@@ -274,7 +276,7 @@ async fn the_insert_of_a_second_writer_of_a_version_fails_with_the_error_of_its_
             if waits {
                 assert_eq!(errors, [unique, unique]);
             } else {
-                // MariaDB checks the row against A's snapshot, and fails at once, with no wait.
+                // MariaDB 11.7 checks the row against A's snapshot, and fails at once, with no wait.
                 assert_eq!(errors, [unique, (ErrorKind::Other, Some(1020))]);
             }
             Ok(())
@@ -321,11 +323,11 @@ async fn inside_a_transaction_a_writer_that_appended_first_is_a_conflict() {
             stream::<Order>("7")
                 .execute(|order| order.place(100))
                 .await?;
-            let snapshot_isolation = snapshot_isolation().await?;
+            let fails_at_once = fails_at_an_open_row().await?;
             let mut holder = Some(hold(true).await);
-            // A's append waits for B's lock, and B commits. On MariaDB with snapshot isolation,
-            // A's append fails at once instead.
-            let released = (!snapshot_isolation).then(|| holder.take().unwrap().release_when(1));
+            // A's append waits for B's lock, and B commits. On MariaDB 11.7 with snapshot
+            // isolation, A's append fails at once instead.
+            let released = (!fails_at_once).then(|| holder.take().unwrap().release_when(1));
             let runs = AtomicUsize::new(0);
             let (mut error, mut usable) = (None, None);
             let done = db::transaction(async |_| {
@@ -350,7 +352,7 @@ async fn inside_a_transaction_a_writer_that_appended_first_is_a_conflict() {
             assert_eq!(runs.load(Ordering::Relaxed), 1);
             assert_eq!(versions("7").await?, [1, 2]);
             assert_eq!(stream::<Order>("7").state().await?.total, 105);
-            if snapshot_isolation {
+            if fails_at_once {
                 // MariaDB rolled the whole transaction back.
                 let usable = usable.unwrap().expect_err("the transaction is gone");
                 assert!(usable.to_string().contains("roll it back"), "{usable}");
@@ -476,8 +478,8 @@ async fn execute_runs_the_command_again_after_a_deadlock_of_two_waiting_writers(
     let deployment = Deployment::new("deadlock");
     deployment
         .run(deployment.configure().create(), async || {
-            if driver() == Driver::Sqlite || snapshot_isolation().await? {
-                // SQLite has one writer at a time. On MariaDB with snapshot isolation, a writer
+            if driver() == Driver::Sqlite || fails_at_an_open_row().await? {
+                // SQLite has one writer at a time. On MariaDB 11.7 with snapshot isolation, a writer
                 // that read the stream doesn't wait for another: its append fails at once.
                 return Ok(());
             }
@@ -622,8 +624,8 @@ async fn on_mariadb_with_snapshot_isolation_execute_waits_for_the_other_writer()
     let deployment = Deployment::new("pause");
     deployment
         .run(deployment.configure().create(), async || {
-            if !snapshot_isolation().await? {
-                // Elsewhere, the append itself waits for the other writer.
+            if !fails_at_an_open_row().await? {
+                // Elsewhere, and from MariaDB 11.8, the append itself waits for the other writer.
                 return Ok(());
             }
             stream::<Order>("7")

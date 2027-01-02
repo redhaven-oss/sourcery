@@ -16,7 +16,7 @@ Each rule of this crate is a check, and each failure names its fix. [`AGENTS.md`
    ```sh
    docker run -d --rm --name sourcery-pg -e POSTGRES_PASSWORD=secret -e POSTGRES_DB=sourcery -p 5432:5432 postgres:17
    docker run -d --rm --name sourcery-mysql -e MYSQL_ROOT_PASSWORD=secret -e MYSQL_DATABASE=sourcery -p 3306:3306 mysql:8.4
-   docker run -d --rm --name sourcery-mariadb -e MARIADB_ROOT_PASSWORD=secret -e MARIADB_DATABASE=sourcery -p 3307:3306 mariadb:11.7
+   docker run -d --rm --name sourcery-mariadb -e MARIADB_ROOT_PASSWORD=secret -e MARIADB_DATABASE=sourcery -p 3307:3306 mariadb:11.8
    ```
 
    Then `SOURCERY_TEST_DATABASE` names the server for `cargo test`:
