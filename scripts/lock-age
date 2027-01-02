@@ -10,7 +10,8 @@ The others have no owner, so this decides:
   be found, unless it fixes a known fault. A breaking version of a crate that our users get has no types
   in our public API. `compose.yaml` may change only the versions of Docker's official images.
 - The daily run of redhaven-oss/redhaven-maintenance also moves the framework, and raises the versions of
-  our own crates for it. Merging that publishes them. Renovate also moves Spatie's crates.
+  our own crates for it. Merging that publishes them. Renovate also moves Spatie's crates, and raises our
+  own in lock files alone, where they wait 3 days too.
 - Rust and Markdown files may change only in a pull request of these two, where the daily run repairs
   what an update broke. `scripts/patch-check` looks at it.
 - No urgent issue is open in redhaven-oss/redhaven-maintenance.
@@ -76,13 +77,14 @@ def cargo_lock(path, before, after):
         return {(p["name"], p["version"], p.get("source"), p.get("checksum")) for p in tomllib.loads(text).get("package", [])}
 
     for name, version, source, _ in sorted(packages(after) - packages(before), key=str):
-        if held(name):
+        ours = author == RENOVATE and source and name.startswith("redhaven-")
+        if held(name) and not ours:
             yield f"{name} {version} needs the owner whatever its age."
         elif source is None:
             continue  # A package of this repository.
         elif source != CRATES_IO:
             yield f"{name} {version} comes from {source}, not from crates.io."
-        elif not name.startswith(OURS) and not (author == BOT and name == VITE):
+        elif ours or not name.startswith(OURS) and not (author == BOT and name == VITE):
             yield "crate", name, version
 
 
