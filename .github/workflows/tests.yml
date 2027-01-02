@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-semver-checks
       - run: scripts/semver
@@ -57,7 +57,7 @@ jobs:
           --health-cmd "mysqladmin ping -uroot -psecret"
           --health-interval 5s --health-timeout 5s --health-retries 20
       mariadb:
-        image: mariadb:11.7
+        image: mariadb:11.8
         env:
           MARIADB_ROOT_PASSWORD: secret
           MARIADB_DATABASE: sourcery
@@ -163,7 +163,7 @@ jobs:
           --health-cmd "mysqladmin ping -uroot -psecret"
           --health-interval 5s --health-timeout 5s --health-retries 20
       mariadb:
-        image: mariadb:11.7
+        image: mariadb:11.8
         env:
           MARIADB_ROOT_PASSWORD: secret
           MARIADB_DATABASE: sourcery
@@ -177,7 +177,7 @@ jobs:
           fetch-depth: 0
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-mutants,cargo-nextest
       - name: Mutants on SQLite
