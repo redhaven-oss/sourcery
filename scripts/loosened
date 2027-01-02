@@ -3,7 +3,8 @@
 them, it compares HEAD with the main branch. It names each guardrail that got weaker:
 
 - Rust: a lint that is allowed or no longer denied, a test that is gone, ignored or left out, a test with
-  fewer assertions, and a skip of mutants. A test may move, and may get another name if its body stays.
+  fewer assertions, and a skip of mutants. A test may move, and may get another name if its body stays. A
+  change that adds a ban to `clippy.toml` may also `expect` the lint of that kind of ban.
 - `Cargo.toml` and `clippy.toml`: a lint with a lower level, a ban that is gone, a changed threshold.
 - `.config/nextest.toml` and `.cargo/mutants.toml`: each changed setting.
 - `.github/CODEOWNERS`: a line that is gone, or a new one that takes the owner away.
@@ -80,9 +81,12 @@ def tests(text):
             yield Test(name, re.sub(r"\s+", "", body), silencers, len(re.findall(r"\b\w*assert\w*!", body)))
 
 
-def rust(before, after):
+def rust(before, after, exempt):
     before, after = code(before), code(after)
-    if new := silenced(after) - silenced(before):
+    new = silenced(after) - silenced(before)
+    for lint in exempt:
+        del new[f"expect({lint})"]
+    if new:
         yield f"It silences a check: {many(new)}."
     old, new = list(tests(before)), list(tests(after))
     names, kept = (collections.Counter(test.name for test in side) for side in (old, new))
@@ -132,13 +136,18 @@ def cargo_toml(before, after):
             yield f"lowers the lint `{lint}` from {old.get(lint, 'its default')} to {new.get(lint, 'nothing')}."
 
 
+def bans(text):
+    """The paths that a `clippy.toml` bans, for each kind of ban."""
+    return {key: {entry["path"] if isinstance(entry, dict) else entry for entry in entries}
+            for key, entries in tomllib.loads(text).items() if key.startswith("disallowed-")}
+
+
 def clippy_toml(before, after):
-    old, new = tomllib.loads(before), tomllib.loads(after)
+    old, new = tomllib.loads(before) | bans(before), tomllib.loads(after) | bans(after)
     for key in sorted((old.keys() | new.keys()) - {"doc-valid-idents"}):
         if key.startswith("disallowed-"):
-            was, now = ({entry["path"] if isinstance(entry, dict) else entry for entry in side.get(key, [])} for side in (old, new))
-            if was - now:
-                yield f"no longer bans {', '.join(f'`{path}`' for path in sorted(was - now))}."
+            if gone := old.get(key, set()) - new.get(key, set()):
+                yield f"no longer bans {', '.join(f'`{path}`' for path in sorted(gone))}."
         elif old.get(key) != new.get(key) and not (key.startswith("allow-") and not new.get(key)):
             yield f"changes `{key}` from {old.get(key, 'its default')} to {new.get(key, 'its default')}."
 
@@ -245,7 +254,7 @@ READERS = (
 
 def loosened(before, after):
     paths = [entry.split("\t") for entry in git("diff", "--no-renames", "--name-status", before, after).splitlines()]
-    sides = [[], []]
+    sides, exempt = [[], []], set()
     for status, path in paths:
         readers = [read for shape, read in READERS if re.fullmatch(shape, path)]
         if not readers:
@@ -259,9 +268,11 @@ def loosened(before, after):
         for read in readers:
             try:
                 yield from (f"{path} {found}" for found in read(was, now))
+                if read is clippy_toml:
+                    exempt.update(f"clippy::{key.replace('-', '_')}" for key, paths in bans(now).items() if paths - bans(was).get(key, set()))
             except (tomllib.TOMLDecodeError, ValueError, KeyError, TypeError, AttributeError) as error:
                 yield f"{path} can't be read: {error!r}"
-    yield from rust(*map("\n".join, sides))
+    yield from rust(*map("\n".join, sides), exempt)
 
 
 def main():

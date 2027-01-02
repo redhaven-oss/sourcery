@@ -1,4 +1,31 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["github>redhaven-oss/redhaven-maintenance"]
+  "description": "`ignorePaths` names the files that the Red Haven repositories share. Renovate raises their versions in redhaven-oss/redhaven-maintenance, and its daily run copies them here.",
+  "extends": [
+    "github>redhaven-oss/redhaven-maintenance"
+  ],
+  "ignorePaths": [
+    ".cargo/mutants.toml",
+    ".claude/hooks/check-before-stop",
+    ".claude/settings.json",
+    ".config/nextest.toml",
+    ".github/workflows/age.yml",
+    ".github/workflows/mutants.yml",
+    ".github/workflows/release.yml",
+    "readme/tests/examples.rs",
+    "renovate.json",
+    "scripts/lock-age",
+    "scripts/loosened",
+    "scripts/patch-check",
+    "scripts/publish",
+    "scripts/readme-names",
+    "scripts/rules-changed",
+    "scripts/semver",
+    "scripts/shared-files",
+    "scripts/tag-release",
+    "scripts/workflow-limits",
+    "tests/architecture/model.rs",
+    "tests/architecture/shape.rs",
+    ".github/owned"
+  ]
 }
